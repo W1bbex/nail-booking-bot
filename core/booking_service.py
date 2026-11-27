@@ -10,7 +10,7 @@ from sqlalchemy.orm import selectinload
 from core.catalog_service import _get_masters_sorted_by_daily_load, get_free_active_masters
 from core.config import settings
 from core.logger import setup_logger
-from core.models import BlockedInterval, Booking, Master, Service, User
+from core.models import BlockedInterval, Booking, Master, Service, User, to_money
 from core.security import canonical_phone_digits, deterministic_virtual_telegram_id, normalize_phone
 from core.slot_service import add_minutes, get_available_slots, get_moscow_now
 
@@ -245,7 +245,7 @@ async def create_booking(
             booking_date=booking_date,
             start_time=start_time,
             end_time=end_time,
-            price=round(float(service.price), 2),
+            price=to_money(service.price),
             status="pending",
             is_any_master=is_any_master,
             assignment_deadline=calculate_assignment_deadline(booking_date) if is_any_master else None,

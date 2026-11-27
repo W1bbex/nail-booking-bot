@@ -3,8 +3,14 @@ Analytics and financial statistics calculation service.
 Pure domain logic: calculating daily/period revenue, occupancy, average check,
 and booking status breakdown.
 """
+from decimal import Decimal
 from typing import Any, Dict, Sequence
-from core.models import Booking
+from core.models import Booking, to_money
+
+
+def _booking_price_decimal(booking: Booking) -> Decimal:
+    raw = booking.price if booking.price is not None else (booking.service.price if booking.service else Decimal("0.00"))
+    return to_money(raw)
 
 
 def calculate_schedule_stats(bookings: Sequence[Booking]) -> Dict[str, Any]:
@@ -13,25 +19,27 @@ def calculate_schedule_stats(bookings: Sequence[Booking]) -> Dict[str, Any]:
     Uses snapshotted booking price when available, falling back to service catalog price.
     """
     revenue = sum(
-        (b.price if b.price is not None else (b.service.price if b.service else 0.0))
-        for b in bookings
-        if b.status in ("confirmed", "completed")
+        (_booking_price_decimal(b) for b in bookings if b.status in ("confirmed", "completed")),
+        Decimal("0.00"),
     )
     expected_revenue = sum(
-        (b.price if b.price is not None else (b.service.price if b.service else 0.0))
-        for b in bookings
-        if b.status in ("confirmed", "completed", "pending")
+        (_booking_price_decimal(b) for b in bookings if b.status in ("confirmed", "completed", "pending")),
+        Decimal("0.00"),
     )
     total_count = len(bookings)
     pending_count = sum(1 for b in bookings if b.status == "pending")
     confirmed_count = sum(1 for b in bookings if b.status == "confirmed")
     completed_count = sum(1 for b in bookings if b.status == "completed")
     cancelled_count = sum(1 for b in bookings if b.status.startswith("cancelled"))
-    avg_check = round(revenue / (completed_count + confirmed_count), 0) if (completed_count + confirmed_count) > 0 else 0
+    avg_check = (
+        int(round(revenue / (completed_count + confirmed_count), 0))
+        if (completed_count + confirmed_count) > 0
+        else 0
+    )
 
     return {
-        "revenue": revenue,
-        "expected_revenue": expected_revenue,
+        "revenue": float(revenue),
+        "expected_revenue": float(expected_revenue),
         "total": total_count,
         "pending": pending_count,
         "confirmed": confirmed_count,

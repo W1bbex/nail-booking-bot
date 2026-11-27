@@ -6,7 +6,10 @@ from sqlalchemy import desc, select
 from sqlalchemy.orm import selectinload
 
 from core.booking_service import cancel_booking
-from notifiers.booking_notifier import sync_booking_messages
+from notifiers.booking_notifier import (
+    notify_booking_cancelled,
+    notify_client_accepted_any_master,
+)
 from core.config import settings
 from core.database import get_session
 from core.logger import setup_logger
@@ -234,16 +237,16 @@ async def cb_client_cancel_confirm(call: CallbackQuery) -> None:
                 is_admin_action=False,
             )
 
-            # Alert salon admins
-            bot = call.bot
-            if bot:
-                await sync_booking_messages(session, bot, booking.id)
-                admin_msg = notification_booking_cancelled(booking, "client")
-                for admin_id in settings.admin_telegram_ids:
-                    try:
-                        await bot.send_message(admin_id, admin_msg, parse_mode="HTML")
-                    except Exception as err:
-                        logger.warning(f"Failed to alert admin {admin_id}: {err}")
+            # Alert salon admins and sync existing cards
+            if call.bot:
+                await notify_booking_cancelled(
+                    session,
+                    call.bot,
+                    booking,
+                    actor_role="client",
+                    alert_admins=True,
+                    alert_client=False,
+                )
 
             text = (
                 f"<b>Запись #{booking.id} успешно отменена</b>\n\n"
@@ -274,11 +277,7 @@ async def cb_client_accept_any(call: CallbackQuery) -> None:
     parts = call.data.split(":")
     booking_id = int(parts[1])
     async with get_session() as session:
-        from notifiers.booking_notifier import record_booking_message, sync_booking_messages
         from core.booking_service import client_accept_any_master
-        from core.catalog_service import get_free_active_masters
-        from ui.dashboards import master_order_broadcast_card
-        from ui.keyboards import master_claim_keyboard
         try:
             ok, msg, booking = await client_accept_any_master(session, booking_id, call.from_user.id)
             if not ok or not booking:
@@ -291,36 +290,8 @@ async def cb_client_accept_any(call: CallbackQuery) -> None:
                 reply_markup=back_to_menu_keyboard(),
                 parse_mode="HTML",
             )
-            # Sync existing messages
             if call.bot:
-                await sync_booking_messages(session, call.bot, booking.id)
-                declined_ids = [
-                    int(x) for x in (booking.declined_master_ids or "").split(",") if x.strip().isdigit()
-                ]
-                free_masters = await get_free_active_masters(
-                    session,
-                    booking.booking_date,
-                    booking.start_time,
-                    booking.end_time,
-                    exclude_ids=declined_ids,
-                    exclude_booking_id=booking.id,
-                )
-                b_text = master_order_broadcast_card(booking)
-                c_kb = master_claim_keyboard(booking.id)
-                for fm in free_masters:
-                    if fm.telegram_id:
-                        try:
-                            s_msg = await call.bot.send_message(
-                                chat_id=fm.telegram_id,
-                                text=b_text,
-                                reply_markup=c_kb,
-                                parse_mode="HTML",
-                            )
-                            await record_booking_message(
-                                session, booking.id, fm.telegram_id, s_msg.message_id, "master_claim"
-                            )
-                        except Exception as m_err:
-                            logger.warning(f"Failed to broadcast to master {fm.full_name}: {m_err}")
+                await notify_client_accepted_any_master(session, call.bot, booking)
         except Exception as e:
             await call.answer(f"Ошибка: {e}", show_alert=True)
 

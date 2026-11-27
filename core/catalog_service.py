@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 from sqlalchemy import and_, func, not_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,7 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from core.config import CONFIG_PATH, get_salon_timezone, settings
 from core.logger import setup_logger
-from core.models import BlockedInterval, Booking, Master, Service, User
+from core.models import BlockedInterval, Booking, Master, Service, User, to_money
 
 logger = setup_logger("catalog_service")
 
@@ -277,7 +278,7 @@ async def create_service(
     name: str,
     description: Optional[str] = None,
     duration_minutes: int = 60,
-    price: float = 0.0,
+    price: float | Decimal = 0.0,
     is_active: bool = True,
     admin_telegram_id: Optional[int] = None,
 ) -> Service:
@@ -300,7 +301,7 @@ async def create_service(
         name=clean_name,
         description=description.strip() if description else None,
         duration_minutes=int(duration_minutes),
-        price=round(float(price), 2),
+        price=to_money(price),
         is_active=bool(is_active),
     )
     session.add(service)
@@ -317,7 +318,7 @@ async def update_service(
     name: Optional[str] = None,
     description: Optional[str] = None,
     duration_minutes: Optional[int] = None,
-    price: Optional[float] = None,
+    price: Optional[float | Decimal] = None,
     is_active: Optional[bool] = None,
     admin_telegram_id: Optional[int] = None,
 ) -> Service:
@@ -349,7 +350,7 @@ async def update_service(
     if price is not None:
         if price < 0:
             raise ValueError("Цена услуги не может быть отрицательной")
-        service.price = round(float(price), 2)
+        service.price = to_money(price)
     if is_active is not None:
         service.is_active = bool(is_active)
 
@@ -395,7 +396,7 @@ async def delete_service(
 async def update_service_price(
     session: AsyncSession,
     service_id: int,
-    new_price: float,
+    new_price: float | Decimal,
     admin_telegram_id: int,
 ) -> Service:
     if not settings.is_admin(admin_telegram_id):
@@ -408,7 +409,7 @@ async def update_service_price(
     if not service:
         raise ValueError("Услуга не найдена")
 
-    service.price = round(float(new_price), 2)
+    service.price = to_money(new_price)
     await session.commit()
     await session.refresh(service)
     logger.info(f"Service #{service.id} '{service.name}' price updated to {service.price} by admin {admin_telegram_id}")

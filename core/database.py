@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 from sqlalchemy import event, select
@@ -7,9 +8,9 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from core.config import settings
+from core.config import BASE_DIR, settings
 from core.logger import setup_logger
-from core.models import Base, Master, Service
+from core.models import Master, Service, to_money
 
 logger = setup_logger("database")
 
@@ -37,10 +38,19 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
+def _run_alembic_upgrade(database_url: str | None = None) -> None:
+    from alembic import command
+    from alembic.config import Config
+
+    alembic_cfg = Config(str(BASE_DIR / "alembic.ini"))
+    if database_url:
+        alembic_cfg.attributes["database_url"] = database_url
+    command.upgrade(alembic_cfg, "head")
+
+
 async def init_db() -> None:
-    logger.info("Initializing SQLite database tables...")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    logger.info("Applying database migrations via Alembic...")
+    await asyncio.to_thread(_run_alembic_upgrade, settings.database_url)
 
     # Seed initial data if tables are empty
     async with async_session_maker() as session:
@@ -70,7 +80,7 @@ async def init_db() -> None:
                     name=s_data["name"],
                     description=s_data.get("description"),
                     duration_minutes=s_data.get("duration_minutes", 60),
-                    price=float(s_data.get("price", 0.0)),
+                    price=to_money(s_data.get("price", 0)),
                     is_active=s_data.get("is_active", True),
                 )
                 session.add(service)

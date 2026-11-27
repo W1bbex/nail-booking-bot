@@ -780,3 +780,104 @@ async def test_catalog_admin_permission_enforcement(db_session):
 
     with pytest.raises(PermissionError, match="Недостаточно прав администратора"):
         await update_service(db_session, service_id=1, name="Новая услуга", admin_telegram_id=non_admin_id)
+
+
+@pytest.mark.asyncio
+async def test_init_db_runs_alembic_and_enforces_numeric_price_and_text_declined_masters(tmp_path, monkeypatch):
+    from decimal import Decimal
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    import core.database as database
+    from core.catalog_service import create_service
+    from core.models import Base
+
+    db_file = tmp_path / "migrated.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    temp_engine = create_async_engine(db_url, echo=False)
+    temp_session_maker = async_sessionmaker(temp_engine, expire_on_commit=False)
+
+    monkeypatch.setattr(settings, "database_url", db_url)
+    monkeypatch.setattr(database, "engine", temp_engine)
+    monkeypatch.setattr(database, "async_session_maker", temp_session_maker)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    def fail_create_all(*args, **kwargs):
+        raise AssertionError("Base.metadata.create_all must not run during init_db()")
+
+    monkeypatch.setattr(Base.metadata, "create_all", fail_create_all)
+
+    try:
+        await database.init_db()
+
+        async with temp_session_maker() as session:
+            rev = (await session.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
+            assert rev == "2a7f9c1d4b80"
+
+            ddl_bookings = (
+                await session.execute(
+                    text("SELECT sql FROM sqlite_master WHERE type='table' AND name='bookings'")
+                )
+            ).scalar_one()
+            assert "NUMERIC(10, 2)" in ddl_bookings.upper()
+            assert "DECLINED_MASTER_IDS TEXT" in ddl_bookings.upper()
+
+            svc = await create_service(
+                session,
+                category="Нейл",
+                name="Точный расчёт",
+                price=Decimal("2150.75"),
+                admin_telegram_id=5568814893,
+            )
+            assert svc.price == Decimal("2150.75")
+
+            long_declined = ",".join(str(i) for i in range(100, 220))
+            assert len(long_declined) > 400
+
+            target_day = get_moscow_now().date() + timedelta(days=3)
+            b1 = await create_booking(
+                session,
+                client_telegram_id=777001,
+                client_name="Test Precision",
+                client_phone="+79990001122",
+                master_id=1,
+                service_id=svc.id,
+                booking_date=target_day,
+                start_time=dtime(10, 0),
+            )
+            b1.declined_master_ids = long_declined
+            await session.commit()
+
+            refreshed = await session.get(Booking, b1.id)
+            assert refreshed is not None
+            assert refreshed.price == Decimal("2150.75")
+            assert refreshed.declined_master_ids == long_declined
+
+            # Cancelled booking frees the active slot index, while duplicate active raises ValueError
+            with pytest.raises(ValueError):
+                await create_booking(
+                    session,
+                    client_telegram_id=777002,
+                    client_name="Conflict User",
+                    client_phone="+79990001123",
+                    master_id=1,
+                    service_id=svc.id,
+                    booking_date=target_day,
+                    start_time=dtime(10, 0),
+                )
+
+            refreshed.status = "cancelled_by_client"
+            await session.commit()
+
+            b2 = await create_booking(
+                session,
+                client_telegram_id=777002,
+                client_name="Replacement User",
+                client_phone="+79990001123",
+                master_id=1,
+                service_id=svc.id,
+                booking_date=target_day,
+                start_time=dtime(10, 0),
+            )
+            assert b2.id != refreshed.id
+    finally:
+        await temp_engine.dispose()

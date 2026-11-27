@@ -1,20 +1,29 @@
 from datetime import date, datetime, time, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from typing import List, Optional
 from sqlalchemy import (
     BigInteger,
     Boolean,
     Date,
     DateTime,
-    Float,
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     text,
     String,
     Text,
     Time,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def to_money(value: Decimal | float | int | str | None) -> Decimal:
+    """Convert a numeric or string monetary amount into a 2-decimal Decimal."""
+    if value is None:
+        return Decimal("0.00")
+    dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    return dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def utc_now() -> datetime:
@@ -64,7 +73,7 @@ class Service(Base):
     name: Mapped[str] = mapped_column(String(160))
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     duration_minutes: Mapped[int] = mapped_column(Integer, default=60)
-    price: Mapped[float] = mapped_column(Float, default=0.0)
+    price: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
 
@@ -83,14 +92,14 @@ class Booking(Base):
     start_time: Mapped[time] = mapped_column(Time, index=True)
     end_time: Mapped[time] = mapped_column(Time, index=True)
 
-    price: Mapped[float] = mapped_column(Float, default=0.0)
+    price: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
 
     status: Mapped[str] = mapped_column(
         String(32), default="pending", index=True
     )  # pending, confirmed, cancelled_by_client, cancelled_by_admin, completed, awaiting_client_choice
 
     is_any_master: Mapped[bool] = mapped_column(Boolean, default=False)
-    declined_master_ids: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, default=None)
+    declined_master_ids: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     assignment_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
     client_reassign_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
 

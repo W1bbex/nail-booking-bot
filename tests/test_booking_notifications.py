@@ -10,7 +10,11 @@ from core.booking_service import create_booking
 from core.models import Booking, BookingMessage, Master
 from core.slot_service import get_moscow_now
 from handlers import master as handler
-from notifiers.booking_notifier import sync_booking_messages
+from notifiers.booking_notifier import (
+    notify_booking_created,
+    notify_manual_booking_created,
+    sync_booking_messages,
+)
 
 
 @pytest.mark.asyncio
@@ -75,3 +79,90 @@ async def test_reassigned_personal_card_loses_actions_for_old_master(db_session)
     assert set(calls) == {201, 202}
     assert calls[201]["reply_markup"] is None
     assert calls[202]["reply_markup"] is not None
+
+
+@pytest.mark.asyncio
+async def test_notify_booking_created_dispatches_admins_master_and_client(db_session, monkeypatch):
+    from core.config import settings
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+
+    booking = await create_booking(
+        db_session,
+        999000102,
+        "Synthetic Client",
+        "+70000000001",
+        masters[0].id,
+        1,
+        get_moscow_now().date() + timedelta(days=3),
+        time(11),
+    )
+
+    msg_seq = iter([101, 102, 103])
+
+    async def fake_send(*args, **kwargs):
+        return SimpleNamespace(message_id=next(msg_seq))
+
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=fake_send))
+    await notify_booking_created(db_session, bot, booking, client_telegram_id=999000102)
+
+    chat_ids = [c.kwargs.get("chat_id") or c.args[0] for c in bot.send_message.await_args_list]
+    assert set(chat_ids) == {9001, 301, 999000102}
+
+    tracked = list(
+        (await db_session.execute(select(BookingMessage).where(BookingMessage.booking_id == booking.id))).scalars()
+    )
+    assert {(m.chat_id, m.kind) for m in tracked} == {(9001, "admin_card"), (301, "master_card")}
+
+
+@pytest.mark.asyncio
+async def test_notify_manual_booking_created_excludes_actor_and_logs_failures(db_session, monkeypatch, caplog):
+    from sqlalchemy.orm import selectinload
+    from core.config import settings
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 302
+    await db_session.commit()
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5001, 5002])
+
+    booking = await create_booking(
+        db_session,
+        999000103,
+        "Manual Client",
+        "+70000000002",
+        masters[0].id,
+        1,
+        get_moscow_now().date() + timedelta(days=4),
+        time(14),
+    )
+    loaded = (
+        await db_session.execute(
+            select(Booking)
+            .options(selectinload(Booking.client_user), selectinload(Booking.master), selectinload(Booking.service))
+            .where(Booking.id == booking.id)
+        )
+    ).scalar_one()
+
+    async def fake_send(*args, **kwargs):
+        target = kwargs.get("chat_id") or args[0]
+        if target == 5002:
+            raise RuntimeError("peer admin unreachable")
+        return SimpleNamespace(message_id=777)
+
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=fake_send))
+    with caplog.at_level("WARNING"):
+        await notify_manual_booking_created(db_session, bot, loaded, actor_admin_id=5001)
+
+    chat_ids = [c.kwargs.get("chat_id") or c.args[0] for c in bot.send_message.await_args_list]
+    assert 5001 not in chat_ids
+    assert 5002 in chat_ids
+    assert 302 in chat_ids
+    assert "Failed to notify admin 5002" in caplog.text
+
+    tracked = list(
+        (await db_session.execute(select(BookingMessage).where(BookingMessage.booking_id == booking.id))).scalars()
+    )
+    assert any(m.chat_id == 302 and m.kind == "master_card" and m.message_id == 777 for m in tracked)

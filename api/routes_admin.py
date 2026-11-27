@@ -8,7 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from api.dependencies import get_bot
-from notifiers.booking_notifier import sync_booking_messages
+from notifiers.booking_notifier import (
+    notify_booking_cancelled,
+    notify_booking_confirmed,
+    notify_manual_booking_created,
+    sync_booking_messages,
+)
 from core.analytics_service import calculate_schedule_stats
 from core.booking_service import (
     cancel_booking,
@@ -41,7 +46,6 @@ from core.database import get_db
 from core.logger import setup_logger
 from core.models import BlockedInterval, Booking, Master, Service, User
 from core.security import require_admin
-from ui.dashboards import notification_booking_cancelled, notification_booking_confirmed
 
 logger = setup_logger("api.admin")
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -103,7 +107,7 @@ async def get_admin_schedule(
                 "client_phone": b.client_phone,
                 "client_telegram_id": b.client_user.telegram_id if b.client_user else None,
                 "service_name": b.service.name if b.service else "",
-                "service_price": b.price if b.price is not None else (b.service.price if b.service else 0.0),
+                "service_price": float(b.price if b.price is not None else (b.service.price if b.service else 0.0)),
                 "master_id": b.master_id,
                 "master_name": b.master.full_name if b.master else "",
                 "comment": b.comment,
@@ -165,7 +169,7 @@ async def list_admin_bookings(
             "master_id": b.master_id,
             "master_name": b.master.full_name if b.master else "",
             "service_name": b.service.name if b.service else "",
-            "service_price": b.price if b.price is not None else (b.service.price if b.service else 0.0),
+            "service_price": float(b.price if b.price is not None else (b.service.price if b.service else 0.0)),
             "comment": b.comment,
             "created_at": b.created_at.isoformat() if b.created_at else None,
         }
@@ -183,17 +187,7 @@ async def api_admin_confirm(
     try:
         booking = await confirm_booking(db, booking_id, admin_user.telegram_id)
         if bot:
-            await sync_booking_messages(db, bot, booking.id)
-            if booking.client_user and booking.client_user.telegram_id and booking.client_user.telegram_id > 0:
-                try:
-                    msg = notification_booking_confirmed(booking)
-                    await bot.send_message(
-                        chat_id=booking.client_user.telegram_id,
-                        text=msg,
-                        parse_mode="HTML",
-                    )
-                except Exception as notify_err:
-                    logger.warning(f"Failed to notify client: {notify_err}")
+            await notify_booking_confirmed(db, bot, booking, sync_cards=True)
 
         return {"success": True, "booking_id": booking.id, "status": booking.status}
     except PermissionError as pe:
@@ -212,17 +206,15 @@ async def api_admin_cancel(
     try:
         booking = await cancel_booking(db, booking_id, admin_user.telegram_id, is_admin_action=True)
         if bot:
-            await sync_booking_messages(db, bot, booking.id)
-            if booking.client_user and booking.client_user.telegram_id and booking.client_user.telegram_id > 0:
-                try:
-                    msg = notification_booking_cancelled(booking, "admin")
-                    await bot.send_message(
-                        chat_id=booking.client_user.telegram_id,
-                        text=msg,
-                        parse_mode="HTML",
-                    )
-                except Exception as notify_err:
-                    logger.warning(f"Failed to notify client: {notify_err}")
+            await notify_booking_cancelled(
+                db,
+                bot,
+                booking,
+                actor_role="admin",
+                alert_admins=False,
+                alert_client=True,
+                sync_cards=True,
+            )
 
         return {"success": True, "booking_id": booking.id, "status": booking.status}
     except PermissionError as pe:
@@ -337,7 +329,7 @@ async def list_admin_services(
             "name": s.name,
             "description": s.description,
             "duration_minutes": s.duration_minutes,
-            "price": s.price,
+            "price": float(s.price),
             "is_active": s.is_active,
         }
         for s in services
@@ -404,7 +396,7 @@ async def api_admin_create_service(
             "name": service.name,
             "description": service.description,
             "duration_minutes": service.duration_minutes,
-            "price": service.price,
+            "price": float(service.price),
             "is_active": service.is_active,
         }
     except (ValueError, PermissionError) as e:
@@ -437,7 +429,7 @@ async def api_admin_update_service(
             "name": service.name,
             "description": service.description,
             "duration_minutes": service.duration_minutes,
-            "price": service.price,
+            "price": float(service.price),
             "is_active": service.is_active,
         }
     except (ValueError, PermissionError) as e:
@@ -652,7 +644,7 @@ async def api_admin_update_service_price(
             "success": True,
             "id": service.id,
             "name": service.name,
-            "price": service.price,
+            "price": float(service.price),
         }
     except (ValueError, PermissionError) as e:
         raise _handle_admin_service_error(e)
@@ -706,41 +698,23 @@ async def api_admin_manual_booking(
         booking_result_status = confirmed_booking.status
 
         if bot:
-            try:
-                res = await db.execute(
-                    select(Booking)
-                    .options(selectinload(Booking.master), selectinload(Booking.service))
-                    .where(Booking.id == booking.id)
+            res = await db.execute(
+                select(Booking)
+                .options(
+                    selectinload(Booking.client_user),
+                    selectinload(Booking.master),
+                    selectinload(Booking.service),
                 )
-                full_booking = res.scalar_one_or_none()
-                if full_booking:
-                    admin_msg = notification_booking_confirmed(full_booking)
-                    for aid in settings.admin_telegram_ids:
-                        if aid != admin_user.telegram_id:
-                            try:
-                                await bot.send_message(aid, admin_msg, parse_mode="HTML")
-                            except Exception:
-                                pass
-
-                    if full_booking.master and full_booking.master.telegram_id:
-                        try:
-                            from ui.dashboards import master_assigned_card
-                            from ui.keyboards import master_assigned_keyboard
-                            from notifiers.booking_notifier import record_booking_message
-                            m_msg = await bot.send_message(
-                                chat_id=full_booking.master.telegram_id,
-                                text=master_assigned_card(full_booking),
-                                reply_markup=master_assigned_keyboard(full_booking.id),
-                                parse_mode="HTML",
-                            )
-                            msg_id = getattr(m_msg, "message_id", None)
-                            if isinstance(msg_id, int):
-                                await record_booking_message(db, full_booking.id, full_booking.master.telegram_id, msg_id, "master_card")
-                        except Exception as m_err:
-                            await db.rollback()
-                            logger.warning(f"Failed to notify master of manual booking: {m_err}")
-            except Exception as notify_err:
-                logger.warning(f"Failed to send admin/master notification: {notify_err}")
+                .where(Booking.id == booking.id)
+            )
+            full_booking = res.scalar_one_or_none()
+            if full_booking:
+                await notify_manual_booking_created(
+                    db,
+                    bot,
+                    full_booking,
+                    actor_admin_id=admin_user.telegram_id,
+                )
 
         return {
             "success": True,

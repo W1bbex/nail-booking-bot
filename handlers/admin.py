@@ -9,7 +9,12 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from notifiers.booking_notifier import record_booking_message, sync_booking_messages
+from notifiers.booking_notifier import (
+    notify_booking_cancelled,
+    notify_booking_confirmed,
+    notify_booking_reassigned,
+    sync_booking_messages,
+)
 from core.booking_service import (
     admin_reassign_booking,
     cancel_booking,
@@ -30,9 +35,6 @@ from handlers.master import master_router
 from ui.dashboards import (
     admin_booking_card,
     admin_schedule_dashboard,
-    master_assigned_card,
-    notification_booking_cancelled,
-    notification_booking_confirmed,
 )
 from ui.formatters import escape, format_date
 from ui.keyboards import (
@@ -40,7 +42,6 @@ from ui.keyboards import (
     admin_main_keyboard,
     admin_reassign_keyboard,
     admin_schedule_nav_keyboard,
-    master_assigned_keyboard,
 )
 
 logger = setup_logger("handlers.admin")
@@ -258,13 +259,8 @@ async def cb_admin_confirm(call: CallbackQuery) -> None:
     async with get_session() as session:
         try:
             booking = await confirm_booking(session, booking_id, call.from_user.id)
-            try:
-                if booking.client_user and booking.client_user.telegram_id and booking.client_user.telegram_id > 0:
-                    bot = call.bot
-                    msg = notification_booking_confirmed(booking)
-                    await bot.send_message(booking.client_user.telegram_id, msg, parse_mode="HTML")
-            except Exception as notify_err:
-                logger.warning(f"Failed to notify client: {notify_err}")
+            if call.bot:
+                await notify_booking_confirmed(session, call.bot, booking, sync_cards=False)
 
             text = (
                 f"<b>Заявка #{booking.id} подтверждена!</b>\n\n"
@@ -325,29 +321,8 @@ async def cb_admin_assign(call: CallbackQuery) -> None:
         try:
             booking = await admin_reassign_booking(session, booking_id, new_master_id, call.from_user.id)
 
-            if booking.master and booking.master.telegram_id and call.bot:
-                try:
-                    m_msg = await call.bot.send_message(
-                        chat_id=booking.master.telegram_id,
-                        text=master_assigned_card(booking, is_auto=False),
-                        reply_markup=master_assigned_keyboard(booking.id),
-                        parse_mode="HTML",
-                    )
-                    await record_booking_message(
-                        session, booking.id, booking.master.telegram_id, m_msg.message_id, "master_card"
-                    )
-                except Exception as m_err:
-                    logger.warning(f"Failed to notify reassigned master: {m_err}")
-
-            if booking.client_user and booking.client_user.telegram_id and booking.client_user.telegram_id > 0 and call.bot:
-                try:
-                    c_msg = notification_booking_confirmed(booking)
-                    await call.bot.send_message(booking.client_user.telegram_id, c_msg, parse_mode="HTML")
-                except Exception as n_err:
-                    logger.warning(f"Failed to notify client: {n_err}")
-
             if call.bot:
-                await sync_booking_messages(session, call.bot, booking.id)
+                await notify_booking_reassigned(session, call.bot, booking)
 
             m_name = booking.master.full_name if booking.master else "Мастер"
             await call.answer(f"Мастер {m_name} назначен!", show_alert=False)
@@ -386,13 +361,8 @@ async def cb_admin_cancel(call: CallbackQuery) -> None:
                 actor_telegram_id=call.from_user.id,
                 is_admin_action=True,
             )
-            try:
-                if booking.client_user and booking.client_user.telegram_id and booking.client_user.telegram_id > 0:
-                    bot = call.bot
-                    msg = notification_booking_cancelled(booking, "admin")
-                    await bot.send_message(booking.client_user.telegram_id, msg, parse_mode="HTML")
-            except Exception as notify_err:
-                logger.warning(f"Failed to notify client: {notify_err}")
+            if call.bot:
+                await notify_booking_cancelled(session, call.bot, booking, actor_role="admin", sync_cards=False)
 
             text = (
                 f"<b>Заявка #{booking.id} отменена</b>\n\n"

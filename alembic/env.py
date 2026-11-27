@@ -21,12 +21,15 @@ from core.models import Base
 # access to the values within the .ini file in use.
 config = context.config
 
-# Dynamically set sqlalchemy.url from project settings
-config.set_main_option("sqlalchemy.url", settings.database_url)
+# Dynamically set sqlalchemy.url from invocation attribute override or project settings
+config.set_main_option(
+    "sqlalchemy.url",
+    config.attributes.get("database_url") or settings.database_url,
+)
 
-# Interpret the config file for Python logging.
+# Interpret the config file for Python logging without silencing existing app loggers.
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 
