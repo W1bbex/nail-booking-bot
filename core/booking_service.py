@@ -22,6 +22,13 @@ _booking_lock = asyncio.Lock()
 ACTIVE_BOOKING_STATUSES = ["pending", "confirmed", "awaiting_client_choice"]
 
 
+def _is_active_slot_integrity_error(exc: IntegrityError) -> bool:
+    err_msg = str(exc).lower()
+    return "idx_unique_active_master_slot" in err_msg or (
+        "unique" in err_msg and any(f in err_msg for f in ("master_id", "booking_date", "start_time"))
+    )
+
+
 def _mask_phone(phone: str) -> str:
     digits = "".join(ch for ch in (phone or "") if ch.isdigit())
     if len(digits) >= 6:
@@ -247,18 +254,16 @@ async def create_booking(
             comment=comment.strip() if comment else None,
             created_at=datetime.now(timezone.utc),
         )
+        master_name = master.full_name
         session.add(booking)
         try:
             await session.commit()
         except IntegrityError as e:
             await session.rollback()
-            err_msg = str(e).lower()
-            if "idx_unique_active_master_slot" in err_msg or (
-                "unique" in err_msg and any(f in err_msg for f in ("master_id", "booking_date", "start_time"))
-            ):
+            if _is_active_slot_integrity_error(e):
                 raise ValueError(
                     f"Выбранное время ({start_time.strftime('%H:%M')} — {end_time.strftime('%H:%M')}) "
-                    f"уже занято другим клиентом у мастера {master.full_name}"
+                    f"уже занято другим клиентом у мастера {master_name}"
                 )
             logger.error(f"Неожиданная ошибка целостности базы данных при создании брони: {e}")
             raise
@@ -450,7 +455,14 @@ async def claim_booking_by_master(
         booking.confirmed_at = datetime.now(timezone.utc)
         booking.assignment_deadline = None
         booking.client_reassign_deadline = None
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError as e:
+            await session.rollback()
+            if _is_active_slot_integrity_error(e):
+                return False, "У вас уже есть другая запись в это время", None
+            logger.error(f"Неожиданная ошибка целостности базы данных при принятии записи #{booking_id}: {e}")
+            raise
         await session.refresh(booking)
         logger.info(f"Booking #{booking.id} claimed by master {master.full_name} (tg: {master_telegram_id})")
         return True, f"Вы успешно приняли заказ #{booking.id}!", booking
@@ -647,13 +659,21 @@ async def admin_reassign_booking(
         if existing_block is not None:
             raise ValueError(f"Мастер {master.full_name} имеет перерыв в это время ({existing_block.reason or 'перерыв'})")
 
+        master_name = master.full_name
         booking.master_id = master.id
         booking.status = "confirmed"
         booking.confirmed_at = datetime.now(timezone.utc)
         booking.client_reassign_deadline = None
         booking.assignment_deadline = None
 
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError as e:
+            await session.rollback()
+            if _is_active_slot_integrity_error(e):
+                raise ValueError(f"Мастер {master_name} уже занят в это время") from e
+            logger.error(f"Неожиданная ошибка целостности базы данных при переназначении записи #{booking_id}: {e}")
+            raise
         await session.refresh(booking)
         logger.info(f"Booking #{booking.id} manually reassigned to master {master.full_name} by admin {admin_telegram_id}")
         return booking

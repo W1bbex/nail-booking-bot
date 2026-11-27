@@ -277,3 +277,47 @@ async def test_resolve_manual_client_telegram_id_isolates_hash_collisions(db_ses
             start_time=time(14, 0),
             ignore_lead_time=True,
         )
+
+
+@pytest.mark.asyncio
+async def test_claim_and_reassign_handle_slot_integrity_error_cleanly(db_session: AsyncSession, monkeypatch):
+    """claim_booking_by_master and admin_reassign_booking must rollback and report slot conflict on IntegrityError."""
+    from core.booking_service import admin_reassign_booking, claim_booking_by_master
+    from core.models import Master
+
+    target_date = date.today() + timedelta(days=7)
+    m2 = await db_session.get(Master, 2)
+    m2.telegram_id = 888999
+    await db_session.commit()
+
+    booking = await create_booking(
+        session=db_session,
+        client_telegram_id=999123456,
+        client_name="Клиент",
+        client_phone="+79001234567",
+        master_id=0,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(15, 0),
+        ignore_lead_time=True,
+    )
+
+    slot_err = IntegrityError(
+        "UPDATE bookings ...",
+        {},
+        Exception("UNIQUE constraint failed: idx_unique_active_master_slot"),
+    )
+
+    async def fail_commit():
+        raise slot_err
+
+    monkeypatch.setattr(db_session, "commit", fail_commit)
+    booking_id = booking.id
+
+    ok, msg, claimed = await claim_booking_by_master(db_session, booking_id, master_telegram_id=888999)
+    assert ok is False
+    assert claimed is None
+    assert "другая запись" in msg
+
+    with pytest.raises(ValueError, match="уже занят"):
+        await admin_reassign_booking(db_session, booking_id, new_master_id=2, admin_telegram_id=5568814893)
