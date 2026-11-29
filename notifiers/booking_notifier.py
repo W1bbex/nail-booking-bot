@@ -1,15 +1,17 @@
 import asyncio
+from datetime import timedelta
 import html
+import json
 import logging
-from typing import Any, Dict, List, Optional, Tuple
-from sqlalchemy import select
+from typing import Any, Dict, List, Optional, Set, Tuple
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from core.catalog_service import get_free_active_masters
 from core.config import settings
 from core.logger import setup_logger
-from core.models import Booking, BookingMessage
+from core.models import Booking, BookingMessage, NotificationOutbox, utc_now
 from ui.dashboards import (
     admin_booking_card,
     client_master_declined_message,
@@ -56,6 +58,22 @@ async def _send_telegram_message(
     return await bot.send_message(chat_id=chat_id, text=text, **kwargs)
 
 
+async def _existing_card_chats(
+    session: Optional[AsyncSession],
+    booking_id: Optional[int],
+    kind: Optional[str],
+) -> Set[int]:
+    if session is None or booking_id is None or not kind:
+        return set()
+    res = await session.execute(
+        select(BookingMessage.chat_id).where(
+            BookingMessage.booking_id == booking_id,
+            BookingMessage.kind == kind,
+        )
+    )
+    return {int(cid) for cid in res.scalars().all()}
+
+
 async def _notify_admins(
     bot: Any,
     text: str,
@@ -67,9 +85,14 @@ async def _notify_admins(
     record_kind: Optional[str] = None,
     positional: bool = False,
     log_level: int = logging.WARNING,
-) -> None:
+    dedup_sent: bool = False,
+) -> List[str]:
+    errors: List[str] = []
+    sent_chats = await _existing_card_chats(session, booking_id, record_kind) if dedup_sent else set()
     for admin_id in settings.admin_telegram_ids:
         if exclude_telegram_id is not None and admin_id == exclude_telegram_id:
+            continue
+        if admin_id in sent_chats:
             continue
         try:
             sent_msg = await _send_telegram_message(
@@ -83,11 +106,13 @@ async def _notify_admins(
             if session is not None and booking_id is not None and record_kind and isinstance(msg_id, int):
                 await record_booking_message(session, booking_id, admin_id, msg_id, record_kind)
         except Exception as err:
+            errors.append(f"admin:{admin_id}:{err}")
             logger.log(
                 log_level,
                 f"Failed to notify admin {admin_id} for booking #{booking_id}: {err}",
                 exc_info=(log_level >= logging.ERROR),
             )
+    return errors
 
 
 async def _notify_client_message(
@@ -99,12 +124,12 @@ async def _notify_client_message(
     reply_markup: Any = None,
     positional: bool = False,
     log_level: int = logging.WARNING,
-) -> None:
+) -> List[str]:
     target_tg_id = client_telegram_id
     if target_tg_id is None and booking.client_user:
         target_tg_id = booking.client_user.telegram_id
     if not target_tg_id or target_tg_id <= 0:
-        return
+        return []
     try:
         await _send_telegram_message(
             bot,
@@ -113,12 +138,14 @@ async def _notify_client_message(
             reply_markup=reply_markup,
             positional=positional,
         )
+        return []
     except Exception as err:
         logger.log(
             log_level,
             f"Failed to notify client ({target_tg_id}) for booking #{booking.id}: {err}",
             exc_info=(log_level >= logging.ERROR),
         )
+        return [f"client:{target_tg_id}:{err}"]
 
 
 async def _broadcast_to_free_masters(
@@ -129,7 +156,9 @@ async def _broadcast_to_free_masters(
     exclude_ids: Optional[List[int]] = None,
     free_masters: Optional[List[Any]] = None,
     log_level: int = logging.WARNING,
-) -> None:
+    dedup_sent: bool = False,
+) -> List[str]:
+    errors: List[str] = []
     masters = free_masters
     if masters is None:
         masters = await get_free_active_masters(
@@ -140,10 +169,11 @@ async def _broadcast_to_free_masters(
             exclude_ids=exclude_ids,
             exclude_booking_id=booking.id,
         )
+    sent_chats = await _existing_card_chats(session, booking.id, "master_claim") if dedup_sent else set()
     claim_text = master_order_broadcast_card(booking)
     claim_kb = master_claim_keyboard(booking.id)
     for fm in masters:
-        if not fm.telegram_id:
+        if not fm.telegram_id or fm.telegram_id in sent_chats:
             continue
         try:
             sent_msg = await _send_telegram_message(
@@ -156,11 +186,13 @@ async def _broadcast_to_free_masters(
             if isinstance(msg_id, int):
                 await record_booking_message(session, booking.id, fm.telegram_id, msg_id, "master_claim")
         except Exception as err:
+            errors.append(f"master_broadcast:{fm.telegram_id}:{err}")
             logger.log(
                 log_level,
                 f"Failed to broadcast claim to master {fm.id} ({fm.telegram_id}) for booking #{booking.id}: {err}",
                 exc_info=(log_level >= logging.ERROR),
             )
+    return errors
 
 
 async def _notify_assigned_master(
@@ -170,9 +202,14 @@ async def _notify_assigned_master(
     *,
     is_auto: bool = False,
     record_card: bool = True,
-) -> None:
+    dedup_sent: bool = False,
+) -> List[str]:
     if not booking.master or not booking.master.telegram_id:
-        return
+        return []
+    if dedup_sent:
+        sent_chats = await _existing_card_chats(session, booking.id, "master_card")
+        if booking.master.telegram_id in sent_chats:
+            return []
     try:
         sent_msg = await _send_telegram_message(
             bot,
@@ -189,8 +226,69 @@ async def _notify_assigned_master(
                 msg_id,
                 "master_card",
             )
+        return []
     except Exception as err:
         logger.warning(f"Failed to notify assigned master for booking #{booking.id}: {err}")
+        return [f"master:{booking.master.telegram_id}:{err}"]
+
+
+async def enqueue_notification(
+    session: AsyncSession,
+    event_type: str,
+    booking_id: int,
+    payload: Optional[Dict[str, Any]] = None,
+) -> NotificationOutbox:
+    """Persist a pending notification event in the transactional outbox."""
+    entry = NotificationOutbox(
+        event_type=event_type,
+        booking_id=booking_id,
+        payload_json=json.dumps(payload or {}, ensure_ascii=False),
+        status="pending",
+    )
+    session.add(entry)
+    await session.commit()
+    await session.refresh(entry)
+    return entry
+
+
+async def _sync_outbox_delivery(
+    session: AsyncSession,
+    booking_id: Optional[int],
+    event_type: str,
+    errors: List[str],
+    *,
+    max_attempts: int = 10,
+) -> None:
+    if not booking_id:
+        return
+    row = (
+        await session.execute(
+            select(NotificationOutbox)
+            .where(
+                NotificationOutbox.booking_id == booking_id,
+                NotificationOutbox.event_type == event_type,
+                NotificationOutbox.status == "pending",
+            )
+            .order_by(NotificationOutbox.id.desc())
+        )
+    ).scalars().first()
+    if row is None:
+        return
+
+    now = utc_now()
+    if not errors:
+        row.status = "sent"
+        row.sent_at = now
+        row.last_error = None
+    else:
+        row.attempts = int(row.attempts or 0) + 1
+        row.last_error = "; ".join(errors)[:500]
+        if row.attempts >= max_attempts:
+            row.status = "failed"
+        else:
+            delay_s = min(300, 15 * (2 ** min(row.attempts, 5)))
+            row.next_attempt_at = now + timedelta(seconds=delay_s)
+    await session.commit()
 
 
 async def notify_booking_created(
@@ -199,32 +297,57 @@ async def notify_booking_created(
     booking: Booking,
     *,
     client_telegram_id: Optional[int] = None,
+    dedup_sent: bool = False,
 ) -> None:
     """Notify admins, target/free masters, and client about a newly created booking."""
     if not bot or not booking:
         return
+    errors: List[str] = []
     try:
-        await _notify_admins(
-            bot,
-            notification_new_booking(booking),
-            reply_markup=admin_notification_keyboard(booking.id),
-            session=session,
-            booking_id=booking.id,
-            record_kind="admin_card",
+        errors.extend(
+            await _notify_admins(
+                bot,
+                notification_new_booking(booking),
+                reply_markup=admin_notification_keyboard(booking.id),
+                session=session,
+                booking_id=booking.id,
+                record_kind="admin_card",
+                dedup_sent=dedup_sent,
+            )
         )
         if booking.is_any_master:
-            await _broadcast_to_free_masters(session, bot, booking)
+            errors.extend(
+                await _broadcast_to_free_masters(
+                    session,
+                    bot,
+                    booking,
+                    dedup_sent=dedup_sent,
+                )
+            )
         else:
-            await _notify_assigned_master(session, bot, booking, is_auto=False)
+            errors.extend(
+                await _notify_assigned_master(
+                    session,
+                    bot,
+                    booking,
+                    is_auto=False,
+                    dedup_sent=dedup_sent,
+                )
+            )
 
-        await _notify_client_message(
-            bot,
-            booking,
-            notification_client_booking_created(booking),
-            client_telegram_id=client_telegram_id,
-        )
+        if not dedup_sent or errors:
+            errors.extend(
+                await _notify_client_message(
+                    bot,
+                    booking,
+                    notification_client_booking_created(booking),
+                    client_telegram_id=client_telegram_id,
+                )
+            )
     except Exception as err:
+        errors.append(f"unexpected:{err}")
         logger.warning(f"Notification error for created booking #{booking.id}: {err}")
+    await _sync_outbox_delivery(session, booking.id, "booking_created", errors)
 
 
 async def notify_booking_confirmed(
@@ -239,7 +362,8 @@ async def notify_booking_confirmed(
         return
     if sync_cards:
         await sync_booking_messages(session, bot, booking.id)
-    await _notify_client_message(bot, booking, notification_booking_confirmed(booking))
+    errors = await _notify_client_message(bot, booking, notification_booking_confirmed(booking))
+    await _sync_outbox_delivery(session, booking.id, "booking_confirmed", errors)
 
 
 async def notify_booking_cancelled(
@@ -257,14 +381,17 @@ async def notify_booking_cancelled(
         return
     if sync_cards:
         await sync_booking_messages(session, bot, booking.id)
+    errors: List[str] = []
     try:
         cancel_msg = notification_booking_cancelled(booking, actor_role)
         if alert_admins:
-            await _notify_admins(bot, cancel_msg, booking_id=booking.id)
+            errors.extend(await _notify_admins(bot, cancel_msg, booking_id=booking.id))
         if alert_client:
-            await _notify_client_message(bot, booking, cancel_msg)
+            errors.extend(await _notify_client_message(bot, booking, cancel_msg))
     except Exception as err:
+        errors.append(f"unexpected:{err}")
         logger.warning(f"Cancellation notification error for booking #{booking.id}: {err}")
+    await _sync_outbox_delivery(session, booking.id, "booking_cancelled", errors)
 
 
 async def notify_manual_booking_created(
@@ -273,20 +400,125 @@ async def notify_manual_booking_created(
     booking: Booking,
     *,
     actor_admin_id: Optional[int] = None,
+    dedup_sent: bool = False,
 ) -> None:
     """Notify peer admins and assigned master about an admin-created confirmed booking."""
     if not bot or not booking:
         return
+    errors: List[str] = []
     try:
-        await _notify_admins(
-            bot,
-            notification_booking_confirmed(booking),
-            exclude_telegram_id=actor_admin_id,
-            booking_id=booking.id,
+        errors.extend(
+            await _notify_admins(
+                bot,
+                notification_booking_confirmed(booking),
+                exclude_telegram_id=actor_admin_id,
+                booking_id=booking.id,
+            )
         )
-        await _notify_assigned_master(session, bot, booking, is_auto=False)
+        errors.extend(
+            await _notify_assigned_master(
+                session,
+                bot,
+                booking,
+                is_auto=False,
+                dedup_sent=dedup_sent,
+            )
+        )
     except Exception as err:
+        errors.append(f"unexpected:{err}")
         logger.warning(f"Failed to send admin/master manual booking notification: {err}")
+    await _sync_outbox_delivery(session, booking.id, "manual_booking_created", errors)
+
+
+async def process_notification_outbox(
+    session: AsyncSession,
+    bot: Any,
+    *,
+    limit: int = 20,
+) -> int:
+    """Retry pending outbox notifications whose retry window has arrived."""
+    if not bot:
+        return 0
+    now = utc_now()
+    rows = list(
+        (
+            await session.execute(
+                select(NotificationOutbox)
+                .where(
+                    NotificationOutbox.status == "pending",
+                    or_(
+                        NotificationOutbox.next_attempt_at.is_(None),
+                        NotificationOutbox.next_attempt_at <= now,
+                    ),
+                )
+                .order_by(NotificationOutbox.id)
+                .limit(limit)
+            )
+        ).scalars().all()
+    )
+    processed = 0
+    for entry in rows:
+        booking = (
+            await session.execute(
+                select(Booking)
+                .options(
+                    selectinload(Booking.client_user),
+                    selectinload(Booking.master),
+                    selectinload(Booking.service),
+                )
+                .where(Booking.id == entry.booking_id)
+            )
+        ).scalar_one_or_none()
+        if booking is None:
+            entry.status = "failed"
+            entry.last_error = "Booking record not found"
+            await session.commit()
+            continue
+
+        try:
+            payload = json.loads(entry.payload_json or "{}")
+        except ValueError:
+            payload = {}
+
+        if entry.event_type == "booking_created":
+            await notify_booking_created(
+                session,
+                bot,
+                booking,
+                client_telegram_id=payload.get("client_telegram_id"),
+                dedup_sent=True,
+            )
+        elif entry.event_type == "manual_booking_created":
+            await notify_manual_booking_created(
+                session,
+                bot,
+                booking,
+                actor_admin_id=payload.get("actor_admin_id"),
+                dedup_sent=True,
+            )
+        elif entry.event_type == "booking_confirmed":
+            await notify_booking_confirmed(
+                session,
+                bot,
+                booking,
+                sync_cards=bool(payload.get("sync_cards", False)),
+            )
+        elif entry.event_type == "booking_cancelled":
+            await notify_booking_cancelled(
+                session,
+                bot,
+                booking,
+                actor_role=payload.get("actor_role", "client"),
+                alert_admins=bool(payload.get("alert_admins", True)),
+                alert_client=bool(payload.get("alert_client", True)),
+                sync_cards=bool(payload.get("sync_cards", False)),
+            )
+        else:
+            entry.status = "failed"
+            entry.last_error = f"Unknown event_type: {entry.event_type}"
+            await session.commit()
+        processed += 1
+    return processed
 
 
 async def notify_booking_reassigned(
