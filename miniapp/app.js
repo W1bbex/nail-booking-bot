@@ -564,6 +564,7 @@ const app = {
 
   selectSlot(startTime, endTime) {
     this.state.selectedSlot = { startTime, endTime };
+    this._bookingIdempotencyKey = null;
     this.setStep(4);
     this.renderReceipt();
   },
@@ -598,6 +599,12 @@ const app = {
     submitBtn.textContent = "Бронируем время...";
 
     try {
+      if (!this._bookingIdempotencyKey) {
+        this._bookingIdempotencyKey =
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      }
       const payload = {
         master_id: this.state.selectedMaster.id,
         service_id: this.state.selectedService.id,
@@ -610,9 +617,13 @@ const app = {
 
       const result = await this.apiRequest("/api/bookings", {
         method: "POST",
+        headers: {
+          "Idempotency-Key": this._bookingIdempotencyKey,
+        },
         body: JSON.stringify(payload),
       });
 
+      this._bookingIdempotencyKey = null;
       if (result.master) {
         this.state.selectedMaster = result.master;
       }

@@ -2,7 +2,7 @@ from datetime import date, datetime, time
 from typing import Any, Dict, List, Optional
 from aiogram import Bot
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -23,7 +23,14 @@ from core.booking_service import (
     get_moscow_now,
     resolve_manual_client_telegram_id,
 )
+from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.security import normalize_phone
+from core.validation import (
+    normalize_optional_comment,
+    parse_strict_date,
+    parse_strict_time,
+    validate_phone_input,
+)
 from core.catalog_service import (
     block_all_masters_time_interval,
     block_time_interval,
@@ -131,7 +138,7 @@ async def get_admin_schedule(
 def _handle_admin_service_error(e: Exception) -> HTTPException:
     if isinstance(e, PermissionError):
         return HTTPException(status_code=403, detail=str(e))
-    if isinstance(e, LookupError) or "не найден" in str(e).lower():
+    if isinstance(e, LookupError):
         return HTTPException(status_code=404, detail=str(e))
     return HTTPException(status_code=400, detail=str(e))
 
@@ -263,9 +270,9 @@ async def api_admin_block(
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
     try:
-        b_date = datetime.strptime(payload.date, "%Y-%m-%d").date()
-        st = datetime.strptime(payload.start_time, "%H:%M").time()
-        et = datetime.strptime(payload.end_time, "%H:%M").time()
+        b_date = parse_strict_date(payload.date)
+        st = parse_strict_time(payload.start_time)
+        et = parse_strict_time(payload.end_time)
     except (ValueError, TypeError) as parse_err:
         raise HTTPException(
             status_code=400,
@@ -651,13 +658,43 @@ async def api_admin_update_service_price(
 
 
 class AdminManualBookingRequest(BaseModel):
-    master_id: int
-    service_id: int
-    date: str  # YYYY-MM-DD
-    start_time: str  # HH:MM
-    client_name: str
-    client_phone: str
-    comment: Optional[str] = "Создано администратором через Mini App"
+    master_id: int = Field(ge=0)
+    service_id: int = Field(gt=0)
+    date: date
+    start_time: time
+    client_name: str = Field(min_length=2, max_length=100)
+    client_phone: str = Field(min_length=6, max_length=30)
+    comment: Optional[str] = Field(default="Создано администратором через Mini App", max_length=500)
+
+    @field_validator("date", mode="before")
+    @classmethod
+    def _validate_date(cls, v: Any) -> date:
+        return parse_strict_date(v)
+
+    @field_validator("start_time", mode="before")
+    @classmethod
+    def _validate_start_time(cls, v: Any) -> time:
+        return parse_strict_time(v)
+
+    @field_validator("client_name", mode="before")
+    @classmethod
+    def _validate_client_name(cls, v: Any) -> str:
+        if not isinstance(v, str):
+            raise ValueError("Имя клиента должно быть строкой")
+        cleaned = v.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Имя клиента должно содержать минимум 2 символа")
+        return cleaned
+
+    @field_validator("client_phone", mode="before")
+    @classmethod
+    def _validate_client_phone(cls, v: Any) -> str:
+        return validate_phone_input(v)
+
+    @field_validator("comment", mode="before")
+    @classmethod
+    def _validate_comment(cls, v: Any) -> Optional[str]:
+        return normalize_optional_comment(v, max_length=500)
 
 
 @router.post("/manual-booking")
@@ -667,16 +704,9 @@ async def api_admin_manual_booking(
     db: AsyncSession = Depends(get_db),
     bot: Optional[Bot] = Depends(get_bot),
 ) -> Dict[str, Any]:
-    try:
-        b_date = datetime.strptime(payload.date, "%Y-%m-%d").date()
-        st_parts = [int(x) for x in payload.start_time.split(":")]
-        b_time = time(st_parts[0], st_parts[1])
-    except (ValueError, IndexError, TypeError) as parse_err:
-        raise HTTPException(status_code=400, detail=f"Некорректная дата или время: {parse_err}")
-
-    clean_phone = payload.client_phone.strip()
+    clean_phone = payload.client_phone
     norm_phone = normalize_phone(clean_phone)
-    clean_name = payload.client_name.strip() or "Клиент"
+    clean_name = payload.client_name
 
     try:
         target_tg_id = await resolve_manual_client_telegram_id(db, norm_phone or clean_phone)
@@ -688,10 +718,11 @@ async def api_admin_manual_booking(
             client_phone=clean_phone,
             master_id=payload.master_id,
             service_id=payload.service_id,
-            booking_date=b_date,
-            start_time=b_time,
+            booking_date=payload.date,
+            start_time=payload.start_time,
             comment=payload.comment,
             ignore_lead_time=True,
+            outbox_event_type="manual_booking_created",
         )
         confirmed_booking = await confirm_booking(db, booking.id, admin_user.telegram_id)
         booking_result_id = confirmed_booking.id
@@ -722,6 +753,10 @@ async def api_admin_manual_booking(
             "status": booking_result_status,
             "message": "Клиент успешно записан",
         }
+    except EntityNotFoundError as nf_err:
+        raise HTTPException(status_code=404, detail=str(nf_err))
+    except BookingConflictError as conflict_err:
+        raise HTTPException(status_code=409, detail=str(conflict_err))
     except ValueError as val_err:
         raise HTTPException(status_code=400, detail=str(val_err))
     except Exception as exc:

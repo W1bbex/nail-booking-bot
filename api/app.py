@@ -1,14 +1,17 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.routes_admin import router as admin_router
 from api.routes_client import router as client_router
 from core.config import settings
-from core.database import init_db
+from core.database import get_db, init_db
+from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.logger import setup_logger
 
 logger = setup_logger("api.app")
@@ -48,6 +51,7 @@ app.add_middleware(
         "Pragma",
         "If-None-Match",
         "X-Requested-With",
+        "Idempotency-Key",
     ],
 )
 
@@ -65,16 +69,20 @@ async def handle_permission_error(request: Request, exc: PermissionError) -> JSO
     return JSONResponse(status_code=403, content={"detail": str(exc)})
 
 
+@app.exception_handler(EntityNotFoundError)
 @app.exception_handler(LookupError)
 async def handle_lookup_error(request: Request, exc: LookupError) -> JSONResponse:
     return JSONResponse(status_code=404, content={"detail": str(exc)})
 
 
+@app.exception_handler(BookingConflictError)
+async def handle_conflict_error(request: Request, exc: BookingConflictError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
 @app.exception_handler(ValueError)
 async def handle_value_error(request: Request, exc: ValueError) -> JSONResponse:
-    msg = str(exc)
-    status_code = 404 if "не найден" in msg.lower() else 400
-    return JSONResponse(status_code=status_code, content={"detail": msg})
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
 @app.get("/", include_in_schema=False)
@@ -83,10 +91,26 @@ async def root_redirect() -> RedirectResponse:
 
 
 @app.get("/api/health")
-async def health_check() -> dict:
-    return {
-        "status": "ok",
-        "service": "nail-booking-bot",
-        "dev_mode": settings.dev_mode,
-        "database": "sqlite_aiosqlite",
-    }
+async def health_check(db: AsyncSession = Depends(get_db)) -> JSONResponse:
+    try:
+        await db.execute(text("SELECT 1"))
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ok",
+                "service": "nail-booking-bot",
+                "dev_mode": settings.dev_mode,
+                "database": "ok",
+            },
+        )
+    except Exception as exc:
+        logger.error(f"Healthcheck database probe failed: {exc}")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "degraded",
+                "service": "nail-booking-bot",
+                "dev_mode": settings.dev_mode,
+                "database": "error",
+            },
+        )

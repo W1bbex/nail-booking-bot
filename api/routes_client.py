@@ -1,25 +1,38 @@
 from datetime import date, datetime, time
+import hashlib
+import json
 from typing import Any, Dict, List, Optional
 from aiogram import Bot
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from api.dependencies import get_bot
 
-from notifiers.booking_notifier import notify_booking_cancelled, notify_booking_created
+from notifiers.booking_notifier import (
+    enqueue_notification,
+    notify_booking_cancelled,
+    notify_booking_created,
+)
 from core.booking_service import (
     cancel_booking,
     create_booking,
 )
+from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.slot_service import get_available_slots
 from core.config import settings
 from core.database import get_db
 from core.logger import setup_logger
 from core.models import Booking, Master, Service, User
 from core.security import get_current_user
+from core.validation import (
+    normalize_optional_comment,
+    parse_strict_date,
+    parse_strict_time,
+    validate_phone_input,
+)
 
 logger = setup_logger("api.client")
 router = APIRouter(prefix="/api", tags=["client"])
@@ -29,13 +42,43 @@ telegram_bot_instance = None
 
 
 class BookingCreateRequest(BaseModel):
-    master_id: int
-    service_id: int
-    date: str  # YYYY-MM-DD
-    start_time: str  # HH:MM
+    master_id: int = Field(ge=0)
+    service_id: int = Field(gt=0)
+    date: date
+    start_time: time
     client_name: str = Field(min_length=2, max_length=100)
     client_phone: str = Field(min_length=6, max_length=30)
-    comment: Optional[str] = None
+    comment: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("date", mode="before")
+    @classmethod
+    def _validate_date(cls, v: Any) -> date:
+        return parse_strict_date(v)
+
+    @field_validator("start_time", mode="before")
+    @classmethod
+    def _validate_start_time(cls, v: Any) -> time:
+        return parse_strict_time(v)
+
+    @field_validator("client_name", mode="before")
+    @classmethod
+    def _validate_client_name(cls, v: Any) -> str:
+        if not isinstance(v, str):
+            raise ValueError("Имя клиента должно быть строкой")
+        cleaned = v.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Имя клиента должно содержать минимум 2 символа")
+        return cleaned
+
+    @field_validator("client_phone", mode="before")
+    @classmethod
+    def _validate_client_phone(cls, v: Any) -> str:
+        return validate_phone_input(v)
+
+    @field_validator("comment", mode="before")
+    @classmethod
+    def _validate_comment(cls, v: Any) -> Optional[str]:
+        return normalize_optional_comment(v, max_length=500)
 
 
 @router.get("/salon")
@@ -140,13 +183,23 @@ async def api_create_booking(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     bot: Optional[Bot] = Depends(get_bot),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key", max_length=128),
 ) -> Dict[str, Any]:
-    try:
-        b_date = datetime.strptime(payload.date, "%Y-%m-%d").date()
-        parts = [int(x) for x in payload.start_time.split(":")]
-        b_time = time(parts[0], parts[1])
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Ошибка в формате даты или времени: {e}")
+    clean_idem_key = idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
+    idem_hash = None
+    if clean_idem_key:
+        idem_payload = {
+            "master_id": payload.master_id,
+            "service_id": payload.service_id,
+            "date": payload.date.isoformat(),
+            "start_time": payload.start_time.strftime("%H:%M"),
+            "client_name": payload.client_name,
+            "client_phone": payload.client_phone,
+            "comment": payload.comment,
+        }
+        idem_hash = hashlib.sha256(
+            json.dumps(idem_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
 
     try:
         booking = await create_booking(
@@ -156,9 +209,11 @@ async def api_create_booking(
             client_phone=payload.client_phone,
             master_id=payload.master_id,
             service_id=payload.service_id,
-            booking_date=b_date,
-            start_time=b_time,
+            booking_date=payload.date,
+            start_time=payload.start_time,
             comment=payload.comment,
+            idempotency_key=clean_idem_key,
+            idempotency_hash=idem_hash,
         )
 
         # Reload booking with relations for notifications and safe response serialization
@@ -174,7 +229,7 @@ async def api_create_booking(
         full_booking = res.scalar_one_or_none() or booking
 
         # Notify salon admins, masters, and client via Telegram Bot if running
-        if bot and full_booking:
+        if bot and full_booking and not getattr(booking, "_idempotent_replay", False):
             await notify_booking_created(
                 db,
                 bot,
@@ -196,6 +251,10 @@ async def api_create_booking(
             "master": master_info,
             "message": "Заявка на запись успешно оформлена",
         }
+    except EntityNotFoundError as nf_err:
+        raise HTTPException(status_code=404, detail=str(nf_err))
+    except BookingConflictError as conflict_err:
+        raise HTTPException(status_code=409, detail=str(conflict_err))
     except ValueError as val_err:
         raise HTTPException(status_code=400, detail=str(val_err))
     except Exception as exc:
@@ -247,9 +306,14 @@ async def api_cancel_booking(
             is_admin_action=settings.is_admin(current_user.telegram_id),
         )
 
-        # Notify admins and client via Telegram Bot
+        actor_role = "admin" if settings.is_admin(current_user.telegram_id) else "client"
+        await enqueue_notification(
+            db,
+            "booking_cancelled",
+            booking.id,
+            {"actor_role": actor_role, "alert_admins": True, "alert_client": True},
+        )
         if bot:
-            actor_role = "admin" if settings.is_admin(current_user.telegram_id) else "client"
             await notify_booking_cancelled(db, bot, booking, actor_role=actor_role, alert_admins=True)
 
         return {
@@ -260,5 +324,7 @@ async def api_cancel_booking(
         }
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
+    except EntityNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
