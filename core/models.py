@@ -6,10 +6,13 @@ from sqlalchemy import (
     Boolean,
     Date,
     DateTime,
+    DDL,
     ForeignKey,
     Index,
     Integer,
     Numeric,
+    UniqueConstraint,
+    event,
     text,
     String,
     Text,
@@ -149,4 +152,92 @@ class BookingMessage(Base):
     message_id: Mapped[int] = mapped_column(Integer)
     kind: Mapped[str] = mapped_column(String(32), default="admin_card")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+class IdempotencyRecord(Base):
+    __tablename__ = "idempotency_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scope: Mapped[str] = mapped_column(String(64))
+    actor_telegram_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    booking_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("bookings.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    response_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "scope",
+            "actor_telegram_id",
+            "idempotency_key",
+            name="uq_idempotency_scope_actor_key",
+        ),
+    )
+
+
+class NotificationOutbox(Base):
+    __tablename__ = "notification_outbox"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_type: Mapped[str] = mapped_column(String(64), index=True)
+    booking_id: Mapped[int] = mapped_column(
+        ForeignKey("bookings.id", ondelete="CASCADE"), index=True
+    )
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True, index=True
+    )
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+SQLITE_BOOKING_OVERLAP_TRIGGERS = (
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_bookings_no_overlap_insert
+    BEFORE INSERT ON bookings
+    WHEN NEW.status IN ('pending', 'confirmed', 'awaiting_client_choice')
+    BEGIN
+        SELECT RAISE(ABORT, 'BOOKING_MASTER_INTERVAL_OVERLAP')
+        WHERE EXISTS (
+            SELECT 1 FROM bookings
+            WHERE master_id = NEW.master_id
+              AND booking_date = NEW.booking_date
+              AND status IN ('pending', 'confirmed', 'awaiting_client_choice')
+              AND start_time < NEW.end_time
+              AND end_time > NEW.start_time
+        );
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_bookings_no_overlap_update
+    BEFORE UPDATE OF master_id, booking_date, start_time, end_time, status ON bookings
+    WHEN NEW.status IN ('pending', 'confirmed', 'awaiting_client_choice')
+    BEGIN
+        SELECT RAISE(ABORT, 'BOOKING_MASTER_INTERVAL_OVERLAP')
+        WHERE EXISTS (
+            SELECT 1 FROM bookings
+            WHERE master_id = NEW.master_id
+              AND booking_date = NEW.booking_date
+              AND id != NEW.id
+              AND status IN ('pending', 'confirmed', 'awaiting_client_choice')
+              AND start_time < NEW.end_time
+              AND end_time > NEW.start_time
+        );
+    END;
+    """,
+)
+
+for _idx, _ddl_sql in enumerate(SQLITE_BOOKING_OVERLAP_TRIGGERS):
+    event.listen(
+        Booking.__table__,
+        "after_create",
+        DDL(_ddl_sql).execute_if(dialect="sqlite"),
+    )
+
 
