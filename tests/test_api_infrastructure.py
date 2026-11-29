@@ -5,6 +5,7 @@ import pytest
 
 from api.app import app
 from api.dependencies import get_bot
+from core.exceptions import EntityNotFoundError
 
 
 def test_get_bot_from_app_state():
@@ -40,9 +41,9 @@ def test_global_exception_handlers():
     async def route_lookup():
         raise LookupError("Мастер не найден")
 
-    @test_app.get("/test-value-error-not-found")
+    @test_app.get("/test-entity-not-found")
     async def route_not_found():
-        raise ValueError("Услуга не найдена в каталоге")
+        raise EntityNotFoundError("Missing catalog entry")
 
     @test_app.get("/test-value-error-bad-request")
     async def route_bad_request():
@@ -58,7 +59,7 @@ def test_global_exception_handlers():
     assert r_lookup.status_code == 404
     assert r_lookup.json()["detail"] == "Мастер не найден"
 
-    r_not_found = client.get("/test-value-error-not-found")
+    r_not_found = client.get("/test-entity-not-found")
     assert r_not_found.status_code == 404
 
     r_bad = client.get("/test-value-error-bad-request")

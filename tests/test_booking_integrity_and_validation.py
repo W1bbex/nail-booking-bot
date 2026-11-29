@@ -1,0 +1,363 @@
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+import sqlite3
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from api.app import app
+from api.routes_admin import _handle_admin_service_error
+import api.routes_client as routes_client
+from core.booking_service import create_booking
+from core.config import settings
+from core.database import _run_alembic_upgrade, get_db
+from core.exceptions import BookingConflictError, EntityNotFoundError
+from core.models import Booking, Master, NotificationOutbox
+from notifiers.booking_notifier import process_notification_outbox
+
+
+@pytest.mark.asyncio
+async def test_any_master_duplicate_booking_blocked_and_idempotency_key_replays(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    mock_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=1001)),
+        edit_message_text=AsyncMock(),
+    )
+    monkeypatch.setattr(routes_client, "telegram_bot_instance", mock_bot)
+
+    target_date = (date.today() + timedelta(days=4)).strftime("%Y-%m-%d")
+    payload = {
+        "master_id": 0,
+        "service_id": 2,
+        "date": target_date,
+        "start_time": "14:00",
+        "client_name": "Алина Клиент",
+        "client_phone": "+79991112233",
+        "comment": "Без дизайна",
+    }
+
+    # 1. First request with Idempotency-Key creates booking #1
+    res1 = await client.post(
+        "/api/bookings",
+        json=payload,
+        headers={"X-Dev-User-Id": "999000101", "Idempotency-Key": "idem-key-001"},
+    )
+    assert res1.status_code == 200
+    booking_id = res1.json()["booking_id"]
+    first_send_calls = mock_bot.send_message.await_count
+
+    # 2. Replay with same Idempotency-Key returns same booking_id without duplicate notifications
+    res2 = await client.post(
+        "/api/bookings",
+        json=payload,
+        headers={"X-Dev-User-Id": "999000101", "Idempotency-Key": "idem-key-001"},
+    )
+    assert res2.status_code == 200
+    assert res2.json()["booking_id"] == booking_id
+    assert mock_bot.send_message.await_count == first_send_calls
+
+    # 3. Same Idempotency-Key with mismatched payload is rejected
+    res_mismatch = await client.post(
+        "/api/bookings",
+        json={**payload, "start_time": "15:00"},
+        headers={"X-Dev-User-Id": "999000101", "Idempotency-Key": "idem-key-001"},
+    )
+    assert res_mismatch.status_code == 409
+
+    # 4. Second POST without Idempotency-Key for "any master" on same slot must NOT book master #2
+    res_dup = await client.post(
+        "/api/bookings",
+        json=payload,
+        headers={"X-Dev-User-Id": "999000101"},
+    )
+    assert res_dup.status_code == 409
+    assert "активная запись" in res_dup.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_strict_dto_validation_rejects_seconds_bad_phones_and_long_comments(client: AsyncClient):
+    future_date = (date.today() + timedelta(days=5)).strftime("%Y-%m-%d")
+
+    # Seconds component "10:30:99" must not slip through split(":")
+    res_sec = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": 1,
+            "service_id": 2,
+            "date": future_date,
+            "start_time": "10:30:99",
+            "client_name": "Тест",
+            "client_phone": "+79991112233",
+        },
+        headers={"X-Dev-User-Id": "999000101"},
+    )
+    assert res_sec.status_code == 422
+
+    # Non-digit phone junk and >500 comment rejected
+    res_phone = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": 1,
+            "service_id": 2,
+            "date": future_date,
+            "start_time": "10:30",
+            "client_name": "Тест",
+            "client_phone": "notaphone",
+        },
+        headers={"X-Dev-User-Id": "999000101"},
+    )
+    assert res_phone.status_code == 422
+
+    res_comment = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": 1,
+            "service_id": 2,
+            "date": future_date,
+            "start_time": "10:30",
+            "client_name": "Тест",
+            "client_phone": "+79991112233",
+            "comment": "x" * 501,
+        },
+        headers={"X-Dev-User-Id": "999000101"},
+    )
+    assert res_comment.status_code == 422
+
+    # Admin manual-booking also rejects trailing seconds
+    res_admin_sec = await client.post(
+        "/api/admin/manual-booking",
+        json={
+            "master_id": 1,
+            "service_id": 2,
+            "date": future_date,
+            "start_time": "10:30:99",
+            "client_name": "Тест",
+            "client_phone": "+79991112233",
+        },
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res_admin_sec.status_code == 422
+
+    # Admin block rejects trailing seconds with 400
+    res_block_sec = await client.post(
+        "/api/admin/block",
+        json={
+            "master_id": 1,
+            "date": future_date,
+            "start_time": "10:30:99",
+            "end_time": "12:00",
+        },
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res_block_sec.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_db_interval_overlap_trigger_rejects_staggered_overlap(db_session: AsyncSession):
+    target_date = date.today() + timedelta(days=6)
+
+    b1 = Booking(
+        client_user_id=1,
+        master_id=1,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(14, 0),
+        end_time=time(15, 30),
+        price=2400.0,
+        status="confirmed",
+        client_name="Клиент A",
+        client_phone="+79991112233",
+    )
+    db_session.add(b1)
+    await db_session.commit()
+
+    # Different start_time (15:00) overlapping 14:00-15:30 bypasses unique index, caught by DB trigger
+    b_overlap = Booking(
+        client_user_id=2,
+        master_id=1,
+        service_id=3,
+        booking_date=target_date,
+        start_time=time(15, 0),
+        end_time=time(16, 0),
+        price=1600.0,
+        status="pending",
+        client_name="Клиент B",
+        client_phone="+79994445566",
+    )
+    db_session.add(b_overlap)
+    with pytest.raises(IntegrityError, match="BOOKING_MASTER_INTERVAL_OVERLAP"):
+        await db_session.commit()
+    await db_session.rollback()
+
+    # Non-overlapping boundary 15:30-16:30 succeeds, but updating it back into 15:00-16:00 fails
+    b_next = Booking(
+        client_user_id=2,
+        master_id=1,
+        service_id=3,
+        booking_date=target_date,
+        start_time=time(15, 30),
+        end_time=time(16, 30),
+        price=1600.0,
+        status="pending",
+        client_name="Клиент C",
+        client_phone="+79997778899",
+    )
+    db_session.add(b_next)
+    await db_session.commit()
+
+    b_next.start_time = time(15, 0)
+    b_next.end_time = time(16, 0)
+    with pytest.raises(IntegrityError, match="BOOKING_MASTER_INTERVAL_OVERLAP"):
+        await db_session.commit()
+    await db_session.rollback()
+
+
+@pytest.mark.asyncio
+async def test_transactional_outbox_persists_and_retries_failed_notifications(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+
+    booking = await create_booking(
+        session=db_session,
+        client_telegram_id=999000105,
+        client_name="Ольга",
+        client_phone="+79991234567",
+        master_id=masters[0].id,
+        service_id=2,
+        booking_date=date.today() + timedelta(days=3),
+        start_time=time(12, 0),
+    )
+
+    outbox = (
+        await db_session.execute(
+            select(NotificationOutbox).where(NotificationOutbox.booking_id == booking.id)
+        )
+    ).scalar_one()
+    assert outbox.status == "pending"
+
+    # Admin fails on first delivery attempt, master succeeds
+    async def flaky_send(*args, **kwargs):
+        chat_id = kwargs.get("chat_id") if "chat_id" in kwargs else args[0]
+        if chat_id == 9001:
+            raise RuntimeError("Telegram temporary timeout")
+        return SimpleNamespace(message_id=777)
+
+    flaky_bot = SimpleNamespace(send_message=AsyncMock(side_effect=flaky_send))
+    await process_notification_outbox(db_session, flaky_bot)
+    await db_session.refresh(outbox)
+    assert outbox.status == "pending"
+    assert outbox.attempts == 1
+    assert outbox.next_attempt_at is not None
+
+    # Make retry immediately eligible and recover Telegram availability
+    outbox.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    healthy_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=888))
+    )
+    processed = await process_notification_outbox(db_session, healthy_bot)
+    assert processed == 1
+    await db_session.refresh(outbox)
+    assert outbox.status == "sent"
+    assert outbox.sent_at is not None
+
+    retried_chat_ids = [
+        c.kwargs.get("chat_id") if "chat_id" in c.kwargs else c.args[0]
+        for c in healthy_bot.send_message.await_args_list
+    ]
+    assert 9001 in retried_chat_ids
+    # Master card was already persisted in BookingMessage, so master is not spammed again
+    assert 301 not in retried_chat_ids
+
+
+def test_domain_exceptions_do_not_depend_on_message_text():
+    err_nf = _handle_admin_service_error(EntityNotFoundError("Record vanished"))
+    assert err_nf.status_code == 404
+
+    err_text_only = _handle_admin_service_error(ValueError("Элемент не найден в локальной строке"))
+    assert err_text_only.status_code == 400
+
+    assert isinstance(EntityNotFoundError("x"), LookupError)
+    assert isinstance(BookingConflictError("x"), ValueError)
+
+
+@pytest.mark.asyncio
+async def test_healthcheck_verifies_database_and_reports_503_on_failure(client: AsyncClient):
+    res_ok = await client.get("/api/health")
+    assert res_ok.status_code == 200
+    assert res_ok.json()["status"] == "ok"
+    assert res_ok.json()["database"] == "ok"
+
+    class BrokenSession:
+        async def execute(self, *args, **kwargs):
+            raise RuntimeError("SQLite unavailable")
+
+    async def override_broken_db():
+        yield BrokenSession()
+
+    prev_override = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override_broken_db
+    try:
+        res_err = await client.get("/api/health")
+        assert res_err.status_code == 503
+        assert res_err.json()["status"] == "degraded"
+        assert res_err.json()["database"] == "error"
+    finally:
+        if prev_override is not None:
+            app.dependency_overrides[get_db] = prev_override
+        else:
+            app.dependency_overrides.pop(get_db, None)
+
+
+def test_alembic_upgrade_head_from_scratch_enforces_schema_and_triggers(tmp_path: Path):
+    db_file = tmp_path / "migrated_from_scratch.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    _run_alembic_upgrade(db_url)
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert {"users", "masters", "services", "bookings", "idempotency_records", "notification_outbox"}.issubset(
+            tables
+        )
+        triggers = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+        }
+        assert {"trg_bookings_no_overlap_insert", "trg_bookings_no_overlap_update"}.issubset(triggers)
+
+        # Seed minimal FK rows and verify DB trigger rejects overlapping booking in migrated DB
+        target_day = (date.today() + timedelta(days=10)).isoformat()
+        conn.execute("INSERT INTO users(telegram_id, full_name, role, is_active, created_at) VALUES(1, 'U', 'client', 1, datetime('now'))")
+        conn.execute("INSERT INTO masters(full_name, specialization, experience_years, is_active) VALUES('M', 'S', 2, 1)")
+        conn.execute("INSERT INTO services(category, name, duration_minutes, price, is_active) VALUES('C', 'S', 60, 1000, 1)")
+        conn.execute(
+            "INSERT INTO bookings(client_user_id, master_id, service_id, booking_date, start_time, end_time, price, status, is_any_master, client_name, client_phone, created_at) "
+            "VALUES(1, 1, 1, ?, '14:00:00.000000', '15:30:00.000000', 1000, 'confirmed', 0, 'A', '+79991112233', datetime('now'))",
+            (target_day,),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="BOOKING_MASTER_INTERVAL_OVERLAP"):
+            conn.execute(
+                "INSERT INTO bookings(client_user_id, master_id, service_id, booking_date, start_time, end_time, price, status, is_any_master, client_name, client_phone, created_at) "
+                "VALUES(1, 1, 1, ?, '15:00:00.000000', '16:00:00.000000', 1000, 'pending', 0, 'B', '+79991112233', datetime('now'))",
+                (target_day,),
+            )
+    finally:
+        conn.close()

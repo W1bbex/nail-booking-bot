@@ -810,8 +810,15 @@ async def test_init_db_runs_alembic_and_enforces_numeric_price_and_text_declined
         await database.init_db()
 
         async with temp_session_maker() as session:
+            from pathlib import Path
+            from alembic.config import Config as AlembicConfig
+            from alembic.script import ScriptDirectory
+
+            expected_head = ScriptDirectory.from_config(
+                AlembicConfig(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+            ).get_current_head()
             rev = (await session.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-            assert rev == "2a7f9c1d4b80"
+            assert rev == expected_head
 
             ddl_bookings = (
                 await session.execute(
