@@ -1,6 +1,6 @@
 from unittest.mock import MagicMock
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 import pytest
 
 from api.app import app
@@ -27,7 +27,8 @@ def test_get_bot_fallback_when_app_state_empty(monkeypatch):
     assert result is mock_bot
 
 
-def test_global_exception_handlers():
+@pytest.mark.asyncio
+async def test_global_exception_handlers():
     test_app = FastAPI()
     # Import exception handlers from main app
     for exc_class, handler in app.exception_handlers.items():
@@ -49,22 +50,22 @@ def test_global_exception_handlers():
     async def route_bad_request():
         raise ValueError("Некорректный формат времени")
 
-    client = TestClient(test_app, raise_server_exceptions=False)
+    transport = ASGITransport(app=test_app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r_perm = await client.get("/test-permission-error")
+        assert r_perm.status_code == 403
+        assert r_perm.json()["detail"] == "Доступ запрещен"
 
-    r_perm = client.get("/test-permission-error")
-    assert r_perm.status_code == 403
-    assert r_perm.json()["detail"] == "Доступ запрещен"
+        r_lookup = await client.get("/test-lookup-error")
+        assert r_lookup.status_code == 404
+        assert r_lookup.json()["detail"] == "Мастер не найден"
 
-    r_lookup = client.get("/test-lookup-error")
-    assert r_lookup.status_code == 404
-    assert r_lookup.json()["detail"] == "Мастер не найден"
+        r_not_found = await client.get("/test-entity-not-found")
+        assert r_not_found.status_code == 404
 
-    r_not_found = client.get("/test-entity-not-found")
-    assert r_not_found.status_code == 404
-
-    r_bad = client.get("/test-value-error-bad-request")
-    assert r_bad.status_code == 400
-    assert r_bad.json()["detail"] == "Некорректный формат времени"
+        r_bad = await client.get("/test-value-error-bad-request")
+        assert r_bad.status_code == 400
+        assert r_bad.json()["detail"] == "Некорректный формат времени"
 
 
 def test_alembic_config_resolves():
