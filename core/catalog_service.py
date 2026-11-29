@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from core.config import CONFIG_PATH, get_salon_timezone, settings
+from core.exceptions import DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import BlockedInterval, Booking, Master, Service, User, to_money
 
@@ -186,7 +187,7 @@ async def update_master(
     res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
     master = res.scalar_one_or_none()
     if not master:
-        raise ValueError("Мастер не найден")
+        raise EntityNotFoundError("Мастер не найден")
 
     if full_name is not None:
         clean_name = full_name.strip()
@@ -222,7 +223,7 @@ async def toggle_master_active(
     res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
     master = res.scalar_one_or_none()
     if not master:
-        raise ValueError("Мастер не найден")
+        raise EntityNotFoundError("Мастер не найден")
 
     master.is_active = not master.is_active
     await session.commit()
@@ -242,7 +243,7 @@ async def delete_master(
     res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
     master = res.scalar_one_or_none()
     if not master:
-        raise ValueError("Мастер не найден")
+        raise EntityNotFoundError("Мастер не найден")
 
     active_booking = (await session.execute(
         select(Booking).where(
@@ -328,7 +329,7 @@ async def update_service(
     res = await session.execute(select(Service).where(Service.id == service_id, Service.archived_at.is_(None)))
     service = res.scalar_one_or_none()
     if not service:
-        raise ValueError("Услуга не найдена")
+        raise EntityNotFoundError("Услуга не найдена")
 
     if category is not None:
         clean_cat = category.strip()
@@ -371,7 +372,7 @@ async def delete_service(
     res = await session.execute(select(Service).where(Service.id == service_id, Service.archived_at.is_(None)))
     service = res.scalar_one_or_none()
     if not service:
-        raise ValueError("Услуга не найдена")
+        raise EntityNotFoundError("Услуга не найдена")
 
     active_booking = (await session.execute(
         select(Booking).where(
@@ -407,7 +408,7 @@ async def update_service_price(
     res = await session.execute(select(Service).where(Service.id == service_id))
     service = res.scalar_one_or_none()
     if not service:
-        raise ValueError("Услуга не найдена")
+        raise EntityNotFoundError("Услуга не найдена")
 
     service.price = to_money(new_price)
     await session.commit()
@@ -427,7 +428,7 @@ async def toggle_service_active(
     res = await session.execute(select(Service).where(Service.id == service_id))
     service = res.scalar_one_or_none()
     if not service:
-        raise ValueError("Услуга не найдена")
+        raise EntityNotFoundError("Услуга не найдена")
 
     service.is_active = not service.is_active
     await session.commit()
@@ -510,7 +511,7 @@ async def block_time_interval(
             select(Master).where(Master.id == master_id, Master.archived_at.is_(None))
         )).scalar_one_or_none()
         if not master:
-            raise ValueError(f"Мастер #{master_id} не найден или деактивирован")
+            raise EntityNotFoundError(f"Мастер #{master_id} не найден или деактивирован")
 
         # Check duplicate / overlapping blocked interval for the same master
         existing_block = (await session.execute(
@@ -654,7 +655,7 @@ async def unblock_time_interval(
         )
         interval = res.scalar_one_or_none()
         if not interval:
-            raise ValueError(f"Заблокированный интервал #{interval_id} не найден")
+            raise EntityNotFoundError(f"Заблокированный интервал #{interval_id} не найден")
 
         await session.delete(interval)
         await session.commit()

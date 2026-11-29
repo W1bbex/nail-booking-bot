@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -9,8 +10,18 @@ from sqlalchemy.orm import selectinload
 
 from core.catalog_service import _get_masters_sorted_by_daily_load, get_free_active_masters
 from core.config import settings
+from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
-from core.models import BlockedInterval, Booking, Master, Service, User, to_money
+from core.models import (
+    BlockedInterval,
+    Booking,
+    IdempotencyRecord,
+    Master,
+    NotificationOutbox,
+    Service,
+    User,
+    to_money,
+)
 from core.security import canonical_phone_digits, deterministic_virtual_telegram_id, normalize_phone
 from core.slot_service import add_minutes, get_available_slots, get_moscow_now
 
@@ -24,8 +35,13 @@ ACTIVE_BOOKING_STATUSES = ["pending", "confirmed", "awaiting_client_choice"]
 
 def _is_active_slot_integrity_error(exc: IntegrityError) -> bool:
     err_msg = str(exc).lower()
-    return "idx_unique_active_master_slot" in err_msg or (
-        "unique" in err_msg and any(f in err_msg for f in ("master_id", "booking_date", "start_time"))
+    return (
+        "idx_unique_active_master_slot" in err_msg
+        or "booking_master_interval_overlap" in err_msg
+        or (
+            "unique" in err_msg
+            and any(f in err_msg for f in ("master_id", "booking_date", "start_time"))
+        )
     )
 
 
@@ -90,8 +106,42 @@ async def create_booking(
     start_time: time,
     comment: Optional[str] = None,
     ignore_lead_time: bool = False,
+    outbox_event_type: Optional[str] = "booking_created",
+    idempotency_key: Optional[str] = None,
+    idempotency_hash: Optional[str] = None,
 ) -> Booking:
     async with _booking_lock:
+        if idempotency_key:
+            existing_idem = (
+                await session.execute(
+                    select(IdempotencyRecord).where(
+                        IdempotencyRecord.scope == "create_booking",
+                        IdempotencyRecord.actor_telegram_id == client_telegram_id,
+                        IdempotencyRecord.idempotency_key == idempotency_key,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing_idem is not None:
+                if idempotency_hash and existing_idem.request_hash != idempotency_hash:
+                    raise BookingConflictError(
+                        "Ключ идемпотентности уже использован с другими параметрами записи"
+                    )
+                if existing_idem.booking_id is not None:
+                    existing_booking = (
+                        await session.execute(
+                            select(Booking)
+                            .options(
+                                selectinload(Booking.client_user),
+                                selectinload(Booking.master),
+                                selectinload(Booking.service),
+                            )
+                            .where(Booking.id == existing_idem.booking_id)
+                        )
+                    ).scalar_one_or_none()
+                    if existing_booking is not None:
+                        setattr(existing_booking, "_idempotent_replay", True)
+                        return existing_booking
+
         # Check service
         service = (await session.execute(
             select(Service).where(
@@ -101,7 +151,30 @@ async def create_booking(
             )
         )).scalar_one_or_none()
         if not service:
-            raise ValueError("Услуга не найдена или не активна")
+            raise EntityNotFoundError("Услуга не найдена или не активна")
+
+        # Calculate end time
+        end_time = add_minutes(start_time, service.duration_minutes)
+
+        # Prevent the same client from holding overlapping active bookings across masters
+        user = (await session.execute(
+            select(User).where(User.telegram_id == client_telegram_id)
+        )).scalar_one_or_none()
+        if user is not None:
+            client_overlap = (await session.execute(
+                select(Booking).where(
+                    Booking.client_user_id == user.id,
+                    Booking.booking_date == booking_date,
+                    Booking.status.in_(ACTIVE_BOOKING_STATUSES),
+                    Booking.start_time < end_time,
+                    Booking.end_time > start_time,
+                )
+            )).scalars().first()
+            if client_overlap is not None:
+                raise BookingConflictError(
+                    f"У вас уже есть активная запись на {start_time.strftime('%H:%M')} — "
+                    f"{end_time.strftime('%H:%M')}"
+                )
 
         # Check master or assign least-loaded free master if master_id is 0/None ("Любой мастер")
         is_any_master = not master_id
@@ -123,7 +196,7 @@ async def create_booking(
                     chosen_master = cand
                     break
             if not chosen_master:
-                raise ValueError("На выбранное время нет свободных мастеров")
+                raise BookingConflictError("На выбранное время нет свободных мастеров")
             master = chosen_master
             master_id = master.id
         else:
@@ -135,10 +208,7 @@ async def create_booking(
                 )
             )).scalar_one_or_none()
             if not master:
-                raise ValueError("Мастер не найден или недоступен для записи")
-
-        # Calculate end time
-        end_time = add_minutes(start_time, service.duration_minutes)
+                raise EntityNotFoundError("Мастер не найден или недоступен для записи")
 
         # Check working hours boundary
         start_hour = int(settings.booking.get("work_start_hour", 10))
@@ -189,7 +259,7 @@ async def create_booking(
         )
         existing_conflict = (await session.execute(conflict_stmt)).scalars().first()
         if existing_conflict is not None:
-            raise ValueError(
+            raise BookingConflictError(
                 f"Выбранное время ({start_time.strftime('%H:%M')} — {end_time.strftime('%H:%M')}) "
                 f"уже занято другим клиентом у мастера {master.full_name}"
             )
@@ -203,12 +273,9 @@ async def create_booking(
         )
         existing_block = (await session.execute(block_stmt)).scalars().first()
         if existing_block is not None:
-            raise ValueError(f"Интервал времени заблокирован мастером ({existing_block.reason or 'перерыв'})")
-
-        # Find or create User
-        user = (await session.execute(
-            select(User).where(User.telegram_id == client_telegram_id)
-        )).scalar_one_or_none()
+            raise BookingConflictError(
+                f"Интервал времени заблокирован мастером ({existing_block.reason or 'перерыв'})"
+            )
 
         clean_name = client_name.strip() or "Гость"
         clean_phone = client_phone.strip()
@@ -257,11 +324,32 @@ async def create_booking(
         master_name = master.full_name
         session.add(booking)
         try:
+            await session.flush()
+            if outbox_event_type:
+                session.add(
+                    NotificationOutbox(
+                        event_type=outbox_event_type,
+                        booking_id=booking.id,
+                        payload_json=json.dumps({"client_telegram_id": client_telegram_id}),
+                        status="pending",
+                    )
+                )
+            if idempotency_key:
+                session.add(
+                    IdempotencyRecord(
+                        scope="create_booking",
+                        actor_telegram_id=client_telegram_id,
+                        idempotency_key=idempotency_key,
+                        request_hash=idempotency_hash or "",
+                        booking_id=booking.id,
+                        response_json="{}",
+                    )
+                )
             await session.commit()
         except IntegrityError as e:
             await session.rollback()
             if _is_active_slot_integrity_error(e):
-                raise ValueError(
+                raise BookingConflictError(
                     f"Выбранное время ({start_time.strftime('%H:%M')} — {end_time.strftime('%H:%M')}) "
                     f"уже занято другим клиентом у мастера {master_name}"
                 )
@@ -291,7 +379,7 @@ async def cancel_booking(
         )
         booking = res.scalar_one_or_none()
         if not booking:
-            raise ValueError("Запись не найдена")
+            raise EntityNotFoundError("Запись не найдена")
 
         if booking.status in ["cancelled_by_client", "cancelled_by_admin"]:
             raise ValueError("Запись уже была отменена ранее")
@@ -304,7 +392,7 @@ async def cancel_booking(
         else:
             # Client check
             if not booking.client_user or booking.client_user.telegram_id != actor_telegram_id:
-                raise PermissionError("Вы можете отменять только свои собственные записи")
+                raise DomainPermissionError("Вы можете отменять только свои собственные записи")
 
             # Cancellation deadline check
             allow_hours = int(settings.booking.get("allow_client_cancel_hours", 2))
@@ -329,7 +417,7 @@ async def confirm_booking(
     admin_telegram_id: int,
 ) -> Booking:
     if not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Действие разрешено только администратору или мастеру")
+        raise DomainPermissionError("Действие разрешено только администратору или мастеру")
 
     async with _booking_lock:
         res = await session.execute(
@@ -339,7 +427,7 @@ async def confirm_booking(
         )
         booking = res.scalar_one_or_none()
         if not booking:
-            raise ValueError("Запись не найдена")
+            raise EntityNotFoundError("Запись не найдена")
 
         if booking.status == "confirmed":
             return booking
@@ -363,7 +451,7 @@ async def complete_booking(
     admin_telegram_id: int,
 ) -> Booking:
     if not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Действие разрешено только администратору или мастеру")
+        raise DomainPermissionError("Действие разрешено только администратору или мастеру")
 
     async with _booking_lock:
         res = await session.execute(
@@ -373,7 +461,7 @@ async def complete_booking(
         )
         booking = res.scalar_one_or_none()
         if not booking:
-            raise ValueError("Запись не найдена")
+            raise EntityNotFoundError("Запись не найдена")
 
         if booking.status not in ("confirmed", "pending"):
             raise ValueError(f"Невозможно завершить запись в статусе '{booking.status}'")
@@ -607,7 +695,7 @@ async def admin_reassign_booking(
     admin_telegram_id: int,
 ) -> Booking:
     if not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Действие разрешено только администраторам")
+        raise DomainPermissionError("Действие разрешено только администраторам")
 
     async with _booking_lock:
         booking = (await session.execute(
@@ -620,7 +708,7 @@ async def admin_reassign_booking(
             .where(Booking.id == booking_id)
         )).scalar_one_or_none()
         if not booking:
-            raise ValueError("Запись не найдена")
+            raise EntityNotFoundError("Запись не найдена")
 
         if booking.status not in ("pending", "confirmed", "awaiting_client_choice"):
             raise ValueError(f"Невозможно переназначить запись в статусе '{booking.status}'")
@@ -633,7 +721,7 @@ async def admin_reassign_booking(
             )
         )).scalar_one_or_none()
         if not master:
-            raise ValueError("Мастер не найден")
+            raise EntityNotFoundError("Мастер не найден")
 
         # Check if new master has conflicting active bookings
         conflict_stmt = select(Booking).where(
@@ -646,7 +734,9 @@ async def admin_reassign_booking(
         )
         existing_conflict = (await session.execute(conflict_stmt)).scalars().first()
         if existing_conflict is not None:
-            raise ValueError(f"Мастер {master.full_name} уже занят в это время (запись #{existing_conflict.id})")
+            raise BookingConflictError(
+                f"Мастер {master.full_name} уже занят в это время (запись #{existing_conflict.id})"
+            )
 
         # Check if new master has conflicting blocked intervals
         block_stmt = select(BlockedInterval).where(
@@ -657,7 +747,9 @@ async def admin_reassign_booking(
         )
         existing_block = (await session.execute(block_stmt)).scalars().first()
         if existing_block is not None:
-            raise ValueError(f"Мастер {master.full_name} имеет перерыв в это время ({existing_block.reason or 'перерыв'})")
+            raise BookingConflictError(
+                f"Мастер {master.full_name} имеет перерыв в это время ({existing_block.reason or 'перерыв'})"
+            )
 
         master_name = master.full_name
         booking.master_id = master.id
@@ -671,7 +763,7 @@ async def admin_reassign_booking(
         except IntegrityError as e:
             await session.rollback()
             if _is_active_slot_integrity_error(e):
-                raise ValueError(f"Мастер {master_name} уже занят в это время") from e
+                raise BookingConflictError(f"Мастер {master_name} уже занят в это время") from e
             logger.error(f"Неожиданная ошибка целостности базы данных при переназначении записи #{booking_id}: {e}")
             raise
         await session.refresh(booking)
