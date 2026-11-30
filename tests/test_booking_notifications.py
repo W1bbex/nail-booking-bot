@@ -166,3 +166,272 @@ async def test_notify_manual_booking_created_excludes_actor_and_logs_failures(db
         (await db_session.execute(select(BookingMessage).where(BookingMessage.booking_id == booking.id))).scalars()
     )
     assert any(m.chat_id == 302 and m.kind == "master_card" and m.message_id == 777 for m in tracked)
+
+
+@pytest.mark.asyncio
+async def test_admin_reassign_updates_master_relation_and_notifies_new_master(db_session, monkeypatch):
+    from core.booking_service import admin_reassign_booking
+    from core.config import settings
+    from notifiers.booking_notifier import notify_booking_reassigned
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id, masters[1].telegram_id = 401, 402
+    await db_session.commit()
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+
+    booking = await create_booking(
+        db_session,
+        999000101,
+        "Reassign Client",
+        "+70000000003",
+        masters[0].id,
+        1,
+        get_moscow_now().date() + timedelta(days=5),
+        time(13),
+    )
+
+    reassigned = await admin_reassign_booking(db_session, booking.id, masters[1].id, 9001)
+    assert reassigned.master_id == masters[1].id
+    assert reassigned.master is not None
+    assert reassigned.master.id == masters[1].id
+
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=501)),
+        edit_message_text=AsyncMock(),
+    )
+    await notify_booking_reassigned(db_session, bot, reassigned)
+
+    sent_targets = [c.kwargs.get("chat_id") or c.args[0] for c in bot.send_message.await_args_list]
+    assert 402 in sent_targets
+    assert 401 not in sent_targets
+    client_texts = [
+        (c.kwargs.get("text") if "text" in c.kwargs else c.args[1])
+        for c in bot.send_message.await_args_list
+        if (c.kwargs.get("chat_id") or c.args[0]) == 999000101
+    ]
+    assert len(client_texts) == 1
+    assert masters[1].full_name in client_texts[0]
+    assert masters[0].full_name not in client_texts[0]
+
+
+@pytest.mark.asyncio
+async def test_master_claim_updates_master_relation_in_client_and_admin_notifications(db_session, monkeypatch):
+    from core.booking_service import claim_booking_by_master
+    from core.config import settings
+    from notifiers.booking_notifier import notify_master_claimed
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id, masters[1].telegram_id = 411, 412
+    await db_session.commit()
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9002])
+
+    booking = await create_booking(
+        db_session,
+        999000101,
+        "Any Master Client",
+        "+70000000004",
+        0,
+        1,
+        get_moscow_now().date() + timedelta(days=5),
+        time(15),
+    )
+    assert booking.master_id == masters[0].id
+
+    ok, _msg, claimed = await claim_booking_by_master(db_session, booking.id, 412)
+    assert ok is True
+    assert claimed is not None
+    assert claimed.master_id == masters[1].id
+    assert claimed.master is not None
+    assert claimed.master.id == masters[1].id
+
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=502)),
+        edit_message_text=AsyncMock(),
+    )
+    await notify_master_claimed(db_session, bot, claimed, claimer_telegram_id=412)
+
+    messages_by_chat = {
+        (c.kwargs.get("chat_id") or c.args[0]): (c.kwargs.get("text") if "text" in c.kwargs else c.args[1])
+        for c in bot.send_message.await_args_list
+    }
+    assert masters[1].full_name in messages_by_chat[999000101]
+    assert masters[0].full_name not in messages_by_chat[999000101]
+    assert masters[1].full_name in messages_by_chat[9002]
+    assert masters[0].full_name not in messages_by_chat[9002]
+
+
+@pytest.mark.asyncio
+async def test_outbox_permanent_error_fails_fast_and_skips_delivered_chats(db_session, monkeypatch):
+    from datetime import datetime, timezone
+    from core.config import settings
+    from core.models import NotificationOutbox
+    from notifiers.booking_notifier import enqueue_notification, process_notification_outbox
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001, 9002])
+    booking = await create_booking(
+        db_session, 999000101, "Outbox Client", "+70000000010",
+        1, 1, get_moscow_now().date() + timedelta(days=6), time(11),
+        outbox_event_type=None,
+    )
+
+    # 1. Permanent failure on all targets fails immediately (attempts=1, status='failed')
+    perm_entry = await enqueue_notification(
+        db_session,
+        "booking_cancelled",
+        booking.id,
+        {"actor_role": "client", "alert_admins": False, "alert_client": True},
+    )
+
+    async def blocked_send(*args, **kwargs):
+        raise RuntimeError("Forbidden: bot was blocked by the user")
+
+    blocked_bot = SimpleNamespace(send_message=AsyncMock(side_effect=blocked_send), edit_message_text=AsyncMock())
+    await process_notification_outbox(db_session, blocked_bot, limit=1)
+    await db_session.refresh(perm_entry)
+    assert perm_entry.status == "failed"
+    assert perm_entry.attempts == 1
+
+    # 2. Mixed: 9001 succeeds, 9002 transient fails -> retry sends ONLY to 9002
+    mix_entry = await enqueue_notification(
+        db_session,
+        "booking_cancelled",
+        booking.id,
+        {"actor_role": "client", "alert_admins": True, "alert_client": False},
+    )
+
+    async def partial_send(*args, **kwargs):
+        cid = kwargs.get("chat_id") if "chat_id" in kwargs else args[0]
+        if cid == 9002:
+            raise RuntimeError("Temporary timeout")
+        return SimpleNamespace(message_id=10)
+
+    partial_bot = SimpleNamespace(send_message=AsyncMock(side_effect=partial_send), edit_message_text=AsyncMock())
+    await process_notification_outbox(db_session, partial_bot, limit=1)
+    await db_session.refresh(mix_entry)
+    assert mix_entry.status == "pending"
+
+    mix_entry.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    ok_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=11)), edit_message_text=AsyncMock())
+    await process_notification_outbox(db_session, ok_bot, limit=1)
+    await db_session.refresh(mix_entry)
+    assert mix_entry.status == "sent"
+    retried = [c.kwargs.get("chat_id") or c.args[0] for c in ok_bot.send_message.await_args_list]
+    assert retried == [9002]
+
+
+@pytest.mark.asyncio
+async def test_outbox_updates_oldest_specific_entry_not_newest(db_session, monkeypatch):
+    from core.config import settings
+    from core.models import NotificationOutbox
+    from notifiers.booking_notifier import enqueue_notification, process_notification_outbox
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    booking = await create_booking(
+        db_session, 999000101, "Dual Outbox", "+70000000011",
+        1, 1, get_moscow_now().date() + timedelta(days=6), time(13),
+        outbox_event_type=None,
+    )
+    older = await enqueue_notification(db_session, "booking_confirmed", booking.id, {"sync_cards": False})
+    newer = await enqueue_notification(db_session, "booking_confirmed", booking.id, {"sync_cards": False})
+
+    bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=20)))
+    await process_notification_outbox(db_session, bot, limit=1)
+    await db_session.refresh(older)
+    await db_session.refresh(newer)
+    assert older.status == "sent"
+    assert newer.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_master_claim_sync_redacts_phone_and_skips_declined_master(db_session):
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id, masters[1].telegram_id = 201, 202
+    booking = Booking(
+        client_user_id=1,
+        master_id=2,
+        service_id=1,
+        booking_date=get_moscow_now().date() + timedelta(days=4),
+        start_time=time(12),
+        end_time=time(13),
+        price=2400,
+        status="confirmed",
+        is_any_master=True,
+        declined_master_ids=str(masters[0].id),
+        client_name="Скрытый Клиент",
+        client_phone="+79995554433",
+    )
+    db_session.add(booking)
+    await db_session.commit()
+    db_session.add_all([
+        BookingMessage(booking_id=booking.id, chat_id=201, message_id=10, kind="master_claim"),
+        BookingMessage(booking_id=booking.id, chat_id=202, message_id=11, kind="master_claim"),
+        BookingMessage(booking_id=booking.id, chat_id=999, message_id=12, kind="master_claim"),
+    ])
+    await db_session.commit()
+
+    bot = SimpleNamespace(edit_message_text=AsyncMock())
+    await sync_booking_messages(db_session, bot, booking.id)
+    calls = {c.kwargs["chat_id"]: c.kwargs for c in bot.edit_message_text.await_args_list}
+
+    # Declined master (201) card was NOT overwritten
+    assert 201 not in calls
+    # Non-assigned broadcast recipient (999) does NOT receive client phone or tg://user link
+    assert "+79995554433" not in calls[999]["text"]
+    assert "tg://user" not in calls[999]["text"]
+    # Assigned master (202) gets full details
+    assert "+79995554433" in calls[202]["text"]
+
+
+@pytest.mark.asyncio
+async def test_dashboards_cap_length_under_telegram_limit(db_session):
+    from ui.dashboards import admin_schedule_dashboard, my_bookings_dashboard
+
+    target_date = get_moscow_now().date() + timedelta(days=3)
+    bookings = [
+        Booking(
+            id=i + 1,
+            client_user_id=1,
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(10 + (i % 10), 0),
+            end_time=time(11 + (i % 10), 0),
+            price=2400,
+            status="confirmed",
+            client_name=f"Очень Длинное Имя Клиента Номер {i}",
+            client_phone="+79991112233",
+            comment="Комментарий с пожеланиями по покрытию и дизайну ногтей",
+        )
+        for i in range(30)
+    ]
+    assert len(my_bookings_dashboard(bookings)) <= 4096
+    assert len(admin_schedule_dashboard(bookings, target_date)) <= 4096
+
+
+@pytest.mark.asyncio
+async def test_double_click_confirm_and_claim_flag_idempotent_noop(db_session):
+    from core.booking_service import claim_booking_by_master, confirm_booking
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 501
+    await db_session.commit()
+
+    b1 = await create_booking(
+        db_session, 999000101, "C1", "+70000000012",
+        masters[0].id, 1, get_moscow_now().date() + timedelta(days=7), time(10),
+    )
+    c1 = await confirm_booking(db_session, b1.id, 5568814893)
+    assert getattr(c1, "_just_confirmed") is True
+    c2 = await confirm_booking(db_session, b1.id, 5568814893)
+    assert getattr(c2, "_just_confirmed") is False
+
+    b2 = await create_booking(
+        db_session, 999000101, "C2", "+70000000013",
+        0, 1, get_moscow_now().date() + timedelta(days=7), time(14),
+    )
+    ok1, _, cl1 = await claim_booking_by_master(db_session, b2.id, 501)
+    assert ok1 and getattr(cl1, "_just_claimed") is True
+    ok2, _, cl2 = await claim_booking_by_master(db_session, b2.id, 501)
+    assert ok2 and getattr(cl2, "_just_claimed") is False
