@@ -578,15 +578,26 @@ def test_single_instance_lock_windows_process_alive_check():
     assert SingleInstanceLock._is_pid_running(-5) is False
 
 
-def test_launcher_preview_handles_missing_config_cleanly(monkeypatch):
+def test_launcher_preview_handles_missing_config_cleanly(monkeypatch, capsys):
     import tempfile
     from pathlib import Path
     import launcher
 
+    popen_called = False
+
+    def fake_popen(*args, **kwargs):
+        nonlocal popen_called
+        popen_called = True
+        raise AssertionError("Popen must not be called when config.json is missing")
+
     with tempfile.TemporaryDirectory() as td:
         monkeypatch.setattr(launcher, "ROOT", Path(td))
-        # config.json does not exist in tmp_path, must not raise FileNotFoundError
+        monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
         launcher.preview()
+
+    out = capsys.readouterr().out
+    assert "Файл конфигурации не найден" in out
+    assert popen_called is False
 
 
 @pytest.mark.asyncio
@@ -888,3 +899,21 @@ async def test_init_db_runs_alembic_and_enforces_numeric_price_and_text_declined
             assert b2.id != refreshed.id
     finally:
         await temp_engine.dispose()
+
+
+def test_alembic_upgrade_preserves_app_root_logger_and_file_handler(tmp_path):
+    import logging
+    from logging.handlers import RotatingFileHandler
+    from core.database import _run_alembic_upgrade
+    from core.logger import setup_logger
+
+    setup_logger("test_alembic_logging")
+    root_logger = logging.getLogger()
+    assert root_logger.level == logging.INFO
+    assert any(isinstance(h, RotatingFileHandler) for h in root_logger.handlers)
+
+    db_file = tmp_path / "logging_check.db"
+    _run_alembic_upgrade(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+
+    assert root_logger.level == logging.INFO
+    assert any(isinstance(h, RotatingFileHandler) for h in root_logger.handlers)

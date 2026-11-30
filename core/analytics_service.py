@@ -23,13 +23,18 @@ def calculate_schedule_stats(bookings: Sequence[Booking]) -> Dict[str, Any]:
         Decimal("0.00"),
     )
     expected_revenue = sum(
-        (_booking_price_decimal(b) for b in bookings if b.status in ("confirmed", "completed", "pending")),
+        (
+            _booking_price_decimal(b)
+            for b in bookings
+            if b.status in ("confirmed", "completed", "pending", "awaiting_client_choice")
+        ),
         Decimal("0.00"),
     )
     total_count = len(bookings)
     pending_count = sum(1 for b in bookings if b.status == "pending")
     confirmed_count = sum(1 for b in bookings if b.status == "confirmed")
     completed_count = sum(1 for b in bookings if b.status == "completed")
+    awaiting_choice_count = sum(1 for b in bookings if b.status == "awaiting_client_choice")
     cancelled_count = sum(1 for b in bookings if b.status.startswith("cancelled"))
     avg_check = (
         int(round(revenue / (completed_count + confirmed_count), 0))
@@ -44,6 +49,7 @@ def calculate_schedule_stats(bookings: Sequence[Booking]) -> Dict[str, Any]:
         "pending": pending_count,
         "confirmed": confirmed_count,
         "completed": completed_count,
+        "awaiting_client_choice": awaiting_choice_count,
         "cancelled": cancelled_count,
         "avg_check": avg_check,
     }

@@ -4,7 +4,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -109,8 +109,10 @@ async def create_booking(
     outbox_event_type: Optional[str] = "booking_created",
     idempotency_key: Optional[str] = None,
     idempotency_hash: Optional[str] = None,
+    auto_confirm: bool = False,
 ) -> Booking:
     async with _booking_lock:
+        existing_idem = None
         if idempotency_key:
             existing_idem = (
                 await session.execute(
@@ -155,6 +157,45 @@ async def create_booking(
 
         # Calculate end time
         end_time = add_minutes(start_time, service.duration_minutes)
+
+        # Validate operational hours, slot alignment, past date/time, lead time, and horizon BEFORE master search
+        start_hour = int(settings.booking.get("work_start_hour", 10))
+        end_hour = int(settings.booking.get("work_end_hour", 21))
+        work_end = time(end_hour, 0)
+        if (
+            start_time < time(start_hour, 0)
+            or start_time >= work_end
+            or end_time <= start_time
+            or end_time > work_end
+        ):
+            raise ValueError("Выбранное время выходит за рамки рабочего графика студии")
+
+        slot_step = int(settings.booking.get("slot_step_minutes", 30))
+        if slot_step <= 0:
+            raise ValueError("Шаг слота (slot_step_minutes) должен быть больше 0")
+        offset_minutes = (start_time.hour - start_hour) * 60 + start_time.minute
+        if offset_minutes < 0 or offset_minutes % slot_step != 0 or start_time.second != 0:
+            raise ValueError(f"Время записи должно быть кратно шагу слота ({slot_step} мин)")
+
+        now_moscow = get_moscow_now()
+        slot_dt = datetime.combine(booking_date, start_time)
+        if booking_date < now_moscow.date() or (booking_date == now_moscow.date() and slot_dt < now_moscow):
+            raise ValueError("Нельзя записаться на прошедшее время")
+
+        if not ignore_lead_time:
+            min_lead_minutes = int(settings.booking.get("min_lead_minutes", 30))
+            earliest_allowed = now_moscow + timedelta(minutes=min_lead_minutes)
+            if slot_dt < earliest_allowed:
+                raise ValueError(
+                    f"Запись возможна минимум за {min_lead_minutes} минут до визита"
+                )
+
+        horizon_days = int(settings.booking.get("horizon_days", 14))
+        max_booking_date = now_moscow.date() + timedelta(days=horizon_days)
+        if booking_date > max_booking_date:
+            raise ValueError(
+                f"Запись доступна максимум на {horizon_days} дней вперед (до {max_booking_date.strftime('%d.%m.%Y')})"
+            )
 
         # Prevent the same client from holding overlapping active bookings across masters
         user = (await session.execute(
@@ -209,45 +250,6 @@ async def create_booking(
             )).scalar_one_or_none()
             if not master:
                 raise EntityNotFoundError("Мастер не найден или недоступен для записи")
-
-        # Check working hours boundary
-        start_hour = int(settings.booking.get("work_start_hour", 10))
-        end_hour = int(settings.booking.get("work_end_hour", 21))
-        work_end = time(end_hour, 0)
-        if (
-            start_time < time(start_hour, 0)
-            or start_time >= work_end
-            or end_time <= start_time
-            or end_time > work_end
-        ):
-            raise ValueError("Выбранное время выходит за рамки рабочего графика студии")
-
-        # Check slot step alignment relative to working day start (e.g. 30 or 45 min) and seconds
-        slot_step = int(settings.booking.get("slot_step_minutes", 30))
-        offset_minutes = (start_time.hour - start_hour) * 60 + start_time.minute
-        if offset_minutes < 0 or offset_minutes % slot_step != 0 or start_time.second != 0:
-            raise ValueError(f"Время записи должно быть кратно шагу слота ({slot_step} мин)")
-
-        # Check past date/time, minimum lead time, and booking horizon limit
-        now_moscow = get_moscow_now()
-        slot_dt = datetime.combine(booking_date, start_time)
-        if booking_date < now_moscow.date() or (booking_date == now_moscow.date() and slot_dt < now_moscow):
-            raise ValueError("Нельзя записаться на прошедшее время")
-
-        if not ignore_lead_time:
-            min_lead_minutes = int(settings.booking.get("min_lead_minutes", 30))
-            earliest_allowed = now_moscow + timedelta(minutes=min_lead_minutes)
-            if slot_dt < earliest_allowed:
-                raise ValueError(
-                    f"Запись возможна минимум за {min_lead_minutes} минут до визита"
-                )
-
-        horizon_days = int(settings.booking.get("horizon_days", 14))
-        max_booking_date = now_moscow.date() + timedelta(days=horizon_days)
-        if booking_date > max_booking_date:
-            raise ValueError(
-                f"Запись доступна максимум на {horizon_days} дней вперед (до {max_booking_date.strftime('%d.%m.%Y')})"
-            )
 
         # Strict check for conflicting active bookings (double booking guard)
         conflict_stmt = select(Booking).where(
@@ -305,6 +307,8 @@ async def create_booking(
                     user.phone = clean_phone
                 await session.flush()
 
+        now_utc = datetime.now(timezone.utc)
+        clean_comment = comment.strip() if isinstance(comment, str) else None
         booking = Booking(
             client_user_id=user.id,
             master_id=master.id,
@@ -313,13 +317,14 @@ async def create_booking(
             start_time=start_time,
             end_time=end_time,
             price=to_money(service.price),
-            status="pending",
+            status="confirmed" if auto_confirm else "pending",
             is_any_master=is_any_master,
-            assignment_deadline=calculate_assignment_deadline(booking_date) if is_any_master else None,
+            assignment_deadline=None if auto_confirm else (calculate_assignment_deadline(booking_date) if is_any_master else None),
             client_name=clean_name,
             client_phone=clean_phone,
-            comment=comment.strip() if comment else None,
-            created_at=datetime.now(timezone.utc),
+            comment=clean_comment or None,
+            created_at=now_utc,
+            confirmed_at=now_utc if auto_confirm else None,
         )
         master_name = master.full_name
         session.add(booking)
@@ -335,16 +340,20 @@ async def create_booking(
                     )
                 )
             if idempotency_key:
-                session.add(
-                    IdempotencyRecord(
-                        scope="create_booking",
-                        actor_telegram_id=client_telegram_id,
-                        idempotency_key=idempotency_key,
-                        request_hash=idempotency_hash or "",
-                        booking_id=booking.id,
-                        response_json="{}",
+                if existing_idem is not None:
+                    existing_idem.booking_id = booking.id
+                    existing_idem.request_hash = idempotency_hash or ""
+                else:
+                    session.add(
+                        IdempotencyRecord(
+                            scope="create_booking",
+                            actor_telegram_id=client_telegram_id,
+                            idempotency_key=idempotency_key,
+                            request_hash=idempotency_hash or "",
+                            booking_id=booking.id,
+                            response_json="{}",
+                        )
                     )
-                )
             await session.commit()
         except IntegrityError as e:
             await session.rollback()
@@ -430,6 +439,7 @@ async def confirm_booking(
             raise EntityNotFoundError("Запись не найдена")
 
         if booking.status == "confirmed":
+            setattr(booking, "_just_confirmed", False)
             return booking
 
         if booking.status != "pending":
@@ -441,6 +451,7 @@ async def confirm_booking(
         booking.client_reassign_deadline = None
         await session.commit()
         await session.refresh(booking, attribute_names=["status", "confirmed_at", "assignment_deadline", "client_reassign_deadline"])
+        setattr(booking, "_just_confirmed", True)
         logger.info(f"Booking #{booking.id} confirmed by admin {admin_telegram_id}")
         return booking
 
@@ -503,6 +514,7 @@ async def claim_booking_by_master(
 
         if booking.status == "confirmed":
             if booking.master_id == master.id:
+                setattr(booking, "_just_claimed", False)
                 return True, "Вы уже приняли эту запись", booking
             other_name = booking.master.full_name if booking.master else "другим мастером"
             return False, f"Заказ уже принят мастером {other_name}", booking
@@ -539,6 +551,7 @@ async def claim_booking_by_master(
             return False, f"На это время у вас установлен перерыв ({blocked.reason or 'перерыв'})", booking
 
         booking.master_id = master.id
+        booking.master = master
         booking.status = "confirmed"
         booking.confirmed_at = datetime.now(timezone.utc)
         booking.assignment_deadline = None
@@ -552,6 +565,7 @@ async def claim_booking_by_master(
             logger.error(f"Неожиданная ошибка целостности базы данных при принятии записи #{booking_id}: {e}")
             raise
         await session.refresh(booking)
+        setattr(booking, "_just_claimed", True)
         logger.info(f"Booking #{booking.id} claimed by master {master.full_name} (tg: {master_telegram_id})")
         return True, f"Вы успешно приняли заказ #{booking.id}!", booking
 
@@ -681,6 +695,7 @@ async def client_accept_any_master(
         booking.client_reassign_deadline = None
         booking.assignment_deadline = calculate_assignment_deadline(booking.booking_date)
         booking.master_id = other_free[0].id
+        booking.master = other_free[0]
 
         await session.commit()
         await session.refresh(booking)
@@ -753,6 +768,7 @@ async def admin_reassign_booking(
 
         master_name = master.full_name
         booking.master_id = master.id
+        booking.master = master
         booking.status = "confirmed"
         booking.confirmed_at = datetime.now(timezone.utc)
         booking.client_reassign_deadline = None
@@ -793,50 +809,55 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
         )
         awaiting_list = list(res_awaiting.scalars().all())
         for b in awaiting_list:
-            cur_declined = [int(x) for x in (b.declined_master_ids or "").split(",") if x.strip().isdigit()]
-            other_free = await get_free_active_masters(
-                session,
-                b.booking_date,
-                b.start_time,
-                b.end_time,
-                exclude_ids=cur_declined,
-                exclude_booking_id=b.id,
-            )
-            if other_free:
-                b.is_any_master = True
-                b.status = "pending"
-                b.client_reassign_deadline = None
-                b.assignment_deadline = calculate_assignment_deadline(b.booking_date)
-                b.master_id = other_free[0].id
-                await session.commit()
-                await session.refresh(b)
-                processed_count += 1
-                logger.info(f"Booking #{b.id} client reassign deadline expired -> switched to pending broadcast")
+            try:
+                cur_declined = [int(x) for x in (b.declined_master_ids or "").split(",") if x.strip().isdigit()]
+                other_free = await get_free_active_masters(
+                    session,
+                    b.booking_date,
+                    b.start_time,
+                    b.end_time,
+                    exclude_ids=cur_declined,
+                    exclude_booking_id=b.id,
+                )
+                if other_free:
+                    b.is_any_master = True
+                    b.status = "pending"
+                    b.client_reassign_deadline = None
+                    b.assignment_deadline = calculate_assignment_deadline(b.booking_date)
+                    b.master_id = other_free[0].id
+                    b.master = other_free[0]
+                    await session.commit()
+                    await session.refresh(b)
+                    processed_count += 1
+                    logger.info(f"Booking #{b.id} client reassign deadline expired -> switched to pending broadcast")
 
-                if bot:
-                    notifications_to_send.append((
-                        "awaiting_broadcast",
-                        {
-                            "booking_id": b.id,
-                            "other_free": list(other_free),
-                        },
-                    ))
-            else:
-                b.status = "cancelled_by_admin"
-                b.client_reassign_deadline = None
-                b.assignment_deadline = None
-                await session.commit()
-                await session.refresh(b)
-                processed_count += 1
-                logger.warning(f"Booking #{b.id} client reassign deadline expired with no free masters. Status: cancelled_by_admin.")
+                    if bot:
+                        notifications_to_send.append((
+                            "awaiting_broadcast",
+                            {
+                                "booking_id": b.id,
+                                "other_free": list(other_free),
+                            },
+                        ))
+                else:
+                    b.status = "cancelled_by_admin"
+                    b.client_reassign_deadline = None
+                    b.assignment_deadline = None
+                    await session.commit()
+                    await session.refresh(b)
+                    processed_count += 1
+                    logger.warning(f"Booking #{b.id} client reassign deadline expired with no free masters. Status: cancelled_by_admin.")
 
-                if bot:
-                    notifications_to_send.append((
-                        "unassigned_alert",
-                        {
-                            "booking_id": b.id,
-                        },
-                    ))
+                    if bot:
+                        notifications_to_send.append((
+                            "unassigned_alert",
+                            {
+                                "booking_id": b.id,
+                            },
+                        ))
+            except SQLAlchemyError as db_err:
+                await session.rollback()
+                logger.error(f"Failed to process expired awaiting_client_choice booking #{b.id}: {db_err}", exc_info=True)
 
         # 2. Process pending bookings where assignment_deadline expired
         res_pending = await session.execute(
@@ -856,50 +877,55 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
         auto_assign_enabled = bool(settings.salon.get("auto_assign_on_timeout", True))
 
         for b in pending_list:
-            cur_declined = [int(x) for x in (b.declined_master_ids or "").split(",") if x.strip().isdigit()]
-            other_free = await get_free_active_masters(
-                session,
-                b.booking_date,
-                b.start_time,
-                b.end_time,
-                exclude_ids=cur_declined,
-                exclude_booking_id=b.id,
-            )
+            try:
+                cur_declined = [int(x) for x in (b.declined_master_ids or "").split(",") if x.strip().isdigit()]
+                other_free = await get_free_active_masters(
+                    session,
+                    b.booking_date,
+                    b.start_time,
+                    b.end_time,
+                    exclude_ids=cur_declined,
+                    exclude_booking_id=b.id,
+                )
 
-            if auto_assign_enabled and other_free:
-                best_master = other_free[0]
-                b.master_id = best_master.id
-                b.status = "confirmed"
-                b.confirmed_at = datetime.now(timezone.utc)
-                b.assignment_deadline = None
-                await session.commit()
-                await session.refresh(b, attribute_names=["master_id", "status", "confirmed_at", "assignment_deadline"])
-                processed_count += 1
-                logger.info(f"Booking #{b.id} auto-assigned to master {best_master.full_name} upon timeout")
+                if auto_assign_enabled and other_free:
+                    best_master = other_free[0]
+                    b.master_id = best_master.id
+                    b.master = best_master
+                    b.status = "confirmed"
+                    b.confirmed_at = datetime.now(timezone.utc)
+                    b.assignment_deadline = None
+                    await session.commit()
+                    await session.refresh(b, attribute_names=["master_id", "status", "confirmed_at", "assignment_deadline"])
+                    processed_count += 1
+                    logger.info(f"Booking #{b.id} auto-assigned to master {best_master.full_name} upon timeout")
 
-                if bot:
-                    notifications_to_send.append((
-                        "auto_assigned",
-                        {
-                            "booking_id": b.id,
-                            "best_master": best_master,
-                            "client_telegram_id": b.client_user.telegram_id if b.client_user else None,
-                        },
-                    ))
-            else:
-                b.status = "cancelled_by_admin"
-                b.assignment_deadline = None
-                await session.commit()
-                await session.refresh(b, attribute_names=["status", "assignment_deadline"])
-                processed_count += 1
-                logger.warning(f"Booking #{b.id} expired without auto-assignment. Cancelled and alerting owners.")
-                if bot:
-                    notifications_to_send.append((
-                        "unassigned_alert",
-                        {
-                            "booking_id": b.id,
-                        },
-                    ))
+                    if bot:
+                        notifications_to_send.append((
+                            "auto_assigned",
+                            {
+                                "booking_id": b.id,
+                                "best_master": best_master,
+                                "client_telegram_id": b.client_user.telegram_id if b.client_user else None,
+                            },
+                        ))
+                else:
+                    b.status = "cancelled_by_admin"
+                    b.assignment_deadline = None
+                    await session.commit()
+                    await session.refresh(b, attribute_names=["status", "assignment_deadline"])
+                    processed_count += 1
+                    logger.warning(f"Booking #{b.id} expired without auto-assignment. Cancelled and alerting owners.")
+                    if bot:
+                        notifications_to_send.append((
+                            "unassigned_alert",
+                            {
+                                "booking_id": b.id,
+                            },
+                        ))
+            except SQLAlchemyError as db_err:
+                await session.rollback()
+                logger.error(f"Failed to process expired pending booking #{b.id}: {db_err}", exc_info=True)
 
     # Network I/O is performed completely outside _booking_lock to prevent blocking concurrent bookings
     if bot and notifications_to_send:

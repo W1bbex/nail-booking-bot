@@ -39,6 +39,16 @@ async def get_available_slots(
 ) -> List[Dict[str, Any]]:
     # If master_id is 0 or None, find slots across ANY active master ("Любой мастер")
     if not master_id:
+        service_exists = (await session.execute(
+            select(Service.id).where(
+                Service.id == service_id,
+                Service.is_active.is_(True),
+                Service.archived_at.is_(None),
+            )
+        )).scalar_one_or_none()
+        if service_exists is None:
+            return []
+
         active_masters = await _get_masters_sorted_by_daily_load(session, target_date)
         if not active_masters:
             return []
@@ -95,12 +105,20 @@ async def get_available_slots(
     start_hour = int(settings.booking.get("work_start_hour", 10))
     end_hour = int(settings.booking.get("work_end_hour", 21))
     step_minutes = int(settings.booking.get("slot_step_minutes", 30))
+    if step_minutes <= 0:
+        raise ValueError("Шаг слота (slot_step_minutes) должен быть больше 0")
     duration_minutes = service.duration_minutes
 
     work_start = time(start_hour, 0)
     work_end = time(end_hour, 0)
 
-    # 3. Fetch all active bookings for this master on this date
+    # 3. Current time & booking horizon check before DB queries
+    current_dt = now_override or get_moscow_now()
+    horizon_days = int(settings.booking.get("horizon_days", 14))
+    if target_date < current_dt.date() or target_date > (current_dt.date() + timedelta(days=horizon_days)):
+        return []
+
+    # 4. Fetch all active bookings for this master on this date
     res_bookings = await session.execute(
         select(Booking).where(
             Booking.master_id == master_id,
@@ -110,7 +128,7 @@ async def get_available_slots(
     )
     existing_bookings = res_bookings.scalars().all()
 
-    # 4. Fetch blocked intervals
+    # 5. Fetch blocked intervals
     res_blocks = await session.execute(
         select(BlockedInterval).where(
             BlockedInterval.master_id == master_id,
@@ -119,10 +137,6 @@ async def get_available_slots(
     )
     blocked_intervals = res_blocks.scalars().all()
 
-    # 5. Current time check for today
-    current_dt = now_override or get_moscow_now()
-    if target_date < current_dt.date():
-        return []
     is_today = (target_date == current_dt.date())
     min_lead_minutes = 0 if ignore_lead_time else int(settings.booking.get("min_lead_minutes", 30))
 

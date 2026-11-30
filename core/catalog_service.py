@@ -1,10 +1,11 @@
 import asyncio
 import json
 import os
+import tempfile
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
-from sqlalchemy import and_, func, not_, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -31,23 +32,36 @@ def get_moscow_now() -> datetime:
 def update_salon_settings(salon_data: Dict[str, Any]) -> Dict[str, Any]:
     if "timezone" in salon_data:
         get_salon_timezone(salon_data["timezone"])
-    # Update in-memory settings
-    settings.salon.update(salon_data)
+    new_salon = dict(settings.salon)
+    new_salon.update(salon_data)
 
-    # Persist to config.json atomically
+    # Persist to config.json atomically before mutating in-memory settings
+    tmp_path: Optional[str] = None
     try:
         raw_config: Dict[str, Any] = {}
         if CONFIG_PATH.is_file():
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                raw_config = json.load(f)
-        raw_config["salon"] = settings.salon
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    raw_config = loaded
+        raw_config["salon"] = new_salon
 
-        tmp_path = str(CONFIG_PATH) + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
+        if CONFIG_PATH.parent:
+            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=CONFIG_PATH.parent, prefix=".config_", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(raw_config, f, ensure_ascii=False, indent=2)
         os.replace(tmp_path, CONFIG_PATH)
+        tmp_path = None
+        settings.salon.clear()
+        settings.salon.update(new_salon)
         logger.info("Salon settings updated and persisted to config.json")
     except Exception as e:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         logger.error(f"Failed to persist salon settings to config.json: {e}")
         raise
     return settings.salon
@@ -147,7 +161,7 @@ async def create_master(
     telegram_username: Optional[str] = None,
     admin_telegram_id: Optional[int] = None,
 ) -> Master:
-    if admin_telegram_id and not settings.is_admin(admin_telegram_id):
+    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
 
     clean_name = full_name.strip()
@@ -181,7 +195,7 @@ async def update_master(
     telegram_username: Optional[str] = None,
     admin_telegram_id: Optional[int] = None,
 ) -> Master:
-    if admin_telegram_id and not settings.is_admin(admin_telegram_id):
+    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
 
     res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
@@ -217,7 +231,7 @@ async def toggle_master_active(
     master_id: int,
     admin_telegram_id: Optional[int] = None,
 ) -> Master:
-    if admin_telegram_id and not settings.is_admin(admin_telegram_id):
+    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
 
     res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
@@ -237,32 +251,33 @@ async def delete_master(
     master_id: int,
     admin_telegram_id: Optional[int] = None,
 ) -> Master:
-    if admin_telegram_id and not settings.is_admin(admin_telegram_id):
+    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Удаление мастера доступно только администраторам")
 
-    res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
-    master = res.scalar_one_or_none()
-    if not master:
-        raise EntityNotFoundError("Мастер не найден")
+    async with _get_booking_lock():
+        res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
+        master = res.scalar_one_or_none()
+        if not master:
+            raise EntityNotFoundError("Мастер не найден")
 
-    active_booking = (await session.execute(
-        select(Booking).where(
-            Booking.master_id == master_id,
-            Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-        )
-    )).scalars().first()
-    if active_booking:
-        raise ValueError(
-            f"Невозможно удалить мастера «{master.full_name}»: есть активная запись #{active_booking.id} "
-            f"на {active_booking.booking_date.strftime('%d.%m.%Y')}. Сначала отмените или завершите запись."
-        )
+        active_booking = (await session.execute(
+            select(Booking).where(
+                Booking.master_id == master_id,
+                Booking.status.in_(ACTIVE_BOOKING_STATUSES),
+            )
+        )).scalars().first()
+        if active_booking:
+            raise ValueError(
+                f"Невозможно удалить мастера «{master.full_name}»: есть активная запись #{active_booking.id} "
+                f"на {active_booking.booking_date.strftime('%d.%m.%Y')}. Сначала отмените или завершите запись."
+            )
 
-    master.is_active = False
-    master.archived_at = datetime.now(timezone.utc)
-    await session.commit()
-    await session.refresh(master)
-    logger.info(f"Master #{master.id} '{master.full_name}' archived by admin {admin_telegram_id}")
-    return master
+        master.is_active = False
+        master.archived_at = datetime.now(timezone.utc)
+        await session.commit()
+        await session.refresh(master)
+        logger.info(f"Master #{master.id} '{master.full_name}' archived by admin {admin_telegram_id}")
+        return master
 
 
 async def get_all_services(session: AsyncSession, include_inactive: bool = True) -> List[Service]:
@@ -283,7 +298,7 @@ async def create_service(
     is_active: bool = True,
     admin_telegram_id: Optional[int] = None,
 ) -> Service:
-    if admin_telegram_id and not settings.is_admin(admin_telegram_id):
+    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
 
     clean_name = name.strip()
@@ -294,15 +309,17 @@ async def create_service(
         raise ValueError("Категория услуги не может быть пустой")
     if duration_minutes <= 0:
         raise ValueError("Длительность услуги должна быть больше 0 минут")
-    if price < 0:
+    money_price = to_money(price)
+    if money_price < 0:
         raise ValueError("Цена услуги не может быть отрицательной")
 
+    clean_desc = description.strip() if description is not None else None
     service = Service(
         category=clean_category,
         name=clean_name,
-        description=description.strip() if description else None,
+        description=clean_desc or None,
         duration_minutes=int(duration_minutes),
-        price=to_money(price),
+        price=money_price,
         is_active=bool(is_active),
     )
     session.add(service)
@@ -323,7 +340,7 @@ async def update_service(
     is_active: Optional[bool] = None,
     admin_telegram_id: Optional[int] = None,
 ) -> Service:
-    if admin_telegram_id and not settings.is_admin(admin_telegram_id):
+    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
 
     res = await session.execute(select(Service).where(Service.id == service_id, Service.archived_at.is_(None)))
@@ -349,9 +366,10 @@ async def update_service(
             raise ValueError("Длительность услуги должна быть больше 0")
         service.duration_minutes = int(duration_minutes)
     if price is not None:
-        if price < 0:
+        money_price = to_money(price)
+        if money_price < 0:
             raise ValueError("Цена услуги не может быть отрицательной")
-        service.price = to_money(price)
+        service.price = money_price
     if is_active is not None:
         service.is_active = bool(is_active)
 
@@ -366,32 +384,33 @@ async def delete_service(
     service_id: int,
     admin_telegram_id: Optional[int] = None,
 ) -> Service:
-    if admin_telegram_id and not settings.is_admin(admin_telegram_id):
+    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Удаление услуги доступно только администраторам")
 
-    res = await session.execute(select(Service).where(Service.id == service_id, Service.archived_at.is_(None)))
-    service = res.scalar_one_or_none()
-    if not service:
-        raise EntityNotFoundError("Услуга не найдена")
+    async with _get_booking_lock():
+        res = await session.execute(select(Service).where(Service.id == service_id, Service.archived_at.is_(None)))
+        service = res.scalar_one_or_none()
+        if not service:
+            raise EntityNotFoundError("Услуга не найдена")
 
-    active_booking = (await session.execute(
-        select(Booking).where(
-            Booking.service_id == service_id,
-            Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-        )
-    )).scalars().first()
-    if active_booking:
-        raise ValueError(
-            f"Невозможно удалить услугу «{service.name}»: есть активная запись #{active_booking.id} "
-            f"на {active_booking.booking_date.strftime('%d.%m.%Y')}. Сначала отмените или завершите запись."
-        )
+        active_booking = (await session.execute(
+            select(Booking).where(
+                Booking.service_id == service_id,
+                Booking.status.in_(ACTIVE_BOOKING_STATUSES),
+            )
+        )).scalars().first()
+        if active_booking:
+            raise ValueError(
+                f"Невозможно удалить услугу «{service.name}»: есть активная запись #{active_booking.id} "
+                f"на {active_booking.booking_date.strftime('%d.%m.%Y')}. Сначала отмените или завершите запись."
+            )
 
-    service.is_active = False
-    service.archived_at = datetime.now(timezone.utc)
-    await session.commit()
-    await session.refresh(service)
-    logger.info(f"Service #{service.id} '{service.name}' archived by admin {admin_telegram_id}")
-    return service
+        service.is_active = False
+        service.archived_at = datetime.now(timezone.utc)
+        await session.commit()
+        await session.refresh(service)
+        logger.info(f"Service #{service.id} '{service.name}' archived by admin {admin_telegram_id}")
+        return service
 
 
 async def update_service_price(
@@ -402,15 +421,18 @@ async def update_service_price(
 ) -> Service:
     if not settings.is_admin(admin_telegram_id):
         raise PermissionError("Действие разрешено только администраторам")
-    if new_price <= 0:
+    money_price = to_money(new_price)
+    if money_price <= 0:
         raise ValueError("Цена услуги должна быть больше нуля")
 
-    res = await session.execute(select(Service).where(Service.id == service_id))
+    res = await session.execute(
+        select(Service).where(Service.id == service_id, Service.archived_at.is_(None))
+    )
     service = res.scalar_one_or_none()
     if not service:
         raise EntityNotFoundError("Услуга не найдена")
 
-    service.price = to_money(new_price)
+    service.price = money_price
     await session.commit()
     await session.refresh(service)
     logger.info(f"Service #{service.id} '{service.name}' price updated to {service.price} by admin {admin_telegram_id}")
@@ -425,7 +447,9 @@ async def toggle_service_active(
     if not settings.is_admin(admin_telegram_id):
         raise PermissionError("Действие разрешено только администраторам")
 
-    res = await session.execute(select(Service).where(Service.id == service_id))
+    res = await session.execute(
+        select(Service).where(Service.id == service_id, Service.archived_at.is_(None))
+    )
     service = res.scalar_one_or_none()
     if not service:
         raise EntityNotFoundError("Услуга не найдена")
@@ -494,7 +518,7 @@ async def block_time_interval(
     admin_telegram_id: Optional[int] = None,
     now_override: Optional[datetime] = None,
 ) -> BlockedInterval:
-    if admin_telegram_id and not settings.is_admin(admin_telegram_id):
+    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Блокировка времени доступна только администраторам")
 
     if start_time >= end_time:
@@ -569,7 +593,7 @@ async def block_all_masters_time_interval(
     admin_telegram_id: Optional[int] = None,
     now_override: Optional[datetime] = None,
 ) -> List[BlockedInterval]:
-    if admin_telegram_id and not settings.is_admin(admin_telegram_id):
+    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Блокировка времени доступна только администраторам")
 
     if start_time >= end_time:
@@ -644,7 +668,7 @@ async def unblock_time_interval(
     interval_id: int,
     admin_telegram_id: Optional[int] = None,
 ) -> BlockedInterval:
-    if admin_telegram_id and not settings.is_admin(admin_telegram_id):
+    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Разблокировка времени доступна только администраторам")
 
     async with _get_booking_lock():
@@ -667,6 +691,7 @@ async def get_blocked_intervals(
     session: AsyncSession,
     target_date: Optional[date] = None,
     master_id: Optional[int] = None,
+    min_date: Optional[date] = None,
 ) -> List[BlockedInterval]:
     stmt = (
         select(BlockedInterval)
@@ -675,6 +700,8 @@ async def get_blocked_intervals(
     )
     if target_date:
         stmt = stmt.where(BlockedInterval.booking_date == target_date)
+    if min_date:
+        stmt = stmt.where(BlockedInterval.booking_date >= min_date)
     if master_id:
         stmt = stmt.where(BlockedInterval.master_id == master_id)
     res = await session.execute(stmt)

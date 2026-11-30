@@ -361,3 +361,118 @@ def test_alembic_upgrade_head_from_scratch_enforces_schema_and_triggers(tmp_path
             )
     finally:
         conn.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_routes_return_404_for_missing_entities(client: AsyncClient):
+    headers = {"X-Dev-User-Id": "5568814893"}
+    target_day = (date.today() + timedelta(days=5)).isoformat()
+
+    assert (await client.post("/api/admin/bookings/999999/confirm", headers=headers)).status_code == 404
+    assert (await client.post("/api/admin/bookings/999999/cancel", headers=headers)).status_code == 404
+    assert (await client.post("/api/admin/bookings/999999/complete", headers=headers)).status_code == 404
+    assert (await client.delete("/api/admin/block/999999", headers=headers)).status_code == 404
+    res_blk = await client.post(
+        "/api/admin/block",
+        json={
+            "master_id": 999999,
+            "date": target_day,
+            "start_time": "13:00",
+            "end_time": "14:00",
+            "reason": "Обед",
+        },
+        headers=headers,
+    )
+    assert res_blk.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_any_master_past_date_returns_400_not_409(client: AsyncClient):
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    res = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": 0,
+            "service_id": 1,
+            "date": yesterday,
+            "start_time": "12:00",
+            "client_name": "Прошлое Время",
+            "client_phone": "+79991112233",
+        },
+        headers={"X-Dev-User-Id": "999000101"},
+    )
+    assert res.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_idempotency_key_recovers_when_booking_deleted_set_null(
+    client: AsyncClient,
+    db_session: AsyncSession,
+):
+    from core.models import IdempotencyRecord
+
+    target_day = (date.today() + timedelta(days=6)).isoformat()
+    payload = {
+        "master_id": 1,
+        "service_id": 2,
+        "date": target_day,
+        "start_time": "11:00",
+        "client_name": "Идемпотентный Клиент",
+        "client_phone": "+79991112233",
+    }
+    headers = {"X-Dev-User-Id": "999000101", "Idempotency-Key": "idem-set-null-1"}
+
+    res1 = await client.post("/api/bookings", json=payload, headers=headers)
+    assert res1.status_code == 200
+    first_id = res1.json()["booking_id"]
+
+    # Simulate booking cleanup leaving IdempotencyRecord.booking_id = NULL
+    booking_row = await db_session.get(Booking, first_id)
+    assert booking_row is not None
+    await db_session.delete(booking_row)
+    await db_session.commit()
+
+    idem_row = (
+        await db_session.execute(
+            select(IdempotencyRecord).where(IdempotencyRecord.idempotency_key == "idem-set-null-1")
+        )
+    ).scalar_one()
+    idem_row.booking_id = None
+    await db_session.commit()
+
+    res2 = await client.post("/api/bookings", json=payload, headers=headers)
+    assert res2.status_code == 200
+    recreated_id = res2.json()["booking_id"]
+    await db_session.refresh(idem_row)
+    assert idem_row.booking_id == recreated_id
+
+
+@pytest.mark.asyncio
+async def test_catalog_rejects_zero_admin_id_archived_service_and_non_finite_price(db_session: AsyncSession):
+    from core.catalog_service import create_service, delete_service, toggle_service_active, update_service_price
+    from core.models import to_money
+
+    with pytest.raises(PermissionError):
+        await create_service(db_session, "Категория", "Услуга", admin_telegram_id=0)
+
+    with pytest.raises(ValueError):
+        to_money(float("inf"))
+
+    await delete_service(db_session, 2, admin_telegram_id=5568814893)
+    with pytest.raises(EntityNotFoundError):
+        await toggle_service_active(db_session, 2, admin_telegram_id=5568814893)
+    with pytest.raises(EntityNotFoundError):
+        await update_service_price(db_session, 2, 1500.0, admin_telegram_id=5568814893)
+
+
+@pytest.mark.asyncio
+async def test_salon_settings_validation_and_slot_horizon(client: AsyncClient, db_session: AsyncSession):
+    from core.slot_service import get_available_slots
+
+    headers = {"X-Dev-User-Id": "5568814893"}
+    assert (await client.put("/api/admin/salon", json={"timeout_today_minutes": 0}, headers=headers)).status_code == 422
+    assert (await client.put("/api/admin/salon", json={"timeout_future_minutes": 10**9}, headers=headers)).status_code == 422
+    assert (await client.put("/api/admin/salon", json={"name": "   "}, headers=headers)).status_code == 422
+
+    beyond_horizon = date.today() + timedelta(days=365)
+    assert await get_available_slots(db_session, 1, 1, beyond_horizon) == []
