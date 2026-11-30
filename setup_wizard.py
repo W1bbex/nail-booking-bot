@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -157,17 +158,51 @@ def configure(root: Path = ROOT, *, telegram_only: bool = False) -> bool:
         return False
 
 
+def _atomic_write_text(target: Path, content: str) -> None:
+    if target.parent:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_name, str(target))
+    except Exception:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+
 def _configure(root: Path, *, telegram_only: bool) -> bool:
     from wizard_ui import panel, clear, field, choose
     config_path, env_path = root / "config.json", root / ".env"
-    config = json.loads(config_path.read_text(encoding="utf-8"))
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        panel("Ошибка в config.json", (f"Не удалось прочитать конфигурацию: {exc}",))
+        field("Enter — назад")
+        return False
+    if not isinstance(config, dict):
+        panel("Ошибка в config.json", ("Корневой элемент конфигурации должен быть JSON-объектом.",))
+        field("Enter — назад")
+        return False
+    server = config.get("server")
+    if server is None:
+        server = {}
+        config["server"] = server
+    elif not isinstance(server, dict):
+        panel("Ошибка в config.json", ("Раздел server должен быть JSON-объектом.",))
+        field("Enter — назад")
+        return False
     if not telegram_only:
         choice = choose("Настройка", (("2", "Подключить бота"), ("1", "Локальное демо"), ("0", "Назад")))
         if choice == "0": return False
         if choice == "1":
-            port = int(config["server"].get("port", 8080))
-            config["server"].update(host="127.0.0.1", dev_mode=True, public_url=f"http://127.0.0.1:{port}")
-            config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            port = int(server.get("port", 8080))
+            server.update(host="127.0.0.1", dev_mode=True, public_url=f"http://127.0.0.1:{port}")
+            _atomic_write_text(config_path, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
             return True
     clear()
     panel("1 / 3  ·  Подключаем бота", ("Вставьте токен из @BotFather.", "Enter — проверить. Esc / Ctrl+C — назад."))
@@ -207,7 +242,7 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
         if method == "2":
             while True:
                 value = field("Telegram ID")
-                if value.isdigit() and int(value) > 0:
+                if value.isascii() and value.isdigit() and int(value) > 0:
                     admin = int(value)
                     break
                 show_error("  Введите числовой ID.")
@@ -241,14 +276,9 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
         config["admin_telegram_ids"] = [admin]
         config["server"].update(public_url=url, dev_mode=False)
 
-        # Atomic writes with temporary files to avoid zero-byte corruption
-        tmp_env = env_path.with_suffix(".tmp")
-        tmp_env.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.replace(str(tmp_env), str(env_path))
-
-        tmp_config = config_path.with_suffix(".tmp")
-        tmp_config.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(str(tmp_config), str(config_path))
+        # Atomic writes with unique temporary files to avoid zero-byte corruption
+        _atomic_write_text(env_path, "\n".join(lines) + "\n")
+        _atomic_write_text(config_path, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
 
         clear()
         panel("ГОТОВО · настройки сохранены", (bot_label, f"Владелец: {owner_label}", f"Приложение: {url}/miniapp/"))

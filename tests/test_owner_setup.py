@@ -90,3 +90,16 @@ def test_telegram_auth_error_does_not_expose_token(monkeypatch):
     with pytest.raises(owner_setup.SetupError) as error:
         owner_setup.api_call(secret, "getMe")
     assert secret not in str(error.value)
+
+
+def test_identify_owner_fails_fast_on_auth_or_conflict_error(monkeypatch):
+    def api(token, method, params=None):
+        if method == "getWebhookInfo":
+            return {}
+        raise owner_setup.SetupError("Бот уже запущен в другом месте. Остановите его и повторите настройку.")
+
+    monkeypatch.setattr(owner_setup, "api_call", api)
+    if sys.platform == "win32":
+        monkeypatch.setattr("msvcrt.kbhit", lambda: False)
+    with pytest.raises(owner_setup.SetupError, match="уже запущен"):
+        owner_setup.identify_owner("test", "example_bot", timeout=60)

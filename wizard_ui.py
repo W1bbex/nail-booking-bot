@@ -39,7 +39,7 @@ def field(label: str, default: str = "") -> str:
         key = msvcrt.getwch()
         if key in ("\x1b", "\x03"):
             raise KeyboardInterrupt
-        if key == "\r":
+        if key in ("\r", "\n"):
             print()
             return "".join(chars).strip() or default
         if key == "\b":
@@ -56,11 +56,16 @@ def field(label: str, default: str = "") -> str:
         length = len(visible)
 
 
+def _fallback_choose(title: str, options: tuple, lines=()) -> str:
+    panel(title, lines)
+    for key, label in options:
+        print(f"  {key}. {label}")
+    return field("Выбор", options[0][0])
+
+
 def choose(title: str, options: tuple, lines=()) -> str:
     if os.name != "nt" or not sys.stdin.isatty() or not sys.stdout.isatty():
-        panel(title, lines)
-        for key, label in options: print(f"  {key}. {label}")
-        return field("Выбор", options[0][0])
+        return _fallback_choose(title, options, lines)
     from console_mouse import ConsoleInput
     from launcher import enable_color
     selected, armed, left = 0, None, False
@@ -106,6 +111,4 @@ def choose(title: str, options: tuple, lines=()) -> str:
                             armed = None
                         left = pressed
     except (OSError, Exception):
-        panel(title, lines)
-        for key, label in options: print(f"  {key}. {label}")
-        return field("Выбор", options[0][0])
+        return _fallback_choose(title, options, lines)

@@ -166,11 +166,19 @@ def test_owner_can_be_confirmed_by_numeric_id(tmp_path, monkeypatch):
     assert result["server"]["public_url"] == "https://example.org/demo"
 
 
-def test_preview_uses_local_demo_without_changing_configuration(monkeypatch):
-    from core.config import Settings
+def test_preview_uses_local_demo_without_changing_configuration(tmp_path, monkeypatch):
+    from core import config as cfg_module
 
+    (tmp_path / "config.json").write_text(
+        json.dumps({"server": {"host": "0.0.0.0", "port": 9090, "dev_mode": False}}),
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text("", encoding="utf-8")
+    monkeypatch.setattr(cfg_module, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(cfg_module, "ENV_PATH", tmp_path / ".env")
     monkeypatch.setenv("NAIL_LOCAL_PREVIEW", "1")
-    settings = Settings()
+    settings = cfg_module.Settings()
     assert settings.dev_mode is True
     assert settings.host == "127.0.0.1"
+    assert settings.port == 9090
     assert settings.public_url == f"http://127.0.0.1:{settings.port}"

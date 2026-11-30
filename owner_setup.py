@@ -70,8 +70,12 @@ def identify_owner(token: str, username: str, *, timeout: float = 180, expected_
     while time.monotonic() < deadline:
         try:
             import msvcrt
-            if msvcrt.kbhit() and msvcrt.getwch() == "\x1b":
-                return None
+            if msvcrt.kbhit():
+                key = msvcrt.getwch()
+                if key == "\x1b":
+                    return None
+                if key in ("\x00", "\xe0"):
+                    msvcrt.getwch()
         except ImportError:
             pass
         params = {"timeout": 2, "allowed_updates": '["message"]'}
@@ -79,7 +83,10 @@ def identify_owner(token: str, username: str, *, timeout: float = 180, expected_
             params["offset"] = offset
         try:
             updates = api_call(token, "getUpdates", params)
-        except SetupError:
+        except SetupError as exc:
+            err_text = str(exc)
+            if "отклонил токен" in err_text or "уже запущен" in err_text:
+                raise
             time.sleep(1)
             continue
         if not isinstance(updates, list):
@@ -97,7 +104,7 @@ def identify_owner(token: str, username: str, *, timeout: float = 180, expected_
             if (message.get("date", 0) < started or chat.get("type") != "private"
                     or user.get("is_bot") or not user.get("id") or command != "/start"):
                 continue
-            if expected_username and user.get("username", "").casefold() != expected_username.casefold():
+            if expected_username and (user.get("username") or "").casefold() != expected_username.casefold():
                 print("  Это другой аккаунт. Ждём /start от указанного пользователя.")
                 continue
             try:

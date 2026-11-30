@@ -129,6 +129,24 @@ def read_menu_events(console, menu_hit, selected=0, armed=None, left_down=False)
                     left_down = pressed
 
 
+def _stop_process(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
+        process.wait(timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
 def preview() -> None:
     from wizard_ui import panel
     config_path = ROOT / "config.json"
@@ -137,8 +155,15 @@ def preview() -> None:
         return
     try:
         config = json.loads(config_path.read_text(encoding="utf-8"))
-        port = int(config.get("server", {}).get("port", 8080))
-    except (json.JSONDecodeError, ValueError, TypeError) as err:
+        if not isinstance(config, dict):
+            raise ValueError("Корень config.json должен быть объектом")
+        server = config.get("server")
+        if server is None:
+            server = {}
+        elif not isinstance(server, dict):
+            raise ValueError("Поле server должно быть объектом")
+        port = int(server.get("port", 8080))
+    except (json.JSONDecodeError, ValueError, TypeError, OSError) as err:
         panel("Ошибка в config.json", (f"Не удалось прочитать параметры сервера: {err}",))
         return
 
@@ -155,6 +180,7 @@ def preview() -> None:
     def open_when_ready() -> None:
         for _ in range(60):
             if process.poll() is not None:
+                print("\n  Процесс бота завершился до запуска. Проверьте сообщение об ошибке выше.")
                 return
             try:
                 with urllib.request.urlopen(address + "/api/health", timeout=0.5) as response:
@@ -173,20 +199,7 @@ def preview() -> None:
     except (EOFError, KeyboardInterrupt):
         pass
     finally:
-        if process.poll() is None:
-            try:
-                process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
-                process.wait(timeout=10)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    process.terminate()
-                    process.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired):
-                    try:
-                        process.kill()
-                        process.wait(timeout=5)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
+        _stop_process(process)
 
 
 def main() -> None:
@@ -209,16 +222,33 @@ def main() -> None:
                     continue
                 try:
                     config = json.loads(config_path.read_text(encoding="utf-8"))
-                except (json.JSONDecodeError, ValueError) as err:
+                    if not isinstance(config, dict):
+                        raise ValueError("Корень config.json должен быть объектом")
+                    server = config.get("server")
+                    if server is None:
+                        server = {}
+                    elif not isinstance(server, dict):
+                        raise ValueError("Поле server должно быть объектом")
+                except (json.JSONDecodeError, ValueError, TypeError, OSError) as err:
                     panel("Ошибка в config.json", (f"Не удалось прочитать параметры: {err}",))
                     field("Enter — вернуться в меню")
                     continue
 
-                if config.get("server", {}).get("dev_mode", False):
+                if server.get("dev_mode", False):
                     panel("Бот пока не подключён", ("Выберите «Подключить своего бота» в главном меню.",))
                 else:
                     print("  Бот запускается. Ctrl+C — остановить и вернуться.")
-                    subprocess.run([sys.executable, "-u", str(ROOT / "bot.py")], cwd=ROOT, check=False)
+                    process = subprocess.Popen(
+                        [sys.executable, "-u", str(ROOT / "bot.py")],
+                        cwd=ROOT,
+                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+                    )
+                    try:
+                        process.wait()
+                    except KeyboardInterrupt:
+                        _stop_process(process)
+                    finally:
+                        _stop_process(process)
             field("Enter — вернуться в меню")
         except EOFError:
             return
