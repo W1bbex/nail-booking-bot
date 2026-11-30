@@ -82,6 +82,10 @@
         tmr.setDate(now.getDate() + 1);
         target = getLocalDateString(tmr);
         tmrBtn?.classList.add("active");
+      } else if (!target || !/^\d{4}-\d{2}-\d{2}$/.test(target)) {
+        target = getLocalDateString(now);
+        todayBtn?.classList.add("active");
+        modeOrIso = "today";
       }
 
       if (dateInput && target) {
@@ -90,7 +94,7 @@
 
       this.state.adminDate = target;
       const parts = target.split("-");
-      const dFormatted = `${parts[2]}.${parts[1]}.${parts[0]}`;
+      const dFormatted = parts.length === 3 ? `${parts[2]}.${parts[1]}.${parts[0]}` : target;
       const dateLabel = document.getElementById("adminSelectedDateLabel");
       if (dateLabel) {
         dateLabel.textContent = (modeOrIso === "today") ? "сегодня" : (modeOrIso === "tomorrow") ? "завтра" : dFormatted;
@@ -134,13 +138,17 @@
         const masterSelect = document.getElementById("blockMasterSelect");
         if (masterSelect && this.state.masters?.length) {
           masterSelect.innerHTML =
-            this.state.masters.map((m) => `<option value="${m.id}">${m.full_name}</option>`).join("") +
+            this.state.masters.map((m) => `<option value="${m.id}">${escapeHtml(m.full_name)}</option>`).join("") +
             `<option value="0">Все мастера студии</option>`;
         }
         const filterSelect = document.getElementById("adminMasterFilterSelect");
-        if (filterSelect && this.state.masters?.length && filterSelect.options.length <= 1) {
+        if (filterSelect && this.state.masters?.length) {
+          const prevFilter = filterSelect.value || this.state.adminMasterFilter || "all";
           filterSelect.innerHTML = `<option value="all">Все мастера</option>` +
-            this.state.masters.map((m) => `<option value="${m.id}">${m.full_name}</option>`).join("");
+            this.state.masters.map((m) => `<option value="${m.id}">${escapeHtml(m.full_name)}</option>`).join("");
+          const hasPrev = Array.from(filterSelect.options).some((opt) => opt.value === prevFilter);
+          filterSelect.value = hasPrev ? prevFilter : "all";
+          this.state.adminMasterFilter = filterSelect.value;
         }
 
         this.renderAdminBookings();
@@ -162,7 +170,7 @@
                   <strong>${blk.start_time} — ${blk.end_time}</strong> · ${escapeHtml(blk.master_name)}<br>
                   <small style="color:var(--text-muted);">${escapeHtml(blk.reason || "Технический перерыв")}</small>
                 </div>
-                <button class="btn-danger-sm" onclick="app.adminDeleteBlock(${blk.id})">Снять</button>
+                <button class="btn-danger-sm" onclick="app.adminDeleteBlock(${blk.id}, this)">Снять</button>
               </div>
             `
               )
@@ -171,7 +179,7 @@
         }
       } catch (err) {
         console.error("Admin schedule load failed:", err);
-        if (listEl) listEl.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${err.message}</div>`;
+        if (listEl) listEl.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${escapeHtml(err.message)}</div>`;
       }
     },
 
@@ -241,6 +249,7 @@
 
       const statusMap = {
         pending: { label: "Ожидает", cls: "pending" },
+        awaiting_client_choice: { label: "Ожидает выбора", cls: "pending" },
         confirmed: { label: "Подтверждена", cls: "confirmed" },
         completed: { label: "Завершена", cls: "completed" },
         cancelled_by_client: { label: "Отменена клиентом", cls: "cancelled_by_client" },
@@ -249,19 +258,19 @@
 
       listEl.innerHTML = filtered
         .map((b) => {
-          const st = statusMap[b.status] || { label: b.status, cls: "" };
+          const st = statusMap[b.status] || { label: escapeHtml(b.status), cls: "" };
           let actionsHtml = "";
-          if (b.status === "pending") {
+          if (b.status === "pending" || b.status === "awaiting_client_choice") {
             actionsHtml = `
               <div class="admin-booking-actions">
-                <button class="btn-action success" onclick="app.adminConfirmBooking(${b.id})">✓ Подтвердить</button>
-                <button class="btn-action danger" onclick="app.adminCancelBooking(${b.id})">Отклонить</button>
+                <button class="btn-action success" onclick="app.adminConfirmBooking(${b.id}, this)">✓ Подтвердить</button>
+                <button class="btn-action danger" onclick="app.adminCancelBooking(${b.id}, this)">Отклонить</button>
               </div>`;
           } else if (b.status === "confirmed") {
             actionsHtml = `
               <div class="admin-booking-actions">
-                <button class="btn-action complete" onclick="app.adminCompleteBooking(${b.id})">✓ Завершить</button>
-                <button class="btn-action danger" onclick="app.adminCancelBooking(${b.id})">Отменить</button>
+                <button class="btn-action complete" onclick="app.adminCompleteBooking(${b.id}, this)">✓ Завершить</button>
+                <button class="btn-action danger" onclick="app.adminCancelBooking(${b.id}, this)">Отменить</button>
               </div>`;
           }
 
@@ -315,15 +324,34 @@
       if (avgEl) avgEl.textContent = `${avg.toLocaleString("ru-RU")} ₽`;
       if (compEl) compEl.textContent = comp;
 
-      const masterCount = (this.state.masters?.length || 2);
+      const masterCount = this.state.masters?.length || 0;
       const totalPossibleSlots = masterCount * 11;
-      const activeBookings = (comp + conf);
-      const occupancy = Math.min(100, Math.round((activeBookings / totalPossibleSlots) * 100));
+      const activeBookings = comp + conf;
+      const occupancy = totalPossibleSlots > 0
+        ? Math.min(100, Math.round((activeBookings / totalPossibleSlots) * 100))
+        : 0;
       if (occEl) occEl.textContent = `${occupancy}%`;
 
       const masterStatsEl = document.getElementById("adminMasterStatsList");
-      if (masterStatsEl && this.state.masters) {
-        masterStatsEl.innerHTML = this.state.masters
+      if (masterStatsEl) {
+        const masterMap = new Map();
+        (this.state.masters || []).forEach((m) => {
+          masterMap.set(m.id, {
+            id: m.id,
+            full_name: m.full_name,
+            specialization: m.specialization || "Мастер студии",
+          });
+        });
+        (raw.bookings || []).forEach((b) => {
+          if (b.master_id && !masterMap.has(b.master_id)) {
+            masterMap.set(b.master_id, {
+              id: b.master_id,
+              full_name: b.master_name || `Мастер #${b.master_id}`,
+              specialization: "Архивный / скрытый мастер",
+            });
+          }
+        });
+        masterStatsEl.innerHTML = Array.from(masterMap.values())
           .map((m) => {
             const mBookings = (raw.bookings || []).filter((b) => b.master_id === m.id && ["confirmed", "completed"].includes(b.status));
             const mRev = mBookings.reduce((sum, b) => sum + (b.service_price || 0), 0);
@@ -331,7 +359,7 @@
             <div class="master-stat-row">
               <div>
                 <strong style="color:var(--text-main); font-size:13px;">${escapeHtml(m.full_name)}</strong><br>
-                <small style="color:var(--text-muted);">${escapeHtml(m.specialization || "Мастер студии")}</small>
+                <small style="color:var(--text-muted);">${escapeHtml(m.specialization)}</small>
               </div>
               <div style="text-align:right;">
                 <span style="font-weight:700; color:var(--accent-gold); font-size:14px;">${mRev.toLocaleString("ru-RU")} ₽</span><br>
@@ -376,26 +404,28 @@
               </div>
               <div class="admin-service-controls">
                 <button class="btn-action-edit" onclick="app.openServiceModalById(${s.id})">✏️ Изменить</button>
-                <button class="btn-service-toggle ${isActive ? "active" : "inactive"}" onclick="app.toggleServiceActive(${s.id})">
+                <button class="btn-service-toggle ${isActive ? "active" : "inactive"}" onclick="app.toggleServiceActive(${s.id}, this)">
                   ${isActive ? "✓ В каталоге" : "✕ Скрыта"}
                 </button>
-                <button class="btn-action-delete" onclick="app.deleteService(${s.id})" title="Удалить услугу">🗑️</button>
+                <button class="btn-action-delete" onclick="app.deleteService(${s.id}, this)" title="Удалить услугу">🗑️</button>
               </div>
             </div>`;
           })
           .join("");
       } catch (err) {
         console.error("Admin services load failed:", err);
-        listEl.innerHTML = `<div class="slots-empty">Ошибка загрузки услуг: ${err.message}</div>`;
+        listEl.innerHTML = `<div class="slots-empty">Ошибка загрузки услуг: ${escapeHtml(err.message)}</div>`;
       }
     },
 
-    async deleteService(serviceId) {
+    async deleteService(serviceId, btnEl = null) {
+      if (btnEl?.disabled) return;
       const srv = (this.state.adminServicesRaw || []).find((s) => s.id === serviceId);
       const title = srv ? `«${srv.name}»` : `#${serviceId}`;
       const msg = `Удалить услугу ${title} из каталога?`;
 
       const doDelete = async () => {
+        if (btnEl) btnEl.disabled = true;
         try {
           await this.apiRequest(`/api/admin/services/${serviceId}`, { method: "DELETE" });
           tg?.HapticFeedback?.notificationOccurred("success");
@@ -409,6 +439,8 @@
           this.renderServices();
         } catch (err) {
           this.showToast("Ошибка удаления: " + err.message);
+        } finally {
+          if (btnEl) btnEl.disabled = false;
         }
       };
 
@@ -562,30 +594,32 @@
               <div class="admin-master-info">
                 <div class="admin-master-name">${cleanName}</div>
                 <div class="admin-master-meta">${cleanSpec}</div>
-                <div style="font-size:11px; color:var(--text-muted);">Стаж: ${m.experience_years} лет${tgBadge}</div>
+                <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(this.formatExperience(m.experience_years))}${tgBadge}</div>
               </div>
               <div class="admin-service-controls">
                 <button class="btn-action-edit" onclick="app.openMasterModalById(${m.id})">✏️ Изменить</button>
-                <button class="btn-service-toggle ${isActive ? "active" : "inactive"}" onclick="app.toggleMasterActive(${m.id})">
+                <button class="btn-service-toggle ${isActive ? "active" : "inactive"}" onclick="app.toggleMasterActive(${m.id}, this)">
                   ${isActive ? "✓ Активен" : "✕ Отключен"}
                 </button>
-                <button class="btn-action-delete" onclick="app.deleteMaster(${m.id})" title="Удалить мастера">🗑️</button>
+                <button class="btn-action-delete" onclick="app.deleteMaster(${m.id}, this)" title="Удалить мастера">🗑️</button>
               </div>
             </div>`;
           })
           .join("");
       } catch (err) {
         console.error("Admin masters load failed:", err);
-        listEl.innerHTML = `<div class="slots-empty">Ошибка загрузки мастеров: ${err.message}</div>`;
+        listEl.innerHTML = `<div class="slots-empty">Ошибка загрузки мастеров: ${escapeHtml(err.message)}</div>`;
       }
     },
 
-    async deleteMaster(masterId) {
+    async deleteMaster(masterId, btnEl = null) {
+      if (btnEl?.disabled) return;
       const m = (this.state.adminMastersRaw || []).find((item) => item.id === masterId);
       const title = m ? `«${m.full_name}»` : `#${masterId}`;
       const msg = `Удалить мастера ${title} из команды студии?`;
 
       const doDelete = async () => {
+        if (btnEl) btnEl.disabled = true;
         try {
           await this.apiRequest(`/api/admin/masters/${masterId}`, { method: "DELETE" });
           tg?.HapticFeedback?.notificationOccurred("success");
@@ -596,6 +630,8 @@
           this.renderMasters();
         } catch (err) {
           this.showToast("Ошибка удаления: " + err.message);
+        } finally {
+          if (btnEl) btnEl.disabled = false;
         }
       };
 
@@ -704,8 +740,10 @@
       }
     },
 
-    async toggleMasterActive(masterId) {
+    async toggleMasterActive(masterId, btnEl = null) {
+      if (btnEl?.disabled) return;
       tg?.HapticFeedback?.impactOccurred("medium");
+      if (btnEl) btnEl.disabled = true;
       try {
         const res = await this.apiRequest(`/api/admin/masters/${masterId}/toggle`, { method: "POST" });
         this.showToast(`Мастер ${res.is_active ? "активирован" : "отключен"}`);
@@ -716,6 +754,8 @@
         this.renderMasters();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
+      } finally {
+        if (btnEl) btnEl.disabled = false;
       }
     },
 
@@ -818,8 +858,10 @@
       }
     },
 
-    async toggleServiceActive(serviceId) {
+    async toggleServiceActive(serviceId, btnEl = null) {
+      if (btnEl?.disabled) return;
       tg?.HapticFeedback?.impactOccurred("medium");
+      if (btnEl) btnEl.disabled = true;
       try {
         const res = await this.apiRequest(`/api/admin/services/${serviceId}/toggle`, { method: "POST" });
         this.showToast(`Услуга ${res.is_active ? "активирована" : "скрыта из каталога"}`);
@@ -828,6 +870,8 @@
         this.renderServices();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
+      } finally {
+        if (btnEl) btnEl.disabled = false;
       }
     },
   };

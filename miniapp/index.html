@@ -416,7 +416,7 @@
               </div>
             </div>
             <div class="form-group" style="margin-top:10px; display:flex; align-items:center; gap:8px;">
-              <input type="checkbox" id="studioAutoAssignInput" style="accent-color:var(--color-primary); width:18px; height:18px;" checked>
+              <input type="checkbox" id="studioAutoAssignInput" style="accent-color:var(--accent-gold); width:18px; height:18px;" checked>
               <label for="studioAutoAssignInput" style="margin:0; cursor:pointer;">Авто-назначение наименее загруженного мастера по таймауту</label>
             </div>
             <button type="submit" id="studioSaveBtn" class="btn-primary btn-block" style="margin-top:16px;">Сохранить настройки студии</button>
@@ -534,25 +534,6 @@
                 <input type="text" id="manualComment" class="form-input" placeholder="Особые пожелания, дизайн..." style="padding:8px 12px; border-radius:8px; border:1px solid var(--border-color); background:var(--bg-subtle); color:var(--text-main); width:100%;">
               </div>
               <button type="submit" id="manualSubmitBtn" class="btn-primary btn-block" style="margin-top:16px;">Записать и подтвердить</button>
-            </form>
-          </div>
-        </div>
-
-        <!-- Edit Price Modal -->
-        <div id="adminPriceModal" class="modal-overlay hidden">
-          <div class="modal-content card">
-            <div class="modal-header">
-              <h3>Изменить цену услуги</h3>
-              <button class="modal-close" onclick="app.togglePriceModal(false)">✕</button>
-            </div>
-            <form onsubmit="event.preventDefault(); app.submitServicePrice();">
-              <input type="hidden" id="priceServiceId">
-              <div class="form-group">
-                <div id="priceServiceName" style="font-weight:600; color:var(--text-main); font-size:14px; margin-bottom:8px;">Услуга</div>
-                <label>Новая стоимость (₽)</label>
-                <input type="number" id="priceServiceValue" class="form-input" min="100" max="100000" step="50" style="font-size:18px; font-weight:700; padding:8px 12px; border-radius:8px; border:1px solid var(--border-color); background:var(--bg-subtle); color:var(--text-main); width:100%;" required>
-              </div>
-              <button type="submit" class="btn-primary btn-block" style="margin-top:16px;">Сохранить новую цену</button>
             </form>
           </div>
         </div>

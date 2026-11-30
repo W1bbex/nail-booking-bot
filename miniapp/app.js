@@ -12,6 +12,17 @@ function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
+function sanitizeImageUrl(url) {
+  if (!url || typeof url !== "string") return null;
+  try {
+    const parsed = new URL(url, window.location.origin);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.href;
+    }
+  } catch (_) {}
+  return null;
+}
+
 function getLocalDateString(d = new Date()) {
   const year = d.getFullYear();
   const month = String(d.getMonth() + 1).padStart(2, "0");
@@ -127,6 +138,8 @@ const app = {
       const initialTab = this.getInitialTab();
       if (initialTab === "admin" && (this.state.isAdmin || this.state.currentUser?.is_admin)) {
         await this.showTab("admin");
+      } else if (initialTab === "my_bookings" || initialTab === "about") {
+        await this.showTab(initialTab);
       } else {
         await this.showTab("book");
       }
@@ -147,7 +160,7 @@ const app = {
       this.elements.bookView.innerHTML = `
         <div class="slots-empty" style="margin-top: 30px;">
           Не удалось загрузить данные студии.<br>
-          <small>${err.message}</small><br><br>
+          <small>${escapeHtml(err.message)}</small><br><br>
           <button class="btn-primary" onclick="location.reload()">Повторить попытку</button>
         </div>`;
       this.elements.bookView.classList.remove("hidden");
@@ -171,26 +184,34 @@ const app = {
     const bindMask = (phoneInput) => {
       if (!phoneInput) return;
       phoneInput.addEventListener("input", (e) => {
-        let val = e.target.value.replace(/\D/g, "");
-        if (!val) {
+        const raw = e.target.value;
+        const isDeleting = e.inputType && e.inputType.startsWith("delete");
+        let digits = raw.replace(/\D/g, "");
+        if (!digits) {
           e.target.value = "";
           return;
         }
-        if (val.startsWith("7") || val.startsWith("8")) {
-          val = val.substring(1);
+        // Preserve non-Russian international numbers when user explicitly enters '+' with another country code
+        if (raw.trim().startsWith("+") && !digits.startsWith("7") && !digits.startsWith("8")) {
+          e.target.value = "+" + digits.substring(0, 15);
+          return;
         }
-        let formatted = "+7 (";
-        if (val.length > 0) {
-          formatted += val.substring(0, 3);
+        if (digits.startsWith("7") || digits.startsWith("8")) {
+          digits = digits.substring(1);
         }
-        if (val.length >= 4) {
-          formatted += ") " + val.substring(3, 6);
+        if (isDeleting && digits.length === 0) {
+          e.target.value = "";
+          return;
         }
-        if (val.length >= 7) {
-          formatted += "-" + val.substring(6, 8);
+        let formatted = "+7 (" + digits.substring(0, 3);
+        if (digits.length > 3 || (!isDeleting && digits.length === 3)) {
+          formatted += ") " + digits.substring(3, 6);
         }
-        if (val.length >= 9) {
-          formatted += "-" + val.substring(8, 10);
+        if (digits.length > 6 || (!isDeleting && digits.length === 6)) {
+          formatted += "-" + digits.substring(6, 8);
+        }
+        if (digits.length > 8 || (!isDeleting && digits.length === 8)) {
+          formatted += "-" + digits.substring(8, 10);
         }
         e.target.value = formatted;
       });
@@ -211,10 +232,22 @@ const app = {
         this.elements.userNameLabel.textContent = fullName;
       }
       if (this.elements.userAvatar) {
-        if (tgUser.photo_url) {
-          this.elements.userAvatar.innerHTML = `<img src="${tgUser.photo_url}" alt="${first}" class="avatar-img" onerror="this.parentElement.textContent='${(first || 'К')[0].toUpperCase()}';">`;
+        const fallbackChar = (first || "К")[0].toUpperCase();
+        const safePhotoUrl = sanitizeImageUrl(tgUser.photo_url);
+        this.elements.userAvatar.textContent = "";
+        if (safePhotoUrl) {
+          const img = document.createElement("img");
+          img.src = safePhotoUrl;
+          img.alt = first;
+          img.className = "avatar-img";
+          img.addEventListener("error", () => {
+            if (this.elements.userAvatar) {
+              this.elements.userAvatar.textContent = fallbackChar;
+            }
+          });
+          this.elements.userAvatar.appendChild(img);
         } else {
-          this.elements.userAvatar.textContent = (first || "К")[0].toUpperCase();
+          this.elements.userAvatar.textContent = fallbackChar;
         }
       }
       const nameInput = document.getElementById("clientNameInput");
@@ -331,14 +364,28 @@ const app = {
         this.state.isAdmin = true;
         this.elements.adminNavTab?.classList.remove("hidden");
         this.elements.adminRoleBadge?.classList.remove("hidden");
+      } else {
+        this.state.isAdmin = false;
+        this.elements.adminNavTab?.classList.add("hidden");
+        this.elements.adminRoleBadge?.classList.add("hidden");
+        if (this.state.activeTab === "admin") {
+          await this.showTab("book");
+        }
       }
       const phoneInput = document.getElementById("clientPhoneInput");
-      if (phoneInput && user.phone) {
-        phoneInput.value = user.phone;
+      if (phoneInput) {
+        phoneInput.value = user.phone || "";
       }
       const nameInput = document.getElementById("clientNameInput");
-      if (nameInput && user.full_name && !user.full_name.includes("Пользователь")) {
-        nameInput.value = user.full_name;
+      if (nameInput) {
+        if (user.full_name && !user.full_name.includes("Пользователь")) {
+          nameInput.value = user.full_name;
+        } else if (this.state.isDev) {
+          nameInput.value = "";
+        }
+      }
+      if (this.state.activeTab === "my_bookings") {
+        await this.loadMyBookings();
       }
     } catch (e) {
       console.warn("User load failed:", e);
@@ -349,12 +396,17 @@ const app = {
     this.elements.categoryFilters.innerHTML = this.state.categories
       .map(
         (cat, i) => `
-        <button class="category-pill ${i === 0 ? "active" : ""}" 
-                onclick="app.filterCategory('${cat}', this)">
-          ${cat}
+        <button class="category-pill ${i === 0 ? "active" : ""}"
+                data-category="${escapeHtml(cat)}">
+          ${escapeHtml(cat)}
         </button>`
       )
       .join("");
+    this.elements.categoryFilters.querySelectorAll(".category-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.filterCategory(btn.dataset.category || "Все", btn);
+      });
+    });
   },
 
   filterCategory(category, pillEl) {
@@ -421,7 +473,7 @@ const app = {
   renderMasters() {
     const anyMasterCard = `
       <div class="master-card any-master" onclick="app.selectMaster(0)">
-        <div class="master-avatar" style="background:var(--accent-color); color:var(--accent-text); font-weight:700;">✦</div>
+        <div class="master-avatar" style="background:var(--accent-gold); color:#1c1917; font-weight:700;">✦</div>
         <div class="master-info">
           <div class="master-name">Любой свободный мастер</div>
           <div class="master-spec">Ближайшее свободное окно</div>
@@ -434,11 +486,11 @@ const app = {
       .map(
         (m) => `
         <div class="master-card" onclick="app.selectMaster(${m.id})">
-          <div class="master-avatar">${m.full_name[0]}</div>
+          <div class="master-avatar">${escapeHtml((m.full_name || "М")[0])}</div>
           <div class="master-info">
-            <div class="master-name">${m.full_name}</div>
-            <div class="master-spec">${m.specialization}</div>
-            <div class="master-exp">${this.formatExperience(m.experience_years)}</div>
+            <div class="master-name">${escapeHtml(m.full_name)}</div>
+            <div class="master-spec">${escapeHtml(m.specialization)}</div>
+            <div class="master-exp">${escapeHtml(this.formatExperience(m.experience_years))}</div>
           </div>
         </div>`
       )
@@ -513,11 +565,23 @@ const app = {
       return;
     }
 
+    this._slotsRequestSeq = (this._slotsRequestSeq || 0) + 1;
+    const reqSeq = this._slotsRequestSeq;
+    const targetDate = this.state.selectedDate;
+    if (this._slotsAbortController) {
+      this._slotsAbortController.abort();
+    }
+    this._slotsAbortController = typeof AbortController !== "undefined" ? new AbortController() : null;
+
     this.elements.slotsContainer.innerHTML = `<div class="slots-loading">Загружаем свободные слоты...</div>`;
 
     try {
-      const url = `/api/slots?master_id=${this.state.selectedMaster.id}&service_id=${this.state.selectedService.id}&date=${this.state.selectedDate}&include_unavailable=true`;
-      const slots = await this.apiRequest(url);
+      const url = `/api/slots?master_id=${this.state.selectedMaster.id}&service_id=${this.state.selectedService.id}&date=${targetDate}&include_unavailable=true`;
+      const fetchOpts = this._slotsAbortController ? { signal: this._slotsAbortController.signal } : {};
+      const slots = await this.apiRequest(url, fetchOpts);
+      if (reqSeq !== this._slotsRequestSeq) {
+        return;
+      }
 
       const availableCount = slots.filter((s) => s.available !== false).length;
       if (slots.length === 0 || availableCount === 0) {
@@ -525,7 +589,7 @@ const app = {
           <div class="slots-grid" style="margin-top:12px;">
             ${slots.map((slot) => `
               <button class="slot-btn unavailable" disabled>
-                <span>${slot.start_time}</span>
+                <span>${escapeHtml(slot.start_time)}</span>
                 <span class="slot-sub">${slot.reason === "break" ? "перерыв" : "занято"}</span>
               </button>
             `).join("")}
@@ -546,19 +610,22 @@ const app = {
                 const subLabel = slot.reason === "break" ? "перерыв" : "занято";
                 return `
                   <button class="slot-btn unavailable" disabled title="Время недоступно (${subLabel})">
-                    <span>${slot.start_time}</span>
+                    <span>${escapeHtml(slot.start_time)}</span>
                     <span class="slot-sub">${subLabel}</span>
                   </button>`;
               }
               return `
-                <button class="slot-btn" onclick="app.selectSlot('${slot.start_time}', '${slot.end_time}')">
-                  <span>${slot.start_time}</span>
+                <button class="slot-btn" onclick="app.selectSlot('${escapeHtml(slot.start_time)}', '${escapeHtml(slot.end_time)}')">
+                  <span>${escapeHtml(slot.start_time)}</span>
                 </button>`;
             })
             .join("")}
         </div>`;
     } catch (err) {
-      this.elements.slotsContainer.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${err.message}</div>`;
+      if (err?.name === "AbortError" || reqSeq !== this._slotsRequestSeq) {
+        return;
+      }
+      this.elements.slotsContainer.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${escapeHtml(err.message)}</div>`;
     }
   },
 
@@ -652,11 +719,11 @@ const app = {
         </div>
         <div class="receipt-row">
           <span class="receipt-label">Услуга:</span>
-          <span class="receipt-value">${s.name}</span>
+          <span class="receipt-value">${escapeHtml(s.name)}</span>
         </div>
         <div class="receipt-row">
           <span class="receipt-label">Мастер:</span>
-          <span class="receipt-value">${m.full_name}</span>
+          <span class="receipt-value">${escapeHtml(m.full_name)}</span>
         </div>
         <div class="receipt-row">
           <span class="receipt-label">Дата и время:</span>
@@ -758,8 +825,9 @@ const app = {
       const statusLabels = {
         pending: "Ожидает подтверждения",
         confirmed: "Подтверждена",
+        awaiting_client_choice: "Выбор другого мастера",
         cancelled_by_client: "Отменена вами",
-        cancelled_by_admin: "Отменена мастером",
+        cancelled_by_admin: "Отменена студией",
         completed: "Завершена",
       };
 
@@ -767,7 +835,7 @@ const app = {
         .map((b) => {
           const parts = b.date.split("-");
           const dFormatted = `${parts[2]}.${parts[1]}.${parts[0]}`;
-          const isCancelable = ["pending", "confirmed"].includes(b.status);
+          const isCancelable = ["pending", "confirmed", "awaiting_client_choice"].includes(b.status);
 
           return `
           <div class="booking-card">
@@ -784,7 +852,7 @@ const app = {
               <span class="booking-card-price">${b.service_price.toLocaleString("ru-RU")} ₽</span>
               ${
                 isCancelable
-                  ? `<button class="btn-danger" onclick="app.cancelBooking(${b.id})">Отменить</button>`
+                  ? `<button class="btn-danger" onclick="app.cancelBooking(${b.id}, this)">Отменить</button>`
                   : ""
               }
             </div>
@@ -792,19 +860,22 @@ const app = {
         })
         .join("");
     } catch (err) {
-      this.elements.myBookingsList.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${err.message}</div>`;
+      this.elements.myBookingsList.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${escapeHtml(err.message)}</div>`;
     }
   },
 
-  async cancelBooking(bookingId) {
+  async cancelBooking(bookingId, btnEl = null) {
+    if (btnEl?.disabled) return;
     const msg = `Вы действительно хотите отменить запись #${bookingId}?`;
     const doCancel = async () => {
+      if (btnEl) btnEl.disabled = true;
       try {
         await this.apiRequest(`/api/bookings/${bookingId}/cancel`, { method: "POST" });
         this.showToast(`Запись #${bookingId} отменена`);
         await this.loadMyBookings();
       } catch (err) {
         this.showToast("Не удалось отменить запись: " + err.message);
+        if (btnEl) btnEl.disabled = false;
       }
     };
 
@@ -826,6 +897,8 @@ const app = {
     }, 3200);
   },
 };
+
+window.app = app;
 
 // Start application on DOM content loaded
 document.addEventListener("DOMContentLoaded", () => {

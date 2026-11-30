@@ -919,19 +919,6 @@ body {
   color: var(--text-main);
 }
 
-.card-subtitle {
-  font-size: 16px;
-  font-weight: 700;
-  margin-bottom: 8px;
-}
-
-.standards-list {
-  padding-left: 18px;
-  font-size: 13px;
-  color: var(--text-muted);
-  line-height: 1.6;
-}
-
 /* Bottom Navigation */
 .bottom-nav {
   position: fixed;
@@ -1235,6 +1222,8 @@ body {
   padding: 20px;
   max-width: 420px;
   width: 100%;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
 }
 
 .modal-header {
@@ -1479,17 +1468,6 @@ body {
   background: var(--bg-subtle);
   color: var(--text-muted);
   border: 1px solid var(--border-color);
-}
-
-.btn-edit-price {
-  background: none;
-  border: 1px solid var(--border-color);
-  color: var(--accent-gold);
-  padding: 4px 8px;
-  border-radius: var(--radius-sm);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
 }
 
 .admin-analytics-grid {

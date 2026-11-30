@@ -3,51 +3,6 @@
  */
 (function () {
   const AdminModalsModule = {
-    openPriceModal(serviceId, name, currentPrice) {
-      tg?.HapticFeedback?.impactOccurred("light");
-      const modal = document.getElementById("adminPriceModal");
-      const nameEl = document.getElementById("priceServiceName");
-      const idInput = document.getElementById("priceServiceId");
-      const valInput = document.getElementById("priceServiceValue");
-
-      if (modal && idInput && valInput) {
-        idInput.value = serviceId;
-        valInput.value = currentPrice;
-        if (nameEl) nameEl.textContent = name;
-        modal.classList.remove("hidden");
-      }
-    },
-
-    togglePriceModal(show) {
-      const modal = document.getElementById("adminPriceModal");
-      modal?.classList.toggle("hidden", !show);
-    },
-
-    async submitServicePrice() {
-      const serviceId = parseInt(document.getElementById("priceServiceId")?.value || "0");
-      const newPrice = parseFloat(document.getElementById("priceServiceValue")?.value || "0");
-
-      if (!serviceId || newPrice <= 0) {
-        this.showToast("Укажите корректную стоимость");
-        return;
-      }
-
-      try {
-        await this.apiRequest(`/api/admin/services/${serviceId}/price`, {
-          method: "POST",
-          body: JSON.stringify({ price: newPrice }),
-        });
-        tg?.HapticFeedback?.notificationOccurred("success");
-        this.togglePriceModal(false);
-        this.showToast("Стоимость успешно обновлена!");
-        await this.loadAdminServices();
-        await this.loadInitialData();
-        this.renderServices();
-      } catch (err) {
-        this.showToast("Ошибка обновления: " + err.message);
-      }
-    },
-
     toggleManualBookingModal(show) {
       tg?.HapticFeedback?.impactOccurred("light");
       const modal = document.getElementById("adminManualModal");
@@ -57,20 +12,28 @@
         const srvSelect = document.getElementById("manualServiceSelect");
         const mSelect = document.getElementById("manualMasterSelect");
         const dInput = document.getElementById("manualDateInput");
+        const tInput = document.getElementById("manualTimeInput");
+        const cName = document.getElementById("manualClientName");
+        const cPhone = document.getElementById("manualClientPhone");
+        const comment = document.getElementById("manualComment");
 
         if (srvSelect && this.state.services) {
           srvSelect.innerHTML = this.state.services
-            .map((s) => `<option value="${s.id}">${s.name} (${s.price} ₽)</option>`)
+            .map((s) => `<option value="${s.id}">${escapeHtml(s.name)} (${s.price} ₽)</option>`)
             .join("");
         }
         if (mSelect && this.state.masters) {
           mSelect.innerHTML = this.state.masters
-            .map((m) => `<option value="${m.id}">${m.full_name}</option>`)
+            .map((m) => `<option value="${m.id}">${escapeHtml(m.full_name)}</option>`)
             .join("");
         }
         if (dInput) {
           dInput.value = this.state.adminDate;
         }
+        if (tInput) tInput.value = "";
+        if (cName) cName.value = "";
+        if (cPhone) cPhone.value = "";
+        if (comment) comment.value = "";
       }
 
       modal.classList.toggle("hidden", !show);
@@ -118,7 +81,9 @@
       }
     },
 
-    async adminConfirmBooking(bookingId) {
+    async adminConfirmBooking(bookingId, btnEl = null) {
+      if (btnEl?.disabled) return;
+      if (btnEl) btnEl.disabled = true;
       try {
         await this.apiRequest(`/api/admin/bookings/${bookingId}/confirm`, { method: "POST" });
         tg?.HapticFeedback?.notificationOccurred("success");
@@ -126,11 +91,15 @@
         await this.loadAdminSchedule();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
+      } finally {
+        if (btnEl) btnEl.disabled = false;
       }
     },
 
-    async adminCancelBooking(bookingId) {
+    async adminCancelBooking(bookingId, btnEl = null) {
+      if (btnEl?.disabled) return;
       const doCancel = async () => {
+        if (btnEl) btnEl.disabled = true;
         try {
           await this.apiRequest(`/api/admin/bookings/${bookingId}/cancel`, { method: "POST" });
           tg?.HapticFeedback?.notificationOccurred("warning");
@@ -138,6 +107,8 @@
           await this.loadAdminSchedule();
         } catch (err) {
           this.showToast("Ошибка: " + err.message);
+        } finally {
+          if (btnEl) btnEl.disabled = false;
         }
       };
 
@@ -151,7 +122,9 @@
       }
     },
 
-    async adminCompleteBooking(bookingId) {
+    async adminCompleteBooking(bookingId, btnEl = null) {
+      if (btnEl?.disabled) return;
+      if (btnEl) btnEl.disabled = true;
       try {
         await this.apiRequest(`/api/admin/bookings/${bookingId}/complete`, { method: "POST" });
         tg?.HapticFeedback?.notificationOccurred("success");
@@ -159,6 +132,8 @@
         await this.loadAdminSchedule();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
+      } finally {
+        if (btnEl) btnEl.disabled = false;
       }
     },
 
@@ -177,10 +152,14 @@
           dateInput.value = this.state.adminDate || todayIso;
         }
         const masterSelect = document.getElementById("blockMasterSelect");
-        if (masterSelect && this.state.masters?.length && masterSelect.options.length === 0) {
+        if (masterSelect && this.state.masters?.length) {
+          const prevVal = masterSelect.value;
           masterSelect.innerHTML =
-            this.state.masters.map((m) => `<option value="${m.id}">${m.full_name}</option>`).join("") +
+            this.state.masters.map((m) => `<option value="${m.id}">${escapeHtml(m.full_name)}</option>`).join("") +
             `<option value="0">Все мастера студии</option>`;
+          if (prevVal && Array.from(masterSelect.options).some((o) => o.value === prevVal)) {
+            masterSelect.value = prevVal;
+          }
         }
       }
       if (modal) {
@@ -221,6 +200,10 @@
         return;
       }
 
+      const submitBtn = document.querySelector("#blockModal button[type='submit']");
+      if (submitBtn?.disabled) return;
+      if (submitBtn) submitBtn.disabled = true;
+
       try {
         await this.apiRequest("/api/admin/block", {
           method: "POST",
@@ -243,10 +226,14 @@
         }
       } catch (err) {
         this.showBlockModalError("Не удалось заблокировать: " + err.message);
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     },
 
-    async adminDeleteBlock(blockId) {
+    async adminDeleteBlock(blockId, btnEl = null) {
+      if (btnEl?.disabled) return;
+      if (btnEl) btnEl.disabled = true;
       try {
         await this.apiRequest(`/api/admin/block/${blockId}`, { method: "DELETE" });
         tg?.HapticFeedback?.notificationOccurred("success");
@@ -254,6 +241,8 @@
         await this.loadAdminSchedule();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
+      } finally {
+        if (btnEl) btnEl.disabled = false;
       }
     },
   };
