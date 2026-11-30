@@ -1,13 +1,29 @@
 """Prepare the container's server binding without changing salon settings."""
 import json
+import os
+import tempfile
 from pathlib import Path
 
 
 def configure_container(config_path: Path) -> None:
-    config = json.loads(config_path.read_text(encoding="utf-8"))
-    server = config.setdefault("server", {})
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Корень config.json должен быть JSON-объектом")
+    server = raw.get("server")
+    if not isinstance(server, dict):
+        server = {}
+        raw["server"] = server
     server.update(host="0.0.0.0", dev_mode=False)
-    config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    fd, tmp_name = tempfile.mkstemp(dir=config_path.parent, prefix=".config_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp_name, config_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 if __name__ == "__main__":

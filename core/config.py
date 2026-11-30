@@ -8,17 +8,19 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dotenv import load_dotenv
 
-logger = logging.getLogger("core.config")
+from core.logger import setup_logger
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+logger = setup_logger("config")
+
+BASE_DIR = Path(os.environ.get("NAIL_BASE_DIR") or Path(__file__).resolve().parent.parent).resolve()
 ENV_PATH = BASE_DIR / ".env"
 CONFIG_PATH = BASE_DIR / "config.json"
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "studio.db"
 
-# Load environment variables
-load_dotenv(dotenv_path=ENV_PATH)
+# Load environment variables without shell-style interpolation
+load_dotenv(dotenv_path=ENV_PATH, interpolate=False)
 
 
 def get_salon_timezone(name: str) -> ZoneInfo:
@@ -36,7 +38,6 @@ class Settings:
     def __init__(self) -> None:
         # Tier 1: Secrets from environment
         self.bot_token: str = os.getenv("BOT_TOKEN", "").strip()
-        self.secret_key: str = os.getenv("SECRET_KEY", "dev-secret-key").strip()
 
         # Tier 2: Operational config from JSON
         if not CONFIG_PATH.is_file():
@@ -70,13 +71,20 @@ class Settings:
             self.initial_services: List[Dict[str, Any]] = raw_config.get("initial_services") if isinstance(raw_config.get("initial_services"), list) else []
 
             # Server convenience
-            self.host: str = str(self.server.get("host", "127.0.0.1"))
+            raw_host = self.server.get("host")
+            self.host: str = raw_host.strip() if isinstance(raw_host, str) and raw_host.strip() else "127.0.0.1"
             try:
-                self.port: int = int(self.server.get("port", 8080))
+                raw_port = self.server.get("port")
+                self.port: int = int(raw_port) if raw_port is not None and not isinstance(raw_port, bool) else 8080
             except (ValueError, TypeError):
                 logger.warning("Invalid server port in config.json, defaulting to 8080")
                 self.port = 8080
-            self.public_url: str = str(self.server.get("public_url", f"http://{self.host}:{self.port}"))
+            raw_pub = self.server.get("public_url")
+            self.public_url: str = (
+                raw_pub.strip()
+                if isinstance(raw_pub, str) and raw_pub.strip()
+                else f"http://{self.host}:{self.port}"
+            )
             self.dev_mode: bool = bool(self.server.get("dev_mode", False))
             if os.getenv("NAIL_LOCAL_PREVIEW") == "1":
                 self.host = "127.0.0.1"

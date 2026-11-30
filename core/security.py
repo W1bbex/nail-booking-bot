@@ -99,7 +99,7 @@ async def get_current_user(
     is_external = _is_proxied_external(request, x_forwarded_for, x_real_ip)
 
     if settings.dev_mode and not is_external and (not init_data_str or init_data_str.startswith("dev")):
-        if x_dev_user_id and x_dev_user_id.isdigit():
+        if x_dev_user_id and x_dev_user_id.isascii() and x_dev_user_id.isdigit():
             telegram_id = int(x_dev_user_id)
             full_name = f"Тестовый пользователь #{telegram_id}"
         else:
@@ -124,8 +124,8 @@ async def get_current_user(
             parsed = validate_telegram_init_data(init_data_str, settings.bot_token)
             tg_user = parsed.get("user") or {}
             telegram_id = int(tg_user.get("id", 0))
-            first = tg_user.get("first_name", "")
-            last = tg_user.get("last_name", "")
+            first = tg_user.get("first_name") or ""
+            last = tg_user.get("last_name") or ""
             full_name = f"{first} {last}".strip() or "Telegram пользователь"
         except Exception as e:
             logger.warning(f"Auth failed: {e}")
