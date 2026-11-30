@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from logging.config import fileConfig
 from pathlib import Path
 import sys
@@ -27,8 +28,8 @@ config.set_main_option(
     config.attributes.get("database_url") or settings.database_url,
 )
 
-# Interpret the config file for Python logging without silencing existing app loggers.
-if config.config_file_name is not None:
+# Interpret the config file for Python logging only when root logger is not already configured.
+if config.config_file_name is not None and not logging.getLogger().handlers:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata

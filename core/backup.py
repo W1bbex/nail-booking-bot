@@ -1,6 +1,8 @@
 import asyncio
 import os
 import sqlite3
+import tempfile
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -59,14 +61,18 @@ def backup_sqlite_database(
         return None
 
     dest_dir.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    dest_file = dest_dir / f"studio_{timestamp}.db"
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    dest_file = dest_dir / f"studio_{timestamp}_{uuid.uuid4().hex[:6]}.db"
+
+    fd, tmp_name = tempfile.mkstemp(dir=dest_dir, prefix=".studio_", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
 
     try:
-        # sqlite3 native online backup
-        src_conn = sqlite3.connect(str(src_file))
+        # sqlite3 native online backup into unique temp file, then atomic replace
+        src_conn = sqlite3.connect(f"file:{src_file.resolve().as_posix()}?mode=ro", uri=True, timeout=30.0)
         try:
-            dst_conn = sqlite3.connect(str(dest_file))
+            dst_conn = sqlite3.connect(str(tmp_path), timeout=30.0)
             try:
                 src_conn.backup(dst_conn)
             finally:
@@ -74,6 +80,7 @@ def backup_sqlite_database(
         finally:
             src_conn.close()
 
+        os.replace(tmp_path, dest_file)
         logger.info(
             f"Database backup created: {dest_file.name} "
             f"({dest_file.stat().st_size / 1024:.1f} KB)"
@@ -82,9 +89,9 @@ def backup_sqlite_database(
         return dest_file
     except Exception as e:
         logger.error(f"Failed to create database backup: {e}", exc_info=True)
-        if dest_file.exists():
+        if tmp_path.exists():
             try:
-                dest_file.unlink()
+                tmp_path.unlink()
             except OSError:
                 pass
         return None

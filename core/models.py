@@ -1,5 +1,6 @@
 from datetime import date, datetime, time, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import math
 from typing import List, Optional
 from sqlalchemy import (
     BigInteger,
@@ -25,7 +26,14 @@ def to_money(value: Decimal | float | int | str | None) -> Decimal:
     """Convert a numeric or string monetary amount into a 2-decimal Decimal."""
     if value is None:
         return Decimal("0.00")
-    dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("Сумма должна быть конечным числом")
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("Некорректное числовое значение суммы") from exc
+    if not dec.is_finite():
+        raise ValueError("Сумма должна быть конечным числом")
     return dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 

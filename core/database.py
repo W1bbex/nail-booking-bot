@@ -1,16 +1,19 @@
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import AsyncGenerator
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
 
-from core.config import BASE_DIR, settings
+from core.config import settings
 from core.logger import setup_logger
 from core.models import Master, Service, to_money
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 logger = setup_logger("database")
 
@@ -42,7 +45,7 @@ def _run_alembic_upgrade(database_url: str | None = None) -> None:
     from alembic import command
     from alembic.config import Config
 
-    alembic_cfg = Config(str(BASE_DIR / "alembic.ini"))
+    alembic_cfg = Config(str(PROJECT_ROOT / "alembic.ini"))
     if database_url:
         alembic_cfg.attributes["database_url"] = database_url
     command.upgrade(alembic_cfg, "head")
@@ -87,3 +90,15 @@ async def init_db() -> None:
             await session.commit()
 
     logger.info("Database initialized successfully.")
+
+
+async def close_db() -> None:
+    """Checkpoint SQLite WAL and dispose the async engine cleanly on shutdown."""
+    try:
+        async with engine.begin() as conn:
+            if conn.dialect.name == "sqlite":
+                await conn.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+    except Exception as exc:
+        logger.warning(f"SQLite WAL checkpoint on shutdown skipped: {exc}")
+    finally:
+        await engine.dispose()

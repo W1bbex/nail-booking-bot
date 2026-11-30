@@ -1,11 +1,11 @@
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
-from core.logger import setup_logger
+from core.logger import BASE_DIR, setup_logger
 
-BASE_DIR = Path(__file__).resolve().parent.parent
 LOCK_FILE = BASE_DIR / "bot.lock"
 logger = setup_logger("core.lock")
 
@@ -53,13 +53,20 @@ class SingleInstanceLock:
         fd: Optional[int] = None
         try:
             self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR)
+            for attempt in range(3):
+                try:
+                    fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05)
             try:
                 _try_lock_fd(fd)
             except OSError:
                 try:
                     content = self.lock_path.read_text(encoding="utf-8").strip()
-                    if content.isdigit():
+                    if content.isascii() and content.isdigit():
                         logger.warning(f"Another instance is already running with PID {content}.")
                 except OSError:
                     pass
@@ -68,7 +75,7 @@ class SingleInstanceLock:
 
             os.lseek(fd, 0, os.SEEK_SET)
             content = os.read(fd, 64).decode("utf-8", errors="replace").strip()
-            old_pid = int(content) if content.isdigit() else None
+            old_pid = int(content) if (content.isascii() and content.isdigit()) else None
             if old_pid is not None and old_pid != current_pid and self._is_pid_running(old_pid):
                 logger.warning(f"Another instance is already running with PID {old_pid}.")
                 _unlock_fd(fd)
@@ -97,12 +104,21 @@ class SingleInstanceLock:
 
         matches_owner = False
         try:
-            if self.lock_path.exists():
+            if self._fd is not None:
+                os.lseek(self._fd, 0, os.SEEK_SET)
+                content = os.read(self._fd, 64).decode("utf-8", errors="replace").strip()
+                matches_owner = content == str(os.getpid())
+            elif self.lock_path.exists():
                 content = self.lock_path.read_text(encoding="utf-8").strip()
                 matches_owner = content == str(os.getpid())
         except OSError:
             pass
         finally:
+            if sys.platform != "win32" and matches_owner:
+                try:
+                    self.lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if self._fd is not None:
                 _unlock_fd(self._fd)
                 try:
@@ -112,7 +128,7 @@ class SingleInstanceLock:
                 self._fd = None
             self._acquired = False
 
-        if matches_owner:
+        if sys.platform == "win32" and matches_owner:
             try:
                 self.lock_path.unlink(missing_ok=True)
             except OSError:
