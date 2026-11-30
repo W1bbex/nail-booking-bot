@@ -13,15 +13,17 @@ env/
 
 # Databases & Runtime State
 *.db
+*.db-*
 *.sqlite
-*.sqlite3
+*.sqlite*
 data/
 logs/
 bot.lock
 
 # Secrets & Local Config
 .env
-.env.local
+.env.*
+!.env.example
 
 # Pytest / Coverage
 .pytest_cache/

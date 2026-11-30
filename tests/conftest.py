@@ -1,6 +1,12 @@
 import asyncio
+import atexit
+import json
+import logging
 import os
+import shutil
+import tempfile
 from datetime import date, time
+from pathlib import Path
 from typing import AsyncGenerator
 
 import pytest
@@ -8,6 +14,71 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+_TEST_RUNTIME_DIR = Path(tempfile.mkdtemp(prefix="nail_bot_test_"))
+
+
+def _cleanup_test_runtime_dir() -> None:
+    logging.shutdown()
+    shutil.rmtree(_TEST_RUNTIME_DIR, ignore_errors=True)
+
+
+atexit.register(_cleanup_test_runtime_dir)
+
+(_TEST_RUNTIME_DIR / "config.json").write_text(
+    json.dumps(
+        {
+            "salon": {
+                "name": "Nail Atelier",
+                "tagline": "Студия маникюра и ухода",
+                "address": "Тестовый адрес",
+                "phone": "+7 (999) 000-00-00",
+                "working_hours": "Ежедневно с 10:00 до 21:00",
+                "timezone": "Europe/Moscow",
+            },
+            "server": {"host": "127.0.0.1", "port": 8080, "dev_mode": True},
+            "booking": {
+                "slot_step_minutes": 30,
+                "work_start_hour": 10,
+                "work_end_hour": 21,
+                "horizon_days": 14,
+                "allow_client_cancel_hours": 2,
+                "min_lead_minutes": 30,
+            },
+            "admin_telegram_ids": [],
+            "initial_masters": [
+                {
+                    "id": 1,
+                    "full_name": "Мастер 1",
+                    "specialization": "Топ-мастер",
+                    "experience_years": 5,
+                    "is_active": True,
+                },
+                {
+                    "id": 2,
+                    "full_name": "Мастер 2",
+                    "specialization": "Мастер",
+                    "experience_years": 3,
+                    "is_active": True,
+                },
+            ],
+            "initial_services": [
+                {
+                    "id": 1,
+                    "category": "Маникюр",
+                    "name": "Комплекс",
+                    "duration_minutes": 90,
+                    "price": 2400,
+                    "is_active": True,
+                }
+            ],
+        },
+        ensure_ascii=False,
+    ),
+    encoding="utf-8",
+)
+(_TEST_RUNTIME_DIR / ".env").write_text("BOT_TOKEN=123456789:AAFakeTestToken\n", encoding="utf-8")
+os.environ.setdefault("NAIL_BASE_DIR", str(_TEST_RUNTIME_DIR))
 
 from api.app import app
 from core.config import settings
@@ -30,6 +101,7 @@ TestingSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)
 def setup_test_settings():
     old_dev = settings.dev_mode
     old_admins = list(settings.admin_telegram_ids)
+    old_salon = dict(settings.salon)
     settings.dev_mode = True
     for test_admin_id in (5568814893, 999000199):
         if test_admin_id not in settings.admin_telegram_ids:
@@ -37,6 +109,7 @@ def setup_test_settings():
     yield
     settings.dev_mode = old_dev
     settings.admin_telegram_ids = old_admins
+    settings.salon = old_salon
 
 
 @pytest_asyncio.fixture(scope="function")

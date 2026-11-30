@@ -31,6 +31,9 @@ dev = [
     "ruff>=0.5.0",
 ]
 
+[tool.setuptools.packages.find]
+include = ["api*", "core*", "handlers*", "notifiers*", "ui*"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 asyncio_mode = "auto"

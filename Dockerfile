@@ -27,8 +27,10 @@ ENV PATH=/opt/venv/bin:$PATH
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 
-# Create non-root system user
-RUN groupadd -r appgroup && useradd -r -g appgroup -d /app -s /sbin/nologin appuser
+# Create non-root system user with configurable host-aligned UID/GID
+ARG APP_UID=1000
+ARG APP_GID=1000
+RUN groupadd -g ${APP_GID} -r appgroup && useradd -u ${APP_UID} -r -g appgroup -d /app -s /sbin/nologin appuser
 
 # Copy application source code
 COPY --chown=appuser:appgroup . /app
