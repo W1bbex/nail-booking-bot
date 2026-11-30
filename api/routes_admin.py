@@ -1,4 +1,5 @@
-from datetime import date, datetime, time
+import asyncio
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 from aiogram import Bot
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -8,7 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from api.dependencies import get_bot
+from api.schemas import BookingPayloadBase
 from notifiers.booking_notifier import (
+    enqueue_notification,
     notify_booking_cancelled,
     notify_booking_confirmed,
     notify_manual_booking_created,
@@ -23,13 +26,11 @@ from core.booking_service import (
     get_moscow_now,
     resolve_manual_client_telegram_id,
 )
-from core.exceptions import BookingConflictError, EntityNotFoundError
+from core.exceptions import BookingConflictError, DomainError, EntityNotFoundError
 from core.security import normalize_phone
 from core.validation import (
-    normalize_optional_comment,
     parse_strict_date,
     parse_strict_time,
-    validate_phone_input,
 )
 from core.catalog_service import (
     block_all_masters_time_interval,
@@ -140,6 +141,8 @@ def _handle_admin_service_error(e: Exception) -> HTTPException:
         return HTTPException(status_code=403, detail=str(e))
     if isinstance(e, LookupError):
         return HTTPException(status_code=404, detail=str(e))
+    if isinstance(e, BookingConflictError):
+        return HTTPException(status_code=409, detail=str(e))
     return HTTPException(status_code=400, detail=str(e))
 
 
@@ -193,14 +196,14 @@ async def api_admin_confirm(
 ) -> Dict[str, Any]:
     try:
         booking = await confirm_booking(db, booking_id, admin_user.telegram_id)
-        if bot:
-            await notify_booking_confirmed(db, bot, booking, sync_cards=True)
+        if getattr(booking, "_just_confirmed", True):
+            await enqueue_notification(db, "booking_confirmed", booking.id, {"sync_cards": True})
+            if bot:
+                await notify_booking_confirmed(db, bot, booking, sync_cards=True)
 
         return {"success": True, "booking_id": booking.id, "status": booking.status}
-    except PermissionError as pe:
-        raise HTTPException(status_code=403, detail=str(pe))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except (DomainError, PermissionError, LookupError, ValueError) as e:
+        raise _handle_admin_service_error(e)
 
 
 @router.post("/bookings/{booking_id}/cancel")
@@ -212,6 +215,12 @@ async def api_admin_cancel(
 ) -> Dict[str, Any]:
     try:
         booking = await cancel_booking(db, booking_id, admin_user.telegram_id, is_admin_action=True)
+        await enqueue_notification(
+            db,
+            "booking_cancelled",
+            booking.id,
+            {"actor_role": "admin", "alert_admins": False, "alert_client": True, "sync_cards": True},
+        )
         if bot:
             await notify_booking_cancelled(
                 db,
@@ -224,10 +233,8 @@ async def api_admin_cancel(
             )
 
         return {"success": True, "booking_id": booking.id, "status": booking.status}
-    except PermissionError as pe:
-        raise HTTPException(status_code=403, detail=str(pe))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except (DomainError, PermissionError, LookupError, ValueError) as e:
+        raise _handle_admin_service_error(e)
 
 
 @router.post("/bookings/{booking_id}/complete")
@@ -242,10 +249,8 @@ async def api_admin_complete(
         if bot:
             await sync_booking_messages(db, bot, booking.id)
         return {"success": True, "booking_id": booking.id, "status": booking.status}
-    except PermissionError as pe:
-        raise HTTPException(status_code=403, detail=str(pe))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except (DomainError, PermissionError, LookupError, ValueError) as e:
+        raise _handle_admin_service_error(e)
 
 
 @router.delete("/block/{interval_id}")
@@ -257,10 +262,8 @@ async def api_admin_unblock(
     try:
         interval = await unblock_time_interval(db, interval_id, admin_user.telegram_id)
         return {"success": True, "id": interval.id, "message": "Интервал успешно разблокирован"}
-    except PermissionError as pe:
-        raise HTTPException(status_code=403, detail=str(pe))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except (DomainError, PermissionError, LookupError, ValueError) as e:
+        raise _handle_admin_service_error(e)
 
 
 @router.post("/block")
@@ -319,8 +322,8 @@ async def api_admin_block(
             "end_time": interval.end_time.strftime("%H:%M"),
             "reason": interval.reason,
         }
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except (DomainError, PermissionError, LookupError, ValueError) as e:
+        raise _handle_admin_service_error(e)
 
 
 @router.get("/services")
@@ -366,7 +369,7 @@ class ServiceCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     description: Optional[str] = None
     duration_minutes: int = Field(default=60, ge=15, le=360)
-    price: float = Field(default=0.0, ge=0.0)
+    price: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     is_active: bool = True
 
 
@@ -375,7 +378,7 @@ class ServiceUpdateRequest(BaseModel):
     name: Optional[str] = Field(None, max_length=160)
     description: Optional[str] = None
     duration_minutes: Optional[int] = Field(None, ge=15, le=360)
-    price: Optional[float] = Field(None, ge=0.0)
+    price: Optional[float] = Field(None, ge=0.0, allow_inf_nan=False)
     is_active: Optional[bool] = None
 
 
@@ -594,19 +597,31 @@ async def api_admin_delete_master(
 
 
 class SalonSettingsUpdateRequest(BaseModel):
-    name: Optional[str] = None
-    tagline: Optional[str] = None
-    address: Optional[str] = None
-    phone: Optional[str] = None
-    working_hours: Optional[str] = None
-    description: Optional[str] = None
-    contact_telegram: Optional[str] = None
-    landmark: Optional[str] = None
-    socials: Optional[str] = None
-    timezone: Optional[str] = None
-    timeout_today_minutes: Optional[int] = None
-    timeout_future_minutes: Optional[int] = None
+    name: Optional[str] = Field(None, min_length=1, max_length=120)
+    tagline: Optional[str] = Field(None, max_length=200)
+    address: Optional[str] = Field(None, min_length=1, max_length=240)
+    phone: Optional[str] = Field(None, min_length=1, max_length=60)
+    working_hours: Optional[str] = Field(None, min_length=1, max_length=120)
+    description: Optional[str] = Field(None, max_length=2000)
+    contact_telegram: Optional[str] = Field(None, max_length=120)
+    landmark: Optional[str] = Field(None, max_length=240)
+    socials: Optional[str] = Field(None, max_length=300)
+    timezone: Optional[str] = Field(None, min_length=1, max_length=80)
+    timeout_today_minutes: Optional[int] = Field(None, ge=1, le=1440)
+    timeout_future_minutes: Optional[int] = Field(None, ge=1, le=1440)
     auto_assign_on_timeout: Optional[bool] = None
+
+    @field_validator("name", "address", "phone", "working_hours", "timezone", mode="before")
+    @classmethod
+    def _strip_required_non_empty(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("Значение должно быть строкой")
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Поле не может быть пустым")
+        return cleaned
 
 
 @router.get("/salon")
@@ -625,17 +640,17 @@ async def api_admin_update_salon(
     if not update_data:
         raise HTTPException(status_code=400, detail="Нет данных для обновления")
     try:
-        updated = update_salon_settings(update_data)
+        updated = await asyncio.to_thread(update_salon_settings, update_data)
         return {"success": True, "salon": updated}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
+    except Exception:
         logger.exception("Failed to update salon settings")
         raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера при сохранении настроек.")
 
 
 class UpdatePriceRequest(BaseModel):
-    price: float = Field(..., gt=0)
+    price: float = Field(..., gt=0, allow_inf_nan=False)
 
 
 @router.post("/services/{service_id}/price")
@@ -657,44 +672,8 @@ async def api_admin_update_service_price(
         raise _handle_admin_service_error(e)
 
 
-class AdminManualBookingRequest(BaseModel):
-    master_id: int = Field(ge=0)
-    service_id: int = Field(gt=0)
-    date: date
-    start_time: time
-    client_name: str = Field(min_length=2, max_length=100)
-    client_phone: str = Field(min_length=6, max_length=30)
+class AdminManualBookingRequest(BookingPayloadBase):
     comment: Optional[str] = Field(default="Создано администратором через Mini App", max_length=500)
-
-    @field_validator("date", mode="before")
-    @classmethod
-    def _validate_date(cls, v: Any) -> date:
-        return parse_strict_date(v)
-
-    @field_validator("start_time", mode="before")
-    @classmethod
-    def _validate_start_time(cls, v: Any) -> time:
-        return parse_strict_time(v)
-
-    @field_validator("client_name", mode="before")
-    @classmethod
-    def _validate_client_name(cls, v: Any) -> str:
-        if not isinstance(v, str):
-            raise ValueError("Имя клиента должно быть строкой")
-        cleaned = v.strip()
-        if len(cleaned) < 2:
-            raise ValueError("Имя клиента должно содержать минимум 2 символа")
-        return cleaned
-
-    @field_validator("client_phone", mode="before")
-    @classmethod
-    def _validate_client_phone(cls, v: Any) -> str:
-        return validate_phone_input(v)
-
-    @field_validator("comment", mode="before")
-    @classmethod
-    def _validate_comment(cls, v: Any) -> Optional[str]:
-        return normalize_optional_comment(v, max_length=500)
 
 
 @router.post("/manual-booking")
@@ -723,10 +702,10 @@ async def api_admin_manual_booking(
             comment=payload.comment,
             ignore_lead_time=True,
             outbox_event_type="manual_booking_created",
+            auto_confirm=True,
         )
-        confirmed_booking = await confirm_booking(db, booking.id, admin_user.telegram_id)
-        booking_result_id = confirmed_booking.id
-        booking_result_status = confirmed_booking.status
+        booking_result_id = booking.id
+        booking_result_status = booking.status
 
         if bot:
             res = await db.execute(

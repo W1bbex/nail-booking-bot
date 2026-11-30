@@ -69,9 +69,10 @@ async def test_global_exception_handlers():
 
 
 def test_alembic_config_resolves():
+    from pathlib import Path
     from alembic.config import Config
-    from core.config import settings
 
-    alembic_cfg = Config("alembic.ini")
+    alembic_ini = Path(__file__).resolve().parents[1] / "alembic.ini"
+    alembic_cfg = Config(str(alembic_ini))
     url = alembic_cfg.get_main_option("sqlalchemy.url")
     assert url is not None

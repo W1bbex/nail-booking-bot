@@ -1,15 +1,15 @@
-from datetime import date, datetime, time
+from datetime import datetime
 import hashlib
 import json
 from typing import Any, Dict, List, Optional
 from aiogram import Bot
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
-from pydantic import BaseModel, Field, field_validator
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from api.dependencies import get_bot
+from api.schemas import BookingPayloadBase
 
 from notifiers.booking_notifier import (
     enqueue_notification,
@@ -27,12 +27,6 @@ from core.database import get_db
 from core.logger import setup_logger
 from core.models import Booking, Master, Service, User
 from core.security import get_current_user
-from core.validation import (
-    normalize_optional_comment,
-    parse_strict_date,
-    parse_strict_time,
-    validate_phone_input,
-)
 
 logger = setup_logger("api.client")
 router = APIRouter(prefix="/api", tags=["client"])
@@ -41,44 +35,8 @@ router = APIRouter(prefix="/api", tags=["client"])
 telegram_bot_instance = None
 
 
-class BookingCreateRequest(BaseModel):
-    master_id: int = Field(ge=0)
-    service_id: int = Field(gt=0)
-    date: date
-    start_time: time
-    client_name: str = Field(min_length=2, max_length=100)
-    client_phone: str = Field(min_length=6, max_length=30)
-    comment: Optional[str] = Field(default=None, max_length=500)
-
-    @field_validator("date", mode="before")
-    @classmethod
-    def _validate_date(cls, v: Any) -> date:
-        return parse_strict_date(v)
-
-    @field_validator("start_time", mode="before")
-    @classmethod
-    def _validate_start_time(cls, v: Any) -> time:
-        return parse_strict_time(v)
-
-    @field_validator("client_name", mode="before")
-    @classmethod
-    def _validate_client_name(cls, v: Any) -> str:
-        if not isinstance(v, str):
-            raise ValueError("Имя клиента должно быть строкой")
-        cleaned = v.strip()
-        if len(cleaned) < 2:
-            raise ValueError("Имя клиента должно содержать минимум 2 символа")
-        return cleaned
-
-    @field_validator("client_phone", mode="before")
-    @classmethod
-    def _validate_client_phone(cls, v: Any) -> str:
-        return validate_phone_input(v)
-
-    @field_validator("comment", mode="before")
-    @classmethod
-    def _validate_comment(cls, v: Any) -> Optional[str]:
-        return normalize_optional_comment(v, max_length=500)
+class BookingCreateRequest(BookingPayloadBase):
+    pass
 
 
 @router.get("/salon")

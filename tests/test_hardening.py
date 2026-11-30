@@ -152,3 +152,26 @@ def test_sqlite_backup_rotation_limits(tmp_path: Path):
     stats = get_backup_stats(backup_dir)
     assert stats["count"] == 4
     assert stats["latest"]["name"] == "studio_20261109_120000.db"
+
+
+def test_sqlite_backup_concurrent_calls_do_not_collide(tmp_path: Path):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    db_file = tmp_path / "studio.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+    conn.execute("INSERT INTO t (v) VALUES ('ok')")
+    conn.commit()
+    conn.close()
+
+    backup_dir = tmp_path / "backups"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(backup_sqlite_database, db_file, backup_dir, 7)
+        f2 = pool.submit(backup_sqlite_database, db_file, backup_dir, 7)
+        r1, r2 = f1.result(timeout=15), f2.result(timeout=15)
+
+    assert r1 is not None and r1.exists()
+    assert r2 is not None and r2.exists()
+    assert r1 != r2
+    assert get_backup_stats(backup_dir)["count"] == 2
