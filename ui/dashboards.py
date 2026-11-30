@@ -54,16 +54,23 @@ def my_bookings_dashboard(bookings: List[Booking]) -> str:
     lines.append(f"Всего записей: {len(bookings)}")
     lines.append("")
 
+    shown = 0
     for i, b in enumerate(bookings, 1):
-        is_last = (i == len(bookings))
-        prefix = " └ " if is_last else " ├ "
-        lines.append(f"<b>Запись #{b.id}</b> · {format_status(b.status)}")
-        lines.append(f" ├ Услуга: {escape(b.service.name if b.service else 'Услуга')}")
-        lines.append(f" ├ Мастер: {escape(b.master.full_name if b.master else 'Мастер')}")
-        lines.append(f" ├ Дата: {format_date(b.booking_date)} · {format_time(b.start_time)}—{format_time(b.end_time)}")
-        lines.append(f"{prefix}Стоимость: {format_money(get_booking_price(b))}")
-        if not is_last:
+        entry_lines = [
+            f"<b>Запись #{b.id}</b> · {format_status(b.status)}",
+            f" ├ Услуга: {escape(b.service.name if b.service else 'Услуга')}",
+            f" ├ Мастер: {escape(b.master.full_name if b.master else 'Мастер')}",
+            f" ├ Дата: {format_date(b.booking_date)} · {format_time(b.start_time)}—{format_time(b.end_time)}",
+            f" └ Стоимость: {format_money(get_booking_price(b))}",
+        ]
+        candidate_len = sum(len(ln) + 1 for ln in lines) + sum(len(ln) + 1 for ln in entry_lines)
+        if shown >= 12 or candidate_len > 3700:
+            lines.append(f"<i>Показаны последние {shown} из {len(bookings)} записей. Полная история доступна в Mini App.</i>")
+            break
+        lines.extend(entry_lines)
+        if i < len(bookings):
             lines.append("")
+        shown += 1
 
     return "\n".join(lines)
 
@@ -80,20 +87,34 @@ def services_dashboard(services: List[Service]) -> str:
     for s in services:
         categories.setdefault(s.category, []).append(s)
 
+    footer = "Для быстрой записи с выбором времени откройте Mini App."
+    truncated = False
     for cat_name, cat_services in categories.items():
-        lines.append(f"<b>Категория: {escape(cat_name)}</b>")
+        cat_header = f"<b>Категория: {escape(cat_name)}</b>"
+        if sum(len(ln) + 1 for ln in lines) + len(cat_header) > 3700:
+            truncated = True
+            break
+        lines.append(cat_header)
         for i, s in enumerate(cat_services):
             is_last = (i == len(cat_services) - 1)
             prefix = " └ " if is_last else " ├ "
-            lines.append(
+            svc_lines = [
                 f"{prefix}<b>{escape(s.name)}</b> · {s.duration_minutes} мин · {format_money(s.price)}"
-            )
+            ]
             if s.description:
                 subprefix = "    " if is_last else " │  "
-                lines.append(f"{subprefix}<i>{escape(s.description)}</i>")
+                svc_lines.append(f"{subprefix}<i>{escape(s.description)}</i>")
+            if sum(len(ln) + 1 for ln in lines) + sum(len(ln) + 1 for ln in svc_lines) > 3750:
+                truncated = True
+                break
+            lines.extend(svc_lines)
         lines.append("")
+        if truncated:
+            break
 
-    lines.append("Для быстрой записи с выбором времени откройте Mini App.")
+    if truncated:
+        lines.append("<i>Список сокращён под лимит Telegram. Полный прайс-лист открыт в Mini App.</i>")
+    lines.append(footer)
     return "\n".join(lines)
 
 
@@ -179,20 +200,25 @@ def admin_schedule_dashboard(bookings: List[Booking], target_date: date, blocks:
         ])
         return "\n".join(lines)
 
+    shown = 0
     for i, b in enumerate(bookings, 1):
-        is_last = (i == len(bookings))
-        lines.append(
+        entry_lines = [
             f"<b>{format_time(b.start_time)}—{format_time(b.end_time)}</b> · "
-            f"Запись #{b.id} {format_status(b.status)}"
-        )
-        lines.append(f" ├ Клиент: {escape(b.client_name)} · {escape(b.client_phone)}")
-        lines.append(f" ├ Мастер: {escape(b.master.full_name if b.master else 'Мастер')}")
-        lines.append(f" ├ Услуга: {escape(b.service.name if b.service else 'Услуга')} ({format_money(get_booking_price(b))})")
+            f"Запись #{b.id} {format_status(b.status)}",
+            f" ├ Клиент: {escape(b.client_name)} · {escape(b.client_phone)}",
+            f" ├ Мастер: {escape(b.master.full_name if b.master else 'Мастер')}",
+            f" ├ Услуга: {escape(b.service.name if b.service else 'Услуга')} ({format_money(get_booking_price(b))})",
+        ]
         if b.comment:
-            lines.append(f" ├ Пожелания: <i>{escape(b.comment)}</i>")
-        lines.append(f" └ Управление: /booking_{b.id}")
-        if not is_last:
+            entry_lines.append(f" ├ Пожелания: <i>{escape(b.comment)}</i>")
+        entry_lines.append(f" └ Управление: /booking_{b.id}")
+        if sum(len(ln) + 1 for ln in lines) + sum(len(ln) + 1 for ln in entry_lines) > 3800:
+            lines.append(f"<i>Показаны первые {shown} из {len(bookings)} записей. Полный график — в Mini App.</i>")
+            break
+        lines.extend(entry_lines)
+        if i < len(bookings):
             lines.append("")
+        shown += 1
 
     return "\n".join(lines)
 

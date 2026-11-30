@@ -95,7 +95,16 @@ async def test_admin_services_crud(client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_admin_salon_settings_update(client: AsyncClient):
+async def test_admin_salon_settings_update(client: AsyncClient, tmp_path, monkeypatch):
+    import json
+    from core import catalog_service
+    from core.config import settings
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"salon": dict(settings.salon)}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(catalog_service, "CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(settings, "salon", dict(settings.salon))
+
     # 1. Update salon settings
     res_update = await client.put(
         "/api/admin/salon",

@@ -77,8 +77,8 @@ def back_to_menu_keyboard() -> InlineKeyboardMarkup:
 
 def client_my_bookings_keyboard(bookings: list) -> InlineKeyboardMarkup:
     rows = []
-    # Add cancel buttons for active upcoming appointments
-    active = [b for b in bookings if b.status in ("pending", "confirmed")]
+    # Add cancel buttons for active upcoming appointments (capped for mobile ergonomics)
+    active = [b for b in bookings if b.status in ("pending", "confirmed", "awaiting_client_choice")][:10]
     for b in active:
         rows.append([
             InlineKeyboardButton(
@@ -95,27 +95,6 @@ def client_my_bookings_keyboard(bookings: list) -> InlineKeyboardMarkup:
         )
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def client_booking_actions_keyboard(booking_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="Отменить эту запись",
-                    callback_data=f"client_cancel:{booking_id}",
-                    style="danger",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="К списку записей",
-                    callback_data="nav:my_bookings",
-                    style="primary",
-                )
-            ],
-        ]
-    )
 
 
 def client_cancel_confirmation_keyboard(booking_id: int) -> InlineKeyboardMarkup:
@@ -195,7 +174,7 @@ def admin_schedule_nav_keyboard(target_date: Any) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="‹ Вчера",
+                    text="‹ Пред. день",
                     callback_data=f"admin:schedule_date:{prev_d}",
                     style="primary",
                 ),
@@ -205,7 +184,7 @@ def admin_schedule_nav_keyboard(target_date: Any) -> InlineKeyboardMarkup:
                     style="primary",
                 ),
                 InlineKeyboardButton(
-                    text="Завтра ›",
+                    text="След. день ›",
                     callback_data=f"admin:schedule_date:{next_d}",
                     style="primary",
                 ),
@@ -402,7 +381,7 @@ def client_reassign_choice_keyboard(booking_id: int, webapp_url: Optional[str] =
 
 def admin_unblock_list_keyboard(blocks: list) -> InlineKeyboardMarkup:
     rows = []
-    for blk in blocks:
+    for blk in blocks[:40]:
         m_name = blk.master.full_name.split()[0] if (blk.master and blk.master.full_name and blk.master.full_name.split()) else "Мастер"
         date_str = blk.booking_date.strftime("%d.%m")
         time_str = f"{blk.start_time.strftime('%H:%M')}-{blk.end_time.strftime('%H:%M')}"
@@ -425,7 +404,7 @@ def admin_unblock_list_keyboard(blocks: list) -> InlineKeyboardMarkup:
 
 def admin_services_keyboard(services: list) -> InlineKeyboardMarkup:
     rows = []
-    for s in services:
+    for s in services[:40]:
         status_icon = "✓" if s.is_active else "✗"
         rows.append([
             InlineKeyboardButton(

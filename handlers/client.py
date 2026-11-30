@@ -1,12 +1,14 @@
 from aiogram import Router, F
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy import desc, select
 from sqlalchemy.orm import selectinload
 
 from core.booking_service import cancel_booking
 from notifiers.booking_notifier import (
+    enqueue_notification,
     notify_booking_cancelled,
     notify_client_accepted_any_master,
 )
@@ -33,22 +35,21 @@ logger = setup_logger("handlers.client")
 client_router = Router(name="client")
 
 
-@client_router.message(CommandStart())
-async def handle_start(message: Message) -> None:
-    is_admin = settings.is_admin(message.from_user.id)
+async def _build_start_text(user_id: int, username: str | None) -> str:
+    is_admin = settings.is_admin(user_id)
     bound_master = None
     async with get_session() as session:
-        if message.from_user and message.from_user.username:
+        if username:
             from core.catalog_service import bind_master_by_telegram
             bound_master = await bind_master_by_telegram(
                 session=session,
-                telegram_id=message.from_user.id,
-                username=message.from_user.username,
+                telegram_id=user_id,
+                username=username,
             )
-        if not bound_master and message.from_user:
+        if not bound_master:
             res = await session.execute(
                 select(Master).where(
-                    Master.telegram_id == message.from_user.id,
+                    Master.telegram_id == user_id,
                     Master.archived_at.is_(None),
                 ).order_by(Master.id.desc())
             )
@@ -56,19 +57,30 @@ async def handle_start(message: Message) -> None:
 
     if bound_master and is_admin:
         from ui.dashboards import master_start_dashboard
-        text = f"{start_dashboard(is_admin=True)}\n\n{master_start_dashboard(bound_master.full_name)}"
-    elif bound_master:
+        return f"{start_dashboard(is_admin=True)}\n\n{master_start_dashboard(bound_master.full_name)}"
+    if bound_master:
         from ui.dashboards import master_start_dashboard
-        text = master_start_dashboard(bound_master.full_name)
-    else:
-        text = start_dashboard(is_admin=is_admin)
+        return master_start_dashboard(bound_master.full_name)
+    return start_dashboard(is_admin=is_admin)
 
+
+@client_router.message(CommandStart())
+async def handle_start(message: Message, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
+    is_admin = settings.is_admin(message.from_user.id)
+    text = await _build_start_text(
+        message.from_user.id,
+        message.from_user.username if message.from_user else None,
+    )
     kb = client_main_keyboard(is_admin=is_admin)
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
 @client_router.message(Command("book"))
-async def handle_cmd_book(message: Message) -> None:
+async def handle_cmd_book(message: Message, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
     is_admin = settings.is_admin(message.from_user.id)
     text = (
         "<b>ОНЛАЙН-ЗАПИСЬ В NAIL ATELIER</b>\n\n"
@@ -82,7 +94,9 @@ async def handle_cmd_book(message: Message) -> None:
 
 
 @client_router.message(Command("bookings"))
-async def handle_cmd_bookings(message: Message) -> None:
+async def handle_cmd_bookings(message: Message, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
     async with get_session() as session:
         user = (await session.execute(
             select(User).where(User.telegram_id == message.from_user.id)
@@ -103,7 +117,9 @@ async def handle_cmd_bookings(message: Message) -> None:
 
 
 @client_router.message(Command("services"))
-async def handle_cmd_services(message: Message) -> None:
+async def handle_cmd_services(message: Message, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
     async with get_session() as session:
         res = await session.execute(
             select(Service)
@@ -118,14 +134,18 @@ async def handle_cmd_services(message: Message) -> None:
 
 
 @client_router.message(Command("about"))
-async def handle_cmd_about(message: Message) -> None:
+async def handle_cmd_about(message: Message, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
     text = about_dashboard()
     kb = back_to_menu_keyboard()
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
 @client_router.message(Command("contact"))
-async def handle_cmd_contact(message: Message) -> None:
+async def handle_cmd_contact(message: Message, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
     text = contact_dashboard()
     kb = back_to_menu_keyboard()
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
@@ -134,9 +154,14 @@ async def handle_cmd_contact(message: Message) -> None:
 # --- Callbacks ---
 
 @client_router.callback_query(F.data == "nav:main")
-async def cb_main_menu(call: CallbackQuery) -> None:
+async def cb_main_menu(call: CallbackQuery, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
     is_admin = settings.is_admin(call.from_user.id)
-    text = start_dashboard(is_admin=is_admin)
+    text = await _build_start_text(
+        call.from_user.id,
+        call.from_user.username if call.from_user else None,
+    )
     kb = client_main_keyboard(is_admin=is_admin)
     try:
         await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
@@ -146,7 +171,9 @@ async def cb_main_menu(call: CallbackQuery) -> None:
 
 
 @client_router.callback_query(F.data == "nav:my_bookings")
-async def cb_my_bookings(call: CallbackQuery) -> None:
+async def cb_my_bookings(call: CallbackQuery, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
     async with get_session() as session:
         user = (await session.execute(
             select(User).where(User.telegram_id == call.from_user.id)
@@ -171,7 +198,9 @@ async def cb_my_bookings(call: CallbackQuery) -> None:
 
 
 @client_router.callback_query(F.data == "nav:services")
-async def cb_services(call: CallbackQuery) -> None:
+async def cb_services(call: CallbackQuery, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
     async with get_session() as session:
         res = await session.execute(
             select(Service)
@@ -190,7 +219,9 @@ async def cb_services(call: CallbackQuery) -> None:
 
 
 @client_router.callback_query(F.data == "nav:about")
-async def cb_about(call: CallbackQuery) -> None:
+async def cb_about(call: CallbackQuery, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
     text = about_dashboard()
     kb = back_to_menu_keyboard()
     try:
@@ -201,7 +232,9 @@ async def cb_about(call: CallbackQuery) -> None:
 
 
 @client_router.callback_query(F.data == "nav:contact")
-async def cb_contact(call: CallbackQuery) -> None:
+async def cb_contact(call: CallbackQuery, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
     text = contact_dashboard()
     kb = back_to_menu_keyboard()
     try:
@@ -237,7 +270,13 @@ async def cb_client_cancel_confirm(call: CallbackQuery) -> None:
                 is_admin_action=False,
             )
 
-            # Alert salon admins and sync existing cards
+            # Enqueue outbox & alert salon admins and sync existing cards
+            await enqueue_notification(
+                session,
+                "booking_cancelled",
+                booking.id,
+                {"actor_role": "client", "alert_admins": True, "alert_client": False, "sync_cards": True},
+            )
             if call.bot:
                 await notify_booking_cancelled(
                     session,
@@ -253,9 +292,12 @@ async def cb_client_cancel_confirm(call: CallbackQuery) -> None:
                 f"{notification_booking_cancelled(booking, 'client')}"
             )
             kb = back_to_menu_keyboard()
-            await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+            try:
+                await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+            except TelegramBadRequest:
+                pass
             await call.answer("Запись отменена")
-        except ValueError as val_err:
+        except (ValueError, LookupError) as val_err:
             if "уже была отменена" in str(val_err).lower():
                 await call.answer("Запись уже отменена")
                 try:
@@ -267,9 +309,10 @@ async def cb_client_cancel_confirm(call: CallbackQuery) -> None:
                 except TelegramBadRequest:
                     pass
                 return
-            await call.answer(f"Ошибка: {val_err}", show_alert=True)
+            await call.answer(str(val_err)[:180], show_alert=True)
         except Exception as e:
-            await call.answer(f"Ошибка: {e}", show_alert=True)
+            logger.error(f"Error in cb_client_cancel_confirm: {e}", exc_info=True)
+            await call.answer("Не удалось отменить запись. Попробуйте позже.", show_alert=True)
 
 
 @client_router.callback_query(F.data.startswith("client_accept_any:"))
@@ -281,17 +324,21 @@ async def cb_client_accept_any(call: CallbackQuery) -> None:
         try:
             ok, msg, booking = await client_accept_any_master(session, booking_id, call.from_user.id)
             if not ok or not booking:
-                await call.answer(msg, show_alert=True)
+                await call.answer(msg[:180], show_alert=True)
                 return
-            await call.answer("Ищем свободного мастера...")
-            await call.message.edit_text(
-                f"<b>Заявка #{booking.id}</b>\n\n"
-                f"Мы ищем для вас свободного мастера. Как только мастер подтвердит визит, вам придёт уведомление!",
-                reply_markup=back_to_menu_keyboard(),
-                parse_mode="HTML",
-            )
             if call.bot:
                 await notify_client_accepted_any_master(session, call.bot, booking)
+            try:
+                await call.message.edit_text(
+                    f"<b>Заявка #{booking.id}</b>\n\n"
+                    f"Мы ищем для вас свободного мастера. Как только мастер подтвердит визит, вам придёт уведомление!",
+                    reply_markup=back_to_menu_keyboard(),
+                    parse_mode="HTML",
+                )
+            except TelegramBadRequest:
+                pass
+            await call.answer("Ищем свободного мастера...")
         except Exception as e:
-            await call.answer(f"Ошибка: {e}", show_alert=True)
+            logger.error(f"Error in cb_client_accept_any: {e}", exc_info=True)
+            await call.answer("Не удалось запустить поиск мастера. Попробуйте позже.", show_alert=True)
 

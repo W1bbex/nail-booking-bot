@@ -32,7 +32,8 @@ def tg_icon(name: str) -> str:
 STATUS_BADGES = {
     "pending": "[ОЖИДАЕТ]",
     "confirmed": "[ПОДТВЕРЖДЕНА]",
+    "awaiting_client_choice": "[ВЫБОР МАСТЕРА]",
     "cancelled_by_client": "[ОТМЕНЕНА КЛИЕНТОМ]",
-    "cancelled_by_admin": "[ОТМЕНЕНА МАСТЕРОМ]",
+    "cancelled_by_admin": "[ОТМЕНЕНА СТУДИЕЙ]",
     "completed": "[ЗАВЕРШЕНА]",
 }

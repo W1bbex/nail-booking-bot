@@ -18,8 +18,15 @@ def format_time(t: time) -> str:
     return t.strftime("%H:%M")
 
 
+_RU_WEEKDAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+
+
 def format_date(d: date) -> str:
     return d.strftime("%d.%m.%Y")
+
+
+def format_short_weekday_date(d: date) -> str:
+    return f"{_RU_WEEKDAYS[d.weekday()]} {d.strftime('%d.%m')}"
 
 
 def format_status(status_key: str) -> str:

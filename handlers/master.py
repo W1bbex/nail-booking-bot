@@ -40,7 +40,7 @@ async def cb_master_claim(call: CallbackQuery) -> None:
             except Exception:
                 pass
 
-            if call.bot:
+            if call.bot and getattr(booking, "_just_claimed", False):
                 await notify_master_claimed(
                     session,
                     call.bot,
@@ -50,17 +50,18 @@ async def cb_master_claim(call: CallbackQuery) -> None:
 
             await call.answer("Заказ успешно взят в работу!", show_alert=False)
         except ValueError as val_err:
-            await call.answer(str(val_err), show_alert=True)
+            await call.answer(str(val_err)[:180], show_alert=True)
             try:
                 await call.message.edit_text(
                     f"<b>Заявка #{booking_id}</b>\n\nЗаказ уже распределён или принят другим мастером.",
+                    reply_markup=back_to_menu_keyboard(),
                     parse_mode="HTML",
                 )
             except Exception:
                 pass
         except Exception as e:
             logger.error(f"Error in master_claim: {e}", exc_info=True)
-            await call.answer(f"Ошибка: {e}", show_alert=True)
+            await call.answer("Не удалось принять заказ. Попробуйте позже.", show_alert=True)
 
 
 @master_router.callback_query(F.data.startswith("master_decline:"))
@@ -71,7 +72,16 @@ async def cb_master_decline(call: CallbackQuery) -> None:
         try:
             ok, flow_status, booking = await booking_service.decline_booking_by_master(session, booking_id, call.from_user.id)
             if not ok or not booking:
-                await call.answer(flow_status, show_alert=True)
+                await call.answer(flow_status[:180], show_alert=True)
+                if "статусе" in flow_status.lower() or "не найдена" in flow_status.lower():
+                    try:
+                        await call.message.edit_text(
+                            f"<b>Заявка #{booking_id}</b>\n\n{html.escape(flow_status)}",
+                            reply_markup=back_to_menu_keyboard(),
+                            parse_mode="HTML",
+                        )
+                    except Exception:
+                        pass
                 return
             master_name = booking.master.full_name if booking.master else "Мастер"
 
@@ -96,4 +106,4 @@ async def cb_master_decline(call: CallbackQuery) -> None:
 
         except Exception as e:
             logger.error(f"Error in master_decline: {e}", exc_info=True)
-            await call.answer(f"Ошибка: {e}", show_alert=True)
+            await call.answer("Не удалось отклонить заказ. Попробуйте позже.", show_alert=True)

@@ -10,6 +10,7 @@ from api.app import app
 import api.routes_client as api_client
 from core.backup import database_backup_loop
 from core.config import settings
+from core.database import close_db
 from core.lock import SingleInstanceLock
 from core.logger import setup_logger
 from handlers.admin import admin_router
@@ -121,7 +122,14 @@ async def main() -> None:
 
             await setup_bot_commands(bot)
             logger.info("Starting Telegram Bot long-polling...")
-            bot_task = asyncio.create_task(dp.start_polling(bot, allowed_updates=["message", "callback_query"]))
+            bot_task = asyncio.create_task(
+                dp.start_polling(
+                    bot,
+                    allowed_updates=["message", "callback_query"],
+                    handle_signals=False,
+                    close_bot_session=False,
+                )
+            )
         except Exception as bot_err:
             logger.error(f"Failed to start Telegram Bot polling: {bot_err}")
 
@@ -160,7 +168,13 @@ async def main() -> None:
         pass
     finally:
         logger.info("Shutting down services...")
+        stop_event.set()
         server.should_exit = True
+        if not server_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(server_task), timeout=5.0)
+            except (asyncio.TimeoutError, Exception):
+                pass
         for t in all_tasks:
             if not t.done():
                 t.cancel()
@@ -170,6 +184,7 @@ async def main() -> None:
                 await bot.session.close()
             except Exception as close_err:
                 logger.warning(f"Error closing bot session: {close_err}")
+        await close_db()
         lock.release()
         if has_critical_error:
             logger.error("Nail Booking Bot terminated due to critical error.")

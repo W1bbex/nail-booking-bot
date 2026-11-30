@@ -7,20 +7,23 @@ import re
 from datetime import date, datetime, time, timedelta
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
-from core.booking_service import confirm_booking, create_booking, resolve_manual_client_telegram_id
+from core.booking_service import create_booking, resolve_manual_client_telegram_id
 from core.config import settings
 from core.database import get_session
 from core.logger import setup_logger
-from core.models import Master, Service, User
+from core.models import Booking, Master, Service
 from core.slot_service import get_available_slots, get_moscow_now
+from notifiers.booking_notifier import notify_manual_booking_created
 from ui.dashboards import admin_booking_card
-from ui.formatters import escape, format_date
+from ui.formatters import escape, format_date, format_short_weekday_date
 from ui.keyboards import admin_booking_keyboard, admin_main_keyboard
 
 logger = setup_logger("handlers.admin_manual_booking")
@@ -70,7 +73,7 @@ async def handle_manual_book_start(event: Message | CallbackQuery, state: FSMCon
     rows.append([InlineKeyboardButton(text="Панель администратора", callback_data="admin:menu", style="primary")])
 
     text = (
-        "<b>РУЧНАЯ ЗАПИСЬ КЛИЕНТА (Шаг 1 из 4)</b>\n\n"
+        "<b>РУЧНАЯ ЗАПИСЬ КЛИЕНТА (Шаг 1 из 5)</b>\n\n"
         "Выберите мастера для визита:"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
@@ -107,7 +110,7 @@ async def cb_manual_book_master(call: CallbackQuery) -> None:
     rows.append([InlineKeyboardButton(text="Назад", callback_data="admin:manual_book", style="primary")])
 
     text = (
-        "<b>РУЧНАЯ ЗАПИСЬ КЛИЕНТА (Шаг 2 из 4)</b>\n\n"
+        "<b>РУЧНАЯ ЗАПИСЬ КЛИЕНТА (Шаг 2 из 5)</b>\n\n"
         "Выберите услугу из каталога:"
     )
     try:
@@ -128,10 +131,10 @@ async def cb_manual_book_service(call: CallbackQuery) -> None:
 
     today = get_moscow_now().date()
     dates = [today + timedelta(days=offset) for offset in range(14)]
-    rows = [[InlineKeyboardButton(text=d.strftime("%a %d.%m"), callback_data=f"admin_mb_d:{master_id}:{service_id}:{d.isoformat()}", style="primary") for d in dates[i:i + 3]] for i in range(0, len(dates), 3)]
+    rows = [[InlineKeyboardButton(text=format_short_weekday_date(d), callback_data=f"admin_mb_d:{master_id}:{service_id}:{d.isoformat()}", style="primary") for d in dates[i:i + 3]] for i in range(0, len(dates), 3)]
     rows.append([InlineKeyboardButton(text="Назад", callback_data=f"admin_mb_m:{master_id}", style="primary")])
     text = (
-        "<b>РУЧНАЯ ЗАПИСЬ КЛИЕНТА (Шаг 3 из 4)</b>\n\n"
+        "<b>РУЧНАЯ ЗАПИСЬ КЛИЕНТА (Шаг 3 из 5)</b>\n\n"
         "Выберите дату визита:"
     )
     try:
@@ -157,6 +160,7 @@ async def cb_manual_book_date(call: CallbackQuery) -> None:
             master_id=master_id,
             service_id=service_id,
             target_date=target_date,
+            ignore_lead_time=True,
         )
 
     if not slots:
@@ -168,7 +172,10 @@ async def cb_manual_book_date(call: CallbackQuery) -> None:
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Выбрать другую дату", callback_data=f"admin_mb_s:{master_id}:{service_id}", style="primary")]
         ])
-        await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        try:
+            await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except TelegramBadRequest:
+            pass
         return
 
     # Build slot buttons grid (3 per row to prevent text clipping on mobile)
@@ -188,7 +195,7 @@ async def cb_manual_book_date(call: CallbackQuery) -> None:
     rows.append([InlineKeyboardButton(text="Назад к датам", callback_data=f"admin_mb_s:{master_id}:{service_id}", style="primary")])
 
     text = (
-        f"<b>РУЧНАЯ ЗАПИСЬ (Шаг 4 из 4: Выбор времени)</b>\n\n"
+        f"<b>РУЧНАЯ ЗАПИСЬ (Шаг 4 из 5: Выбор времени)</b>\n\n"
         f"Дата: <b>{format_date(target_date)}</b>\n"
         "Выберите удобное время визита:"
     )
@@ -203,13 +210,24 @@ async def cb_manual_book_time(call: CallbackQuery, state: FSMContext) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
         return
-    await call.answer()
     parts = call.data.split(":")
     master_id = int(parts[1])
     service_id = int(parts[2])
     target_date_str = parts[3]
     slot_time = f"{parts[4][:2]}:{parts[4][2:]}"
 
+    async with get_session() as session:
+        srv = (await session.execute(select(Service).where(Service.id == service_id))).scalar_one_or_none()
+        if not srv:
+            await call.answer("Услуга не найдена", show_alert=True)
+            return
+        m_name = "Любой свободный"
+        if master_id:
+            m = (await session.execute(select(Master).where(Master.id == master_id))).scalar_one_or_none()
+            if m:
+                m_name = m.full_name
+
+    await call.answer()
     await state.set_state(AdminManualBookingStates.waiting_manual_client_info)
     await state.update_data(
         master_id=master_id,
@@ -218,16 +236,8 @@ async def cb_manual_book_time(call: CallbackQuery, state: FSMContext) -> None:
         time=slot_time,
     )
 
-    async with get_session() as session:
-        srv = (await session.execute(select(Service).where(Service.id == service_id))).scalar_one()
-        m_name = "Любой свободный"
-        if master_id:
-            m = (await session.execute(select(Master).where(Master.id == master_id))).scalar_one_or_none()
-            if m:
-                m_name = m.full_name
-
     text = (
-        "<b>ВВЕДИТЕ ДАННЫЕ КЛИЕНТА</b>\n\n"
+        "<b>ВВЕДИТЕ ДАННЫЕ КЛИЕНТА (Шаг 5 из 5)</b>\n\n"
         f" ├ <b>Услуга:</b> {escape(srv.name)}\n"
         f" ├ <b>Мастер:</b> {escape(m_name)}\n"
         f" └ <b>Дата и время:</b> {target_date_str} в {slot_time}\n\n"
@@ -252,29 +262,41 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
     text = message.text.strip()
     data = await state.get_data()
 
-    # Simple name + phone extraction
-    parts = text.split(maxsplit=1)
-    if len(parts) == 2:
-        name, phone = parts[0], parts[1]
-    else:
+    # Handle phone-only inputs with spaces (e.g. "+7 999 123 45 67") cleanly
+    if re.fullmatch(r"[\d\s+\-()]+", text):
         name = "Клиент студии"
         phone = text
+    else:
+        match = re.match(r"^(.*?)\s+([+\d][\d\s\-()]{4,})$", text)
+        if match and match.group(1).strip():
+            name = match.group(1).strip()
+            phone = match.group(2).strip()
+        else:
+            parts = text.split(maxsplit=1)
+            if len(parts) == 2:
+                name, phone = parts[0], parts[1]
+            else:
+                name = "Клиент студии"
+                phone = text
 
     clean_phone = re.sub(r"[^\d+]", "", phone)
     if len(clean_phone) < 6:
+        cancel_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Отмена", callback_data="admin:menu", style="primary")]
+        ])
         await message.answer(
             "Пожалуйста, укажите имя и контактный телефон (например: <code>Елена +79991112233</code>):",
+            reply_markup=cancel_kb,
             parse_mode="HTML",
         )
         return
-
-    await state.clear()
 
     master_id = data.get("master_id")
     service_id = data.get("service_id")
     raw_date = data.get("date")
     raw_time = data.get("time")
     if service_id is None or not raw_date or not raw_time:
+        await state.clear()
         await message.answer(
             "Сессия ручной записи истекла. Пожалуйста, начните оформление заново.",
             reply_markup=admin_main_keyboard(),
@@ -299,16 +321,52 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
                 start_time=b_time,
                 comment="Создано администратором вручную",
                 ignore_lead_time=True,
+                outbox_event_type="manual_booking_created",
+                auto_confirm=True,
             )
-            # Auto-confirm manual admin booking
-            booking = await confirm_booking(session, booking.id, message.from_user.id)
+            await state.clear()
 
-            card = admin_booking_card(booking)
-            kb = admin_booking_keyboard(booking.id, booking.status)
+            full_booking = (
+                await session.execute(
+                    select(Booking)
+                    .options(
+                        selectinload(Booking.client_user),
+                        selectinload(Booking.master),
+                        selectinload(Booking.service),
+                    )
+                    .where(Booking.id == booking.id)
+                )
+            ).scalar_one_or_none() or booking
+
+            if message.bot:
+                await notify_manual_booking_created(
+                    session,
+                    message.bot,
+                    full_booking,
+                    actor_admin_id=message.from_user.id,
+                )
+
+            card = admin_booking_card(full_booking)
+            kb = admin_booking_keyboard(
+                full_booking.id,
+                full_booking.status,
+                client_telegram_id=full_booking.client_user.telegram_id if full_booking.client_user else None,
+            )
             await message.answer(
-                f"<b>Клиент успешно записан! Запись #{booking.id} подтверждена.</b>\n\n{card}",
+                f"<b>Клиент успешно записан! Запись #{full_booking.id} подтверждена.</b>\n\n{card}",
                 reply_markup=kb,
                 parse_mode="HTML",
             )
+        except (ValueError, LookupError) as e:
+            await message.answer(
+                f"Не удалось создать запись: {escape(str(e))}",
+                reply_markup=admin_main_keyboard(),
+                parse_mode="HTML",
+            )
         except Exception as e:
-            await message.answer(f"Ошибка при создании записи: {e}", reply_markup=admin_main_keyboard())
+            logger.error(f"Error in handle_input_manual_client_info: {e}", exc_info=True)
+            await state.clear()
+            await message.answer(
+                "Произошла внутренняя ошибка при создании записи. Попробуйте позже.",
+                reply_markup=admin_main_keyboard(),
+            )
