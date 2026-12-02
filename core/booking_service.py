@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -34,15 +35,14 @@ ACTIVE_BOOKING_STATUSES = ["pending", "confirmed", "awaiting_client_choice"]
 
 
 def _is_active_slot_integrity_error(exc: IntegrityError) -> bool:
-    err_msg = str(exc).lower()
-    return (
-        "idx_unique_active_master_slot" in err_msg
-        or "booking_master_interval_overlap" in err_msg
-        or (
-            "unique" in err_msg
-            and any(f in err_msg for f in ("master_id", "booking_date", "start_time"))
-        )
-    )
+    original = exc.orig
+    code = getattr(original, "sqlite_errorcode", None)
+    if code == sqlite3.SQLITE_CONSTRAINT_TRIGGER:
+        return str(original) == "BOOKING_MASTER_INTERVAL_OVERLAP"
+    if code == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+        # SQLite reports the indexed columns rather than the index name.
+        return str(original) == "UNIQUE constraint failed: bookings.master_id, bookings.booking_date, bookings.start_time"
+    return False
 
 
 def _mask_phone(phone: str) -> str:

@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import BigInteger, select
+from sqlalchemy import BigInteger, insert, select
 
 from core.config import settings
 from core.security import (
@@ -162,14 +162,15 @@ async def test_integrity_error_re_raised_for_non_slot_failures(db_session, monke
     await db_session.refresh(master)
     await db_session.refresh(service)
 
-    orig_commit = db_session.commit
     async def mock_failing_commit():
-        raise IntegrityError("INSERT INTO bookings ...", {}, Exception("FOREIGN KEY constraint failed: client_user_id"))
+        await db_session.execute(
+            insert(User).values(telegram_id=1234567, full_name="BOOKING_MASTER_INTERVAL_OVERLAP")
+        )
 
     monkeypatch.setattr(db_session, "commit", mock_failing_commit)
 
     target_date = get_moscow_now().date() + timedelta(days=2)
-    with pytest.raises(IntegrityError):
+    with pytest.raises(IntegrityError) as failure:
         await create_booking(
             session=db_session,
             client_telegram_id=1234567,
@@ -180,6 +181,8 @@ async def test_integrity_error_re_raised_for_non_slot_failures(db_session, monke
             booking_date=target_date,
             start_time=dtime(12, 0),
         )
+    assert str(failure.value.orig) == "UNIQUE constraint failed: users.telegram_id"
+    assert "BOOKING_MASTER_INTERVAL_OVERLAP" in str(failure.value)
 
 
 @pytest.mark.asyncio

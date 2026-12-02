@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.app import app
 from api.routes_admin import _handle_admin_service_error
 import api.routes_client as routes_client
-from core.booking_service import create_booking
+from core.booking_service import _is_active_slot_integrity_error, create_booking
 from core.config import settings
 from core.database import _run_alembic_upgrade, get_db
 from core.exceptions import BookingConflictError, EntityNotFoundError
@@ -193,8 +193,10 @@ async def test_db_interval_overlap_trigger_rejects_staggered_overlap(db_session:
         client_phone="+79994445566",
     )
     db_session.add(b_overlap)
-    with pytest.raises(IntegrityError, match="BOOKING_MASTER_INTERVAL_OVERLAP"):
+    with pytest.raises(IntegrityError, match="BOOKING_MASTER_INTERVAL_OVERLAP") as failure:
         await db_session.commit()
+    assert failure.value.orig.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_TRIGGER
+    assert _is_active_slot_integrity_error(failure.value)
     await db_session.rollback()
 
     # Non-overlapping boundary 15:30-16:30 succeeds, but updating it back into 15:00-16:00 fails

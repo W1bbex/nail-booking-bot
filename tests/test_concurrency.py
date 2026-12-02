@@ -1,11 +1,12 @@
 import asyncio
+import sqlite3
 from datetime import date, time, timedelta
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from core.booking_service import _mask_phone, create_booking
+from core.booking_service import _is_active_slot_integrity_error, _mask_phone, create_booking
 from core.models import Booking
 
 
@@ -71,6 +72,7 @@ async def test_concurrent_double_booking_prevention(db_session: AsyncSession):
 @pytest.mark.asyncio
 async def test_unique_index_rejects_active_slot_and_allows_cancelled_slot(db_session: AsyncSession):
     """Verify DB partial unique index rejects conflicting active slots even if asyncio.Lock is bypassed."""
+    await db_session.execute(text("DROP TRIGGER trg_bookings_no_overlap_insert"))
     target_date = date.today() + timedelta(days=6)
     slot_start = time(14, 0)
     slot_end = time(15, 0)
@@ -105,8 +107,10 @@ async def test_unique_index_rejects_active_slot_and_allows_cancelled_slot(db_ses
         client_phone="+79994445566",
     )
     db_session.add(b2)
-    with pytest.raises(IntegrityError):
+    with pytest.raises(IntegrityError) as failure:
         await db_session.commit()
+    assert failure.value.orig.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE
+    assert _is_active_slot_integrity_error(failure.value)
     await db_session.rollback()
 
     # Once first booking is cancelled, the partial index allows re-booking the freed slot
@@ -302,11 +306,9 @@ async def test_claim_and_reassign_handle_slot_integrity_error_cleanly(db_session
         ignore_lead_time=True,
     )
 
-    slot_err = IntegrityError(
-        "UPDATE bookings ...",
-        {},
-        Exception("UNIQUE constraint failed: idx_unique_active_master_slot"),
-    )
+    original_error = sqlite3.IntegrityError("BOOKING_MASTER_INTERVAL_OVERLAP")
+    original_error.sqlite_errorcode = sqlite3.SQLITE_CONSTRAINT_TRIGGER
+    slot_err = IntegrityError("UPDATE bookings ...", {}, original_error)
 
     async def fail_commit():
         raise slot_err
