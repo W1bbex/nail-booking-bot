@@ -65,7 +65,7 @@
     },
 
     setAdminDate(modeOrIso) {
-      const now = new Date();
+      const todayIso = getLocalDateString();
       let target = modeOrIso;
       const todayBtn = document.getElementById("adminDateToday");
       const tmrBtn = document.getElementById("adminDateTomorrow");
@@ -75,15 +75,13 @@
       tmrBtn?.classList.remove("active");
 
       if (modeOrIso === "today") {
-        target = getLocalDateString(now);
+        target = todayIso;
         todayBtn?.classList.add("active");
       } else if (modeOrIso === "tomorrow") {
-        const tmr = new Date(now);
-        tmr.setDate(now.getDate() + 1);
-        target = getLocalDateString(tmr);
+        target = addDaysToIsoDate(todayIso, 1).iso;
         tmrBtn?.classList.add("active");
       } else if (!target || !/^\d{4}-\d{2}-\d{2}$/.test(target)) {
-        target = getLocalDateString(now);
+        target = todayIso;
         todayBtn?.classList.add("active");
         modeOrIso = "today";
       }

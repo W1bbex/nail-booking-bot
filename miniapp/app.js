@@ -23,11 +23,49 @@ function sanitizeImageUrl(url) {
   return null;
 }
 
-function getLocalDateString(d = new Date()) {
+function getSalonTimezone() {
+  const tz = typeof app !== "undefined"
+    ? (app?.state?.salonInfo?.salon?.timezone || app?.state?.salonInfo?.timezone)
+    : null;
+  return (typeof tz === "string" && tz.trim()) ? tz.trim() : "Europe/Moscow";
+}
+
+function getLocalDateString(d = new Date(), timeZone = getSalonTimezone()) {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(d);
+    const map = {};
+    for (const part of parts) {
+      if (part.type === "year" || part.type === "month" || part.type === "day") {
+        map[part.type] = part.value;
+      }
+    }
+    if (map.year && map.month && map.day) {
+      return `${map.year}-${map.month}-${map.day}`;
+    }
+  } catch (_) {}
   const year = d.getFullYear();
   const month = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+
+function addDaysToIsoDate(isoDate, offsetDays) {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const utc = new Date(Date.UTC(y, m - 1, d + offsetDays));
+  const year = utc.getUTCFullYear();
+  const month = String(utc.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(utc.getUTCDate()).padStart(2, "0");
+  return {
+    iso: `${year}-${month}-${day}`,
+    weekdayIndex: utc.getUTCDay(),
+    day: utc.getUTCDate(),
+    monthIndex: utc.getUTCMonth(),
+  };
 }
 
 const tg = window.Telegram?.WebApp;
@@ -305,6 +343,7 @@ const app = {
     ]);
 
     this.state.salonInfo = salon;
+    this.state.adminDate = getLocalDateString();
     if (!salon.server?.dev_mode && !tg?.initData) {
       this.state.isDev = false;
       this.elements.devBanner?.classList.add("hidden");
@@ -516,24 +555,19 @@ const app = {
 
   initDateStrip() {
     const daysCount = 14;
-    const now = new Date();
+    const todayIso = getLocalDateString();
     const dates = [];
 
     const weekdays = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
     const months = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
 
     for (let i = 0; i < daysCount; i++) {
-      const d = new Date(now);
-      d.setDate(now.getDate() + i);
-      const year = d.getFullYear();
-      const month = String(d.getMonth() + 1).padStart(2, "0");
-      const day = String(d.getDate()).padStart(2, "0");
-      const iso = `${year}-${month}-${day}`;
+      const info = addDaysToIsoDate(todayIso, i);
       dates.push({
-        iso: iso,
-        weekday: i === 0 ? "Сег" : i === 1 ? "Зав" : weekdays[d.getDay()],
-        day: d.getDate(),
-        month: months[d.getMonth()],
+        iso: info.iso,
+        weekday: i === 0 ? "Сег" : i === 1 ? "Зав" : weekdays[info.weekdayIndex],
+        day: info.day,
+        month: months[info.monthIndex],
       });
     }
 

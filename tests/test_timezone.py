@@ -1,14 +1,18 @@
+import asyncio
 import json
+import shutil
+import subprocess
 import sys
-from datetime import date, datetime, time, timezone
+from contextlib import asynccontextmanager
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
 import pytest
 
-from core import catalog_service, config, slot_service
+from core import booking_service, catalog_service, config, database, slot_service
 from core.booking_service import cancel_booking, create_booking
 from core.config import settings
-
 
 FIXED_UTC = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)
 
@@ -69,3 +73,77 @@ async def test_vladivostok_midnight_slots_and_cancellation_deadline(db_session, 
                         datetime(2026, 11, 20, 23, tzinfo=timezone.utc))
     with pytest.raises(ValueError, match="не позднее"):
         await cancel_booking(db_session, booking.id, 999000101)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_processes_expired_bookings_without_bot(db_session, monkeypatch):
+    import bot as bot_main
+
+    monkeypatch.setattr(settings, "salon", {"timezone": "Europe/Moscow", "auto_assign_on_timeout": False})
+    booking = await create_booking(
+        db_session,
+        999000101,
+        "Web Only Client",
+        "+70000000030",
+        0,
+        1,
+        slot_service.get_moscow_now().date() + timedelta(days=4),
+        time(12),
+    )
+    booking.assignment_deadline = booking_service.get_moscow_now() - timedelta(minutes=5)
+    await db_session.commit()
+
+    stop_event = asyncio.Event()
+
+    @asynccontextmanager
+    async def one_tick_session():
+        try:
+            yield db_session
+        finally:
+            stop_event.set()
+
+    monkeypatch.setattr(database, "get_session", one_tick_session)
+    await bot_main.booking_watchdog_loop(None, stop_event)
+
+    await db_session.refresh(booking)
+    assert booking.status == "cancelled_by_admin"
+    assert booking.assignment_deadline is None
+
+
+def test_miniapp_date_helpers_follow_salon_timezone():
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("Node.js runtime not installed")
+
+    app_js = (Path(__file__).resolve().parents[1] / "miniapp" / "app.js").read_text(encoding="utf-8")
+    # Evaluate only the pure helper functions without browser DOM dependencies
+    prefix = app_js.split("const tg =", 1)[0]
+    script = (
+        f"{prefix}\n"
+        "globalThis.app = { state: { salonInfo: { salon: { timezone: 'Asia/Vladivostok' } } } };\n"
+        "const instant = new Date('2026-11-20T15:00:00.000Z');\n"
+        "const today = getLocalDateString(instant);\n"
+        "const tomorrow = addDaysToIsoDate(today, 1);\n"
+        "globalThis.app.state.salonInfo.salon.timezone = 'Europe/Moscow';\n"
+        "const moscowToday = getLocalDateString(instant);\n"
+        "console.log(JSON.stringify({ today, tomorrow, moscowToday }));\n"
+    )
+    env = {"TZ": "America/New_York", "PATH": ""}
+    import os
+    env.update(os.environ)
+    env["TZ"] = "America/New_York"
+
+    res = subprocess.run(
+        [node_bin, "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=10,
+        check=True,
+    )
+    payload = json.loads(res.stdout)
+    assert payload["today"] == "2026-11-21"
+    assert payload["tomorrow"]["iso"] == "2026-11-22"
+    assert payload["moscowToday"] == "2026-11-20"
+
