@@ -2,15 +2,16 @@ import asyncio
 import json
 import os
 import tempfile
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
+
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from core.config import CONFIG_PATH, get_salon_timezone, settings
-from core.exceptions import DomainPermissionError, EntityNotFoundError
+from core.exceptions import EntityNotFoundError
 from core.logger import setup_logger
 from core.models import BlockedInterval, Booking, Master, Service, User, to_money
 

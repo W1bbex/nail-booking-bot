@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncGenerator
+
 from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -42,8 +43,9 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
 
 
 def _run_alembic_upgrade(database_url: str | None = None) -> None:
-    from alembic import command
     from alembic.config import Config
+
+    from alembic import command
 
     alembic_cfg = Config(str(PROJECT_ROOT / "alembic.ini"))
     if database_url:

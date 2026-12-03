@@ -176,7 +176,7 @@ def _atomic_write_text(target: Path, content: str) -> None:
 
 
 def _configure(root: Path, *, telegram_only: bool) -> bool:
-    from wizard_ui import panel, clear, field, choose
+    from wizard_ui import choose, clear, field, panel
     config_path, env_path = root / "config.json", root / ".env"
     try:
         config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
@@ -198,7 +198,8 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
         return False
     if not telegram_only:
         choice = choose("Настройка", (("2", "Подключить бота"), ("1", "Локальное демо"), ("0", "Назад")))
-        if choice == "0": return False
+        if choice == "0":
+            return False
         if choice == "1":
             port = int(server.get("port", 8080))
             server.update(host="127.0.0.1", dev_mode=True, public_url=f"http://127.0.0.1:{port}")
@@ -208,7 +209,8 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
     panel("1 / 3  ·  Подключаем бота", ("Вставьте токен из @BotFather.", "Enter — проверить. Esc / Ctrl+C — назад."))
     while True:
         token = read_token()
-        if not token: return False
+        if not token:
+            return False
         if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
             show_error("  Токен неполный. Скопируйте его целиком из @BotFather → API Token.")
             continue
@@ -236,7 +238,8 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
             ("3", "Указать @username"), ("0", "Назад")),
             (bot_label, "", f"{main} Кнопка приложения в профиле", f"{menu} Кнопка приложения в чате",
              "Настроить: @BotFather → Mini Apps → Fullsize"))
-        if method == "0": return False
+        if method == "0":
+            return False
         clear()
         panel("Владелец", (bot_label, "Esc / Ctrl+C — назад"))
         if method == "2":
@@ -249,7 +252,8 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
         elif method == "3":
             while True:
                 expected = field("Ваш @username").lstrip("@")
-                if re.fullmatch(r"[A-Za-z0-9_]{5,32}", expected): break
+                if re.fullmatch(r"[A-Za-z0-9_]{5,32}", expected):
+                    break
                 show_error("  Username — от 5 до 32 латинских букв, цифр или _.")
             admin = identify_owner(token, bot["username"], expected_username=expected)
         elif method == "1":
@@ -257,13 +261,15 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
         else:
             return False
 
-        if admin is None: return False
+        if admin is None:
+            return False
         owner_label = f"@{expected} · ID {admin}" if method == "3" else f"ID {admin}"
         clear()
         panel("3 / 3  ·  Где открывать запись?", (bot_label, f"Владелец: {owner_label}", "", "Вставьте ссылку на приложение.", "https:// и нужный путь подставим сами."))
         while True:
             raw = field("Ссылка")
-            if not raw: return False
+            if not raw:
+                return False
             try:
                 url = normalize_app_url(raw)
                 break

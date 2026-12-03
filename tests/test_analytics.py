@@ -1,4 +1,5 @@
 from datetime import date, time
+
 import pytest
 
 from core.analytics_service import calculate_schedule_stats
@@ -110,8 +111,9 @@ def test_free_booking_snapshot_remains_zero_after_catalog_price_changes():
 
 @pytest.mark.asyncio
 async def test_free_booking_snapshot_is_preserved_in_all_api_views(client, db_session):
-    from core.slot_service import get_moscow_now
     from datetime import timedelta
+
+    from core.slot_service import get_moscow_now
 
     day = get_moscow_now().date() + timedelta(days=2)
     booking = Booking(client_user_id=1, master_id=1, service_id=1, booking_date=day,

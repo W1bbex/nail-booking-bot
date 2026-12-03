@@ -1,7 +1,8 @@
 from unittest.mock import MagicMock
+
+import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-import pytest
 
 from api.app import app
 from api.dependencies import get_bot
@@ -70,6 +71,7 @@ async def test_global_exception_handlers():
 
 def test_alembic_config_resolves():
     from pathlib import Path
+
     from alembic.config import Config
 
     alembic_ini = Path(__file__).resolve().parents[1] / "alembic.ini"

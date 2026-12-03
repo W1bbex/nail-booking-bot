@@ -1,6 +1,6 @@
+import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,9 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import api.routes_client as routes_client
 from api.app import app
 from api.routes_admin import _handle_admin_service_error
-import api.routes_client as routes_client
 from core.booking_service import _is_active_slot_integrity_error, create_booking
 from core.config import settings
 from core.database import _run_alembic_upgrade, get_db

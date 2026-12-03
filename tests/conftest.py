@@ -1,11 +1,9 @@
-import asyncio
 import atexit
 import json
 import logging
 import os
 import shutil
 import tempfile
-from datetime import date, time
 from pathlib import Path
 from typing import AsyncGenerator
 
@@ -80,10 +78,10 @@ atexit.register(_cleanup_test_runtime_dir)
 (_TEST_RUNTIME_DIR / ".env").write_text("BOT_TOKEN=123456789:AAFakeTestToken\n", encoding="utf-8")
 os.environ.setdefault("NAIL_BASE_DIR", str(_TEST_RUNTIME_DIR))
 
-from api.app import app
-from core.config import settings
-from core.database import get_db
-from core.models import Base, Master, Service, User
+from api.app import app  # noqa: E402
+from core.config import settings  # noqa: E402
+from core.database import get_db  # noqa: E402
+from core.models import Base, Master, Service, User  # noqa: E402
 
 # In-memory test SQLite DB
 TEST_DB_URL = "sqlite+aiosqlite:///:memory:"

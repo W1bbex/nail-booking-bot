@@ -1,7 +1,7 @@
-from datetime import date, datetime, time, timedelta
+from datetime import date, time, timedelta
+
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -97,6 +97,7 @@ async def test_admin_services_crud(client: AsyncClient):
 @pytest.mark.asyncio
 async def test_admin_salon_settings_update(client: AsyncClient, tmp_path, monkeypatch):
     import json
+
     from core import catalog_service
     from core.config import settings
 
@@ -132,7 +133,7 @@ async def test_admin_salon_settings_update(client: AsyncClient, tmp_path, monkey
 
 
 def test_keyboard_urls_have_explicit_tabs():
-    from ui.keyboards import client_main_keyboard, admin_main_keyboard
+    from ui.keyboards import admin_main_keyboard, client_main_keyboard
 
     client_kb = client_main_keyboard(is_admin=True)
     hero_btn = client_kb.inline_keyboard[0][0]
@@ -157,6 +158,7 @@ async def test_idempotent_confirm_and_live_bot_card_sync(
     monkeypatch: pytest.MonkeyPatch,
 ):
     from unittest.mock import AsyncMock, MagicMock
+
     import api.routes_client as routes_client
 
     mock_bot = MagicMock()
@@ -373,9 +375,9 @@ def test_contact_dashboard_omits_empty_landmark_and_no_duplicate_phone():
 
 @pytest.mark.asyncio
 async def test_negative_synthetic_tg_id_does_not_generate_invalid_button_url():
-    from ui.keyboards import admin_booking_keyboard, admin_notification_keyboard
-    from ui.dashboards import admin_booking_card
     from core.models import Booking, User
+    from ui.dashboards import admin_booking_card
+    from ui.keyboards import admin_booking_keyboard, admin_notification_keyboard
 
     # 1. Keyboard checks
     kb_admin = admin_booking_keyboard(1, "pending", client_telegram_id=-123456)
@@ -408,6 +410,7 @@ async def test_negative_synthetic_tg_id_does_not_generate_invalid_button_url():
 @pytest.mark.asyncio
 async def test_backup_closes_source_on_dest_error(tmp_path, monkeypatch):
     import sqlite3
+
     from core.backup import backup_sqlite_database
     db = tmp_path / "test.db"
     db.write_bytes(b"SQLite format 3\x00")
@@ -431,8 +434,9 @@ async def test_backup_closes_source_on_dest_error(tmp_path, monkeypatch):
 
 
 def test_cors_headers_contain_standard_web_headers():
-    from api.app import app
     from starlette.middleware.cors import CORSMiddleware
+
+    from api.app import app
     for middleware in app.user_middleware:
         if middleware.cls is CORSMiddleware:
             headers = middleware.kwargs.get("allow_headers", [])

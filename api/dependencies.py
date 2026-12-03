@@ -3,6 +3,7 @@ Shared FastAPI dependencies.
 Provides Dependency Injection for Aiogram Bot instance, database sessions, and current users.
 """
 from typing import Optional
+
 from aiogram import Bot
 from fastapi import Request
 

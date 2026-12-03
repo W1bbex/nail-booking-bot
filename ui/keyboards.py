@@ -1,5 +1,7 @@
-from typing import Any, List, Optional
+from typing import Any, Optional
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+
 from core.config import settings
 from ui.icons import ICONS
 

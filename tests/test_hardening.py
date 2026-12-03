@@ -1,6 +1,7 @@
 import os
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
+
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,7 +10,7 @@ from core.backup import backup_sqlite_database, cleanup_old_backups, get_backup_
 from core.booking_service import create_booking, get_moscow_now
 from core.catalog_service import update_service_price
 from core.config import settings
-from core.models import Booking, Master, Service, User
+from core.models import Booking, Service
 
 
 @pytest.mark.asyncio

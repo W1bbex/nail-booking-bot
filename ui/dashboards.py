@@ -1,5 +1,6 @@
 from datetime import date
 from typing import Any, List, Optional
+
 from core.config import settings
 from core.models import Booking, Service
 from ui.formatters import escape, format_date, format_money, format_status, format_time

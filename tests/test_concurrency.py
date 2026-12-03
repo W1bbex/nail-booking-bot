@@ -1,6 +1,7 @@
 import asyncio
 import sqlite3
 from datetime import date, time, timedelta
+
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
@@ -144,9 +145,10 @@ def test_pii_phone_masking_in_logs():
 
 @pytest.mark.asyncio
 async def test_expired_bookings_releases_lock_before_network_io(db_session: AsyncSession):
-    from unittest.mock import AsyncMock, MagicMock
     from datetime import datetime, timezone
-    from core.booking_service import process_expired_bookings, _booking_lock
+    from unittest.mock import AsyncMock, MagicMock
+
+    from core.booking_service import _booking_lock, process_expired_bookings
 
     target_date = date.today() + timedelta(days=2)
     b = Booking(
@@ -185,8 +187,9 @@ async def test_expired_bookings_releases_lock_before_network_io(db_session: Asyn
 @pytest.mark.asyncio
 async def test_expired_bookings_logs_notification_errors(db_session: AsyncSession, caplog):
     import logging
-    from unittest.mock import AsyncMock, MagicMock
     from datetime import datetime, timezone
+    from unittest.mock import AsyncMock, MagicMock
+
     from core.booking_service import process_expired_bookings
 
     target_date = date.today() + timedelta(days=3)
@@ -219,6 +222,7 @@ async def test_expired_bookings_logs_notification_errors(db_session: AsyncSessio
 @pytest.mark.asyncio
 async def test_resolve_manual_client_telegram_id_isolates_hash_collisions(db_session: AsyncSession, monkeypatch):
     from sqlalchemy import select
+
     from core.booking_service import resolve_manual_client_telegram_id
     from core.models import User
 

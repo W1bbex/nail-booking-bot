@@ -1,21 +1,15 @@
 import asyncio
-from datetime import date, datetime, time, timedelta
 import re
+from datetime import date, timedelta
 
-from aiogram import Router, F
+from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from notifiers.booking_notifier import (
-    notify_booking_cancelled,
-    notify_booking_confirmed,
-    notify_booking_reassigned,
-    sync_booking_messages,
-)
 from core.booking_service import (
     admin_reassign_booking,
     cancel_booking,
@@ -29,15 +23,21 @@ from core.catalog_service import (
 from core.config import settings
 from core.database import get_session
 from core.logger import setup_logger
-from core.models import Booking, Master, Service, User
+from core.models import Booking, Master
 from handlers.admin_catalog import admin_catalog_router
 from handlers.admin_manual_booking import admin_manual_booking_router
 from handlers.master import master_router
+from notifiers.booking_notifier import (
+    notify_booking_cancelled,
+    notify_booking_confirmed,
+    notify_booking_reassigned,
+    sync_booking_messages,
+)
 from ui.dashboards import (
     admin_booking_card,
     admin_schedule_dashboard,
 )
-from ui.formatters import escape, format_date
+from ui.formatters import escape
 from ui.keyboards import (
     admin_booking_keyboard,
     admin_main_keyboard,

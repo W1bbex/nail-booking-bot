@@ -5,6 +5,7 @@ and booking status breakdown.
 """
 from decimal import Decimal
 from typing import Any, Dict, Sequence
+
 from core.models import Booking, to_money
 
 

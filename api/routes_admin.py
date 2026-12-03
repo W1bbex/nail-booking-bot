@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+
 from aiogram import Bot
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
@@ -10,12 +11,6 @@ from sqlalchemy.orm import selectinload
 
 from api.dependencies import get_bot
 from api.schemas import BookingPayloadBase
-from notifiers.booking_notifier import (
-    notify_booking_cancelled,
-    notify_booking_confirmed,
-    notify_manual_booking_created,
-    sync_booking_messages,
-)
 from core.analytics_service import calculate_schedule_stats
 from core.booking_service import (
     cancel_booking,
@@ -24,12 +19,6 @@ from core.booking_service import (
     create_booking,
     get_moscow_now,
     resolve_manual_client_telegram_id,
-)
-from core.exceptions import BookingConflictError, DomainError, EntityNotFoundError
-from core.security import normalize_phone
-from core.validation import (
-    parse_strict_date,
-    parse_strict_time,
 )
 from core.catalog_service import (
     block_all_masters_time_interval,
@@ -50,9 +39,20 @@ from core.catalog_service import (
 )
 from core.config import settings
 from core.database import get_db
+from core.exceptions import BookingConflictError, DomainError, EntityNotFoundError
 from core.logger import setup_logger
-from core.models import BlockedInterval, Booking, Master, Service, User
-from core.security import require_admin
+from core.models import BlockedInterval, Booking, User
+from core.security import normalize_phone, require_admin
+from core.validation import (
+    parse_strict_date,
+    parse_strict_time,
+)
+from notifiers.booking_notifier import (
+    notify_booking_cancelled,
+    notify_booking_confirmed,
+    notify_manual_booking_created,
+    sync_booking_messages,
+)
 
 logger = setup_logger("api.admin")
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -741,6 +741,6 @@ async def api_admin_manual_booking(
         raise HTTPException(status_code=409, detail=str(conflict_err))
     except ValueError as val_err:
         raise HTTPException(status_code=400, detail=str(val_err))
-    except Exception as exc:
+    except Exception:
         logger.exception("Manual booking creation failed")
         raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера при создании записи.")

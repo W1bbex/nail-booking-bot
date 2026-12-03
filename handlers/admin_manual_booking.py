@@ -4,7 +4,7 @@ Handles multi-step wizard for administrators recording manual client bookings
 (master selection, service selection, date picker, slot grid, and client contact input).
 """
 import re
-from datetime import date, datetime, time, timedelta
+from datetime import date, time, timedelta
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest

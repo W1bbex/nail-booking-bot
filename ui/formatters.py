@@ -1,6 +1,7 @@
 import html
 from datetime import date, time
 from typing import Optional
+
 from ui.icons import STATUS_BADGES
 
 

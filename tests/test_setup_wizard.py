@@ -1,8 +1,9 @@
 import json
 import sys
+
 import pytest
 
-from setup_wizard import configure, read_token, token_display, token_hint, normalize_app_url
+from setup_wizard import configure, normalize_app_url, read_token, token_display, token_hint
 
 
 @pytest.mark.parametrize("value", ["example.org/demo/", "https://example.org/demo/miniapp/", "http://example.org/demo"])
@@ -15,12 +16,14 @@ def test_cancel_at_each_setup_stage_preserves_saved_settings(stage, tmp_path, mo
     original = '{"server": {"dev_mode": true}, "admin_telegram_ids": []}'
     (tmp_path / "config.json").write_text(original, encoding="utf-8")
     (tmp_path / ".env").write_text("BOT_TOKEN=existing\n", encoding="utf-8")
-    def cancel(*args, **kwargs): raise KeyboardInterrupt
+    def cancel(*args, **kwargs):
+        raise KeyboardInterrupt
     monkeypatch.setattr("setup_wizard.read_token", cancel if stage == "token" else lambda: "123456:abcdef")
     monkeypatch.setattr("setup_wizard.api_call", lambda *args: {"is_bot": True, "username": "sample_bot"})
     monkeypatch.setattr("setup_wizard.mini_app_status", lambda *args: ("отключён", "команды"))
     def choose(*args):
-        if stage == "method": cancel()
+        if stage == "method":
+            cancel()
         return "3" if stage == "username" else "1"
     monkeypatch.setattr("wizard_ui.choose", choose)
     monkeypatch.setattr("wizard_ui.field", lambda *args: cancel())
@@ -50,6 +53,7 @@ def test_token_display_fits_narrow_terminal_without_revealing_token():
 def test_long_paste_and_backspace_never_wrap_counter(monkeypatch, capsys):
     import msvcrt
     import os
+
     import setup_wizard
 
     secret = "1234567890:" + "A" * 100
@@ -68,6 +72,7 @@ def test_long_paste_and_backspace_never_wrap_counter(monkeypatch, capsys):
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows console key handling")
 def test_escape_cancels_secret_input_without_echo(monkeypatch, capsys):
     import msvcrt
+
     import setup_wizard
 
     keys = iter(["s", "e", "c", "\x1b"])
@@ -80,6 +85,7 @@ def test_escape_cancels_secret_input_without_echo(monkeypatch, capsys):
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows console clipboard input")
 def test_ctrl_v_pastes_token_without_exposing_it(monkeypatch, capsys):
     import msvcrt
+
     import setup_wizard
 
     keys = iter(["\x16", "\r"])
@@ -95,6 +101,7 @@ def test_ctrl_v_pastes_token_without_exposing_it(monkeypatch, capsys):
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows console key handling")
 def test_token_entry_ignores_accidental_spaces(monkeypatch, capsys):
     import msvcrt
+
     import setup_wizard
 
     keys = iter([" ", "1", "2", "3", ":", "a", " ", "b", " ", "\r"])

@@ -1,7 +1,8 @@
-from datetime import datetime
 import hashlib
 import json
+from datetime import datetime
 from typing import Any, Dict, List, Optional
+
 from aiogram import Bot
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy import desc, select
@@ -10,22 +11,21 @@ from sqlalchemy.orm import selectinload
 
 from api.dependencies import get_bot
 from api.schemas import BookingPayloadBase
-
-from notifiers.booking_notifier import (
-    notify_booking_cancelled,
-    notify_booking_created,
-)
 from core.booking_service import (
     cancel_booking,
     create_booking,
 )
-from core.exceptions import BookingConflictError, EntityNotFoundError
-from core.slot_service import get_available_slots
 from core.config import settings
 from core.database import get_db
+from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import Booking, Master, Service, User
 from core.security import get_current_user
+from core.slot_service import get_available_slots
+from notifiers.booking_notifier import (
+    notify_booking_cancelled,
+    notify_booking_created,
+)
 
 logger = setup_logger("api.client")
 router = APIRouter(prefix="/api", tags=["client"])
@@ -214,7 +214,7 @@ async def api_create_booking(
         raise HTTPException(status_code=409, detail=str(conflict_err))
     except ValueError as val_err:
         raise HTTPException(status_code=400, detail=str(val_err))
-    except Exception as exc:
+    except Exception:
         logger.exception("Failed to create booking")
         raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера. Пожалуйста, попробуйте позже.")
 

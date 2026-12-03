@@ -55,7 +55,7 @@ def mini_app_status(token: str, bot: dict) -> tuple[str, str]:
 
 
 def identify_owner(token: str, username: str, *, timeout: float = 180, expected_username: str | None = None) -> int | None:
-    from wizard_ui import panel, clear, choose
+    from wizard_ui import choose, clear, panel
     webhook = api_call(token, "getWebhookInfo")
     if webhook.get("url"):
         raise SetupError("У бота включён webhook. Для настройки нужен свободный тестовый бот; webhook не изменён.")

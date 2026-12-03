@@ -67,7 +67,8 @@ def test_username_filter_requires_matching_start(monkeypatch):
     ]
     sent = []
     def api(token, method, params=None):
-        if method == "getWebhookInfo": return {}
+        if method == "getWebhookInfo":
+            return {}
         if method == "sendMessage":
             sent.append(params["chat_id"])
             return {}

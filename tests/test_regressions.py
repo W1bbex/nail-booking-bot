@@ -1,4 +1,5 @@
 from datetime import date, datetime, time, timedelta
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -120,9 +121,10 @@ async def test_client_booking_receipt_and_admin_cancellation_notifications(
     monkeypatch: pytest.MonkeyPatch,
 ):
     from unittest.mock import AsyncMock, MagicMock
+
     import api.routes_client as routes_client
-    from ui.keyboards import client_my_bookings_keyboard
     from ui.dashboards import contact_dashboard
+    from ui.keyboards import client_my_bookings_keyboard
 
     # Mock telegram bot
     mock_bot = MagicMock()
@@ -266,6 +268,7 @@ async def test_any_master_booking_flow(client: AsyncClient):
 async def test_admin_booking_cmd_with_botname_suffix(db_session, monkeypatch):
     from contextlib import asynccontextmanager
     from unittest.mock import AsyncMock, MagicMock
+
     from handlers.admin import handle_booking_id_cmd
 
     @asynccontextmanager
@@ -286,8 +289,9 @@ async def test_admin_booking_cmd_with_botname_suffix(db_session, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_admin_profile_not_overwritten_by_manual_booking(db_session: AsyncSession):
-    from core.models import User
     from sqlalchemy import select
+
+    from core.models import User
 
     admin_id = 5568814893
     # 1. Setup admin user in DB
@@ -378,6 +382,7 @@ async def test_master_role_not_overwritten_by_get_current_user(db_session: Async
 
 def test_single_instance_lock_pid_check():
     import os
+
     from core.lock import SingleInstanceLock
 
     # Current process PID must be detected as running
@@ -396,7 +401,6 @@ async def test_admin_services_catalog_price_and_toggle(client: AsyncClient):
     services = res_list.json()
     assert len(services) > 0
     target_id = services[0]["id"]
-    orig_price = services[0]["price"]
     orig_active = services[0]["is_active"]
 
     # 2. Update price
@@ -643,7 +647,6 @@ async def test_cannot_decline_or_cancel_completed_booking(db_session: AsyncSessi
 async def test_admin_reassign_rejects_busy_or_break_master(db_session: AsyncSession):
     from core.booking_service import admin_reassign_booking, create_booking
     from core.catalog_service import block_time_interval
-    from core.models import Master
 
     target_date = date.today() + timedelta(days=9)
     # Master 1 booking
@@ -683,6 +686,7 @@ async def test_admin_reassign_rejects_busy_or_break_master(db_session: AsyncSess
 async def test_create_booking_min_lead_time_enforcement(db_session: AsyncSession, monkeypatch):
     """Verify create_booking enforces min_lead_minutes for clients but allows override for admins."""
     from datetime import date, datetime, time
+
     from core.booking_service import create_booking
 
     target_date = date.today()

@@ -8,27 +8,28 @@ Covers:
 - Unregistered claim authorization boundary
 - Terminal console input fallback across unsupported environments
 """
-import time
-import hmac
 import hashlib
+import hmac
 import json
 import sqlite3
-from urllib.parse import urlencode
-from datetime import date, time as dtime, datetime, timezone, timedelta
+import time
+from datetime import datetime, timedelta
+from datetime import time as dtime
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import urlencode
 
 import pytest
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy import BigInteger, insert, select, text
+from sqlalchemy.exc import IntegrityError
 
+from core.booking_service import create_booking, get_moscow_now
 from core.config import settings
+from core.models import Booking, BookingMessage, Master, Service, User
 from core.security import (
     deterministic_virtual_telegram_id,
-    validate_telegram_init_data,
     get_current_user,
+    validate_telegram_init_data,
 )
-from core.models import Booking, Master, Service, User, BookingMessage
-from core.booking_service import create_booking, get_moscow_now
 
 
 def generate_valid_init_data(bot_token: str, user_dict: dict, auth_date: int = None) -> str:
@@ -125,8 +126,10 @@ def test_alembic_initial_migration_creates_full_schema_on_empty_db(tmp_path, mon
     """Verify initial Alembic migration upgrades a fresh empty database to head cleanly."""
     import sqlite3
     from pathlib import Path
-    from alembic import command
+
     from alembic.config import Config
+
+    from alembic import command
 
     repo_root = Path(__file__).resolve().parent.parent
     db_path = tmp_path / "alembic_fresh.db"
@@ -336,7 +339,7 @@ async def test_cannot_decline_cancelled_or_completed_booking(db_session):
 @pytest.mark.asyncio
 async def test_admin_reassign_booking_rejects_cancelled_or_completed(db_session):
     """Verify administrator cannot reassign already cancelled or completed orders."""
-    from core.booking_service import cancel_booking, admin_reassign_booking
+    from core.booking_service import admin_reassign_booking, cancel_booking
 
     target_date = get_moscow_now().date() + timedelta(days=4)
     b = await create_booking(
@@ -539,8 +542,9 @@ def test_proxy_ip_spoofing_rejected_as_external():
 
 @pytest.mark.asyncio
 async def test_proxy_ip_spoofing_prevented_against_dev_mode(db_session, monkeypatch):
-    from core.security import get_current_user
     from fastapi import HTTPException
+
+    from core.security import get_current_user
 
     monkeypatch.setattr(settings, "dev_mode", True)
     monkeypatch.setattr(settings, "bot_token", "987654321:ValidLookingBotTokenSecret")
@@ -594,6 +598,7 @@ async def test_bind_master_by_telegram_duplicate_protection(db_session):
 
 def test_single_instance_lock_windows_process_alive_check():
     import os
+
     from core.lock import SingleInstanceLock
 
     assert SingleInstanceLock._is_pid_running(os.getpid()) is True
@@ -605,6 +610,7 @@ def test_single_instance_lock_windows_process_alive_check():
 def test_launcher_preview_handles_missing_config_cleanly(monkeypatch, capsys):
     import tempfile
     from pathlib import Path
+
     import launcher
 
     popen_called = False
@@ -627,6 +633,7 @@ def test_launcher_preview_handles_missing_config_cleanly(monkeypatch, capsys):
 @pytest.mark.asyncio
 async def test_cmd_start_resolves_master_by_telegram_id_without_username(db_session, monkeypatch):
     from contextlib import asynccontextmanager
+
     from handlers.client import handle_start
 
     master = Master(
@@ -659,8 +666,9 @@ async def test_cmd_start_resolves_master_by_telegram_id_without_username(db_sess
 @pytest.mark.asyncio
 async def test_client_cancellation_debounce_handles_already_cancelled_gracefully(db_session, monkeypatch):
     from contextlib import asynccontextmanager
-    from handlers.client import cb_client_cancel_confirm
+
     from core.booking_service import cancel_booking
+    from handlers.client import cb_client_cancel_confirm
 
     target_date = get_moscow_now().date() + timedelta(days=2)
     booking = await create_booking(
@@ -698,8 +706,9 @@ async def test_client_cancellation_debounce_handles_already_cancelled_gracefully
 @pytest.mark.asyncio
 async def test_admin_unblock_cmd_with_botname_suffix(db_session, monkeypatch):
     from contextlib import asynccontextmanager
-    from handlers.admin_catalog import handle_unblock_id_cmd
+
     from core.catalog_service import block_time_interval
+    from handlers.admin_catalog import handle_unblock_id_cmd
 
     target_date = get_moscow_now().date() + timedelta(days=3)
     block = await block_time_interval(
@@ -800,7 +809,7 @@ async def test_manual_booking_phone_normalization_and_master_notification(client
 
 @pytest.mark.asyncio
 async def test_catalog_admin_permission_enforcement(db_session):
-    from core.catalog_service import create_master, update_master, create_service, update_service
+    from core.catalog_service import create_master, create_service, update_master, update_service
 
     non_admin_id = 123456789
 
@@ -820,8 +829,10 @@ async def test_catalog_admin_permission_enforcement(db_session):
 @pytest.mark.asyncio
 async def test_init_db_runs_alembic_and_enforces_numeric_price_and_text_declined_masters(tmp_path, monkeypatch):
     from decimal import Decimal
+
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
     import core.database as database
     from core.catalog_service import create_service
     from core.models import Base
@@ -846,6 +857,7 @@ async def test_init_db_runs_alembic_and_enforces_numeric_price_and_text_declined
 
         async with temp_session_maker() as session:
             from pathlib import Path
+
             from alembic.config import Config as AlembicConfig
             from alembic.script import ScriptDirectory
 
@@ -928,6 +940,7 @@ async def test_init_db_runs_alembic_and_enforces_numeric_price_and_text_declined
 def test_alembic_upgrade_preserves_app_root_logger_and_file_handler(tmp_path):
     import logging
     from logging.handlers import RotatingFileHandler
+
     from core.database import _run_alembic_upgrade
     from core.logger import setup_logger
 

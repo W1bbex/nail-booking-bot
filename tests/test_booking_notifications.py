@@ -1,5 +1,5 @@
 from contextlib import asynccontextmanager
-from datetime import timedelta, time
+from datetime import time, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -121,6 +121,7 @@ async def test_notify_booking_created_dispatches_admins_master_and_client(db_ses
 @pytest.mark.asyncio
 async def test_notify_manual_booking_created_excludes_actor_and_logs_failures(db_session, monkeypatch, caplog):
     from sqlalchemy.orm import selectinload
+
     from core.config import settings
 
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
@@ -263,8 +264,8 @@ async def test_master_claim_updates_master_relation_in_client_and_admin_notifica
 @pytest.mark.asyncio
 async def test_outbox_permanent_error_fails_fast_and_skips_delivered_chats(db_session, monkeypatch):
     from datetime import datetime, timezone
+
     from core.config import settings
-    from core.models import NotificationOutbox
     from notifiers.booking_notifier import enqueue_notification, process_notification_outbox
 
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001, 9002])
@@ -324,7 +325,6 @@ async def test_outbox_permanent_error_fails_fast_and_skips_delivered_chats(db_se
 @pytest.mark.asyncio
 async def test_outbox_updates_oldest_specific_entry_not_newest(db_session, monkeypatch):
     from core.config import settings
-    from core.models import NotificationOutbox
     from notifiers.booking_notifier import enqueue_notification, process_notification_outbox
 
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
@@ -441,8 +441,8 @@ async def test_double_click_confirm_and_claim_flag_idempotent_noop(db_session):
 async def test_admin_transitions_enqueue_outbox_atomically_and_retry_on_tg_failure(
     db_session, client, monkeypatch
 ):
-    from datetime import datetime, timezone
     import json
+    from datetime import datetime, timezone
 
     from api.app import app
     from core.config import settings
@@ -602,8 +602,8 @@ async def test_admin_transitions_enqueue_outbox_atomically_and_retry_on_tg_failu
 async def test_manual_booking_api_records_actor_admin_id_for_outbox_retry(
     db_session, client, monkeypatch
 ):
-    from datetime import datetime, timezone
     import json
+    from datetime import datetime, timezone
 
     from api.app import app
     from core.config import settings

@@ -1,5 +1,5 @@
-from ui.dashboards import about_dashboard, my_bookings_dashboard
 from core.config import settings
+from ui.dashboards import about_dashboard, my_bookings_dashboard
 
 
 def test_demo_description_is_neutral_and_escaped(monkeypatch):

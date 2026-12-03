@@ -203,17 +203,19 @@ def preview() -> None:
 
 
 def main() -> None:
-    from wizard_ui import field, clear, panel
+    from wizard_ui import clear, field, panel
     while True:
         try:
             choice = choose_action()
-            if choice == "0": return
+            if choice == "0":
+                return
             clear()
             if choice == "1":
                 preview()
             elif choice == "2":
                 from setup_wizard import configure
-                if not configure(telegram_only=True): continue
+                if not configure(telegram_only=True):
+                    continue
             elif choice == "3":
                 config_path = ROOT / "config.json"
                 if not config_path.is_file():

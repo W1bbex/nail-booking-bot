@@ -31,6 +31,7 @@ def field(label: str, default: str = "") -> str:
             raise KeyboardInterrupt
         return value or default
     import msvcrt
+
     from setup_wizard import clipboard_text
     print(prompt, end="", flush=True)
     chars = []
@@ -43,7 +44,8 @@ def field(label: str, default: str = "") -> str:
             print()
             return "".join(chars).strip() or default
         if key == "\b":
-            if chars: chars.pop()
+            if chars:
+                chars.pop()
         elif key == "\x16":
             chars.extend(ch for ch in (clipboard_text() or "") if ch.isprintable())
         elif key in ("\x00", "\xe0"):
@@ -85,13 +87,16 @@ def choose(title: str, options: tuple, lines=()) -> str:
                     event = console.read()
                     if event.event_type == 1 and event.event.key.down:
                         key = event.event.key
-                        if key.virtual_key in (0x1B,): raise KeyboardInterrupt
-                        if key.virtual_key == 13: return options[selected][0]
+                        if key.virtual_key in (0x1B,):
+                            raise KeyboardInterrupt
+                        if key.virtual_key == 13:
+                            return options[selected][0]
                         if key.virtual_key in (0x26, 0x28):
                             selected = (selected + (-1 if key.virtual_key == 0x26 else 1)) % len(options)
                             armed = None
                             break
-                        if key.char.unicode in {key for key, _ in options}: return key.char.unicode
+                        if key.char.unicode in {key for key, _ in options}:
+                            return key.char.unicode
                     elif event.event_type == 2:
                         mouse = event.event.mouse
                         if mouse.flags == 4:
@@ -105,7 +110,8 @@ def choose(title: str, options: tuple, lines=()) -> str:
                         row = (mouse.position.y - y) // 2
                         if pressed and not left and mouse.flags in (0, 2):
                             if 0 <= row < len(options) and 2 <= mouse.position.x <= 60:
-                                if armed == row: return options[row][0]
+                                if armed == row:
+                                    return options[row][0]
                                 armed, selected, left = row, row, True
                                 break
                             armed = None

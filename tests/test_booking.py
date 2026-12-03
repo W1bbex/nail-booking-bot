@@ -1,4 +1,5 @@
 from datetime import date, datetime, time, timedelta
+
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,7 +9,6 @@ from core.booking_service import (
     create_booking,
     get_moscow_now,
 )
-from core.models import Booking
 
 
 @pytest.mark.asyncio

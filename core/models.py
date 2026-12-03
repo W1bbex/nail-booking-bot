@@ -1,23 +1,24 @@
-from datetime import date, datetime, time, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import math
+from datetime import date, datetime, time, timezone
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import List, Optional
+
 from sqlalchemy import (
+    DDL,
     BigInteger,
     Boolean,
     Date,
     DateTime,
-    DDL,
     ForeignKey,
     Index,
     Integer,
     Numeric,
-    UniqueConstraint,
-    event,
-    text,
     String,
     Text,
     Time,
+    UniqueConstraint,
+    event,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 

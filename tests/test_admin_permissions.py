@@ -1,15 +1,14 @@
 import json
 from datetime import date, time, timedelta
 
-from fastapi import HTTPException
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 
 from core import booking_service, catalog_service
 from core.config import settings
 from core.models import Master, User
 from core.security import require_admin
-
 
 MASTER_ID = 777001
 ADMIN_ID = 999000199

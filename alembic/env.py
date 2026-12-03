@@ -1,8 +1,8 @@
 import asyncio
 import logging
+import sys
 from logging.config import fileConfig
 from pathlib import Path
-import sys
 
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
@@ -15,8 +15,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from core.config import settings
-from core.models import Base
+from core.config import settings  # noqa: E402
+from core.models import Base  # noqa: E402
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

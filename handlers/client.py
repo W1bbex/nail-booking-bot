@@ -1,4 +1,4 @@
-from aiogram import Router, F
+from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -7,14 +7,14 @@ from sqlalchemy import desc, select
 from sqlalchemy.orm import selectinload
 
 from core.booking_service import cancel_booking
-from notifiers.booking_notifier import (
-    notify_booking_cancelled,
-    notify_client_accepted_any_master,
-)
 from core.config import settings
 from core.database import get_session
 from core.logger import setup_logger
 from core.models import Booking, Master, Service, User
+from notifiers.booking_notifier import (
+    notify_booking_cancelled,
+    notify_client_accepted_any_master,
+)
 from ui.dashboards import (
     about_dashboard,
     contact_dashboard,

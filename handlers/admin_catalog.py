@@ -2,7 +2,7 @@ import math
 import re
 from datetime import date, datetime, time, timedelta
 
-from aiogram import Router, F
+from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
@@ -21,7 +21,7 @@ from core.catalog_service import (
 from core.config import settings
 from core.database import get_session
 from core.logger import setup_logger
-from core.models import BlockedInterval, Master, Service
+from core.models import Master, Service
 from ui.formatters import escape, format_date, format_money, format_short_weekday_date
 from ui.keyboards import (
     admin_main_keyboard,

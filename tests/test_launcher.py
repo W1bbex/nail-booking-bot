@@ -1,10 +1,11 @@
 import json
 import sys
 from types import SimpleNamespace
+
 import pytest
 
-import launcher
 import console_mouse
+import launcher
 from console_mouse import menu_hit
 
 
@@ -14,10 +15,13 @@ def test_repeated_cancel_never_opens_another_prompt(monkeypatch):
     def choose():
         value = next(choices)
         seen_choices.append(value)
-        if value == "interrupt": raise KeyboardInterrupt
+        if value == "interrupt":
+            raise KeyboardInterrupt
         return value
-    def cancel(**kwargs): raise KeyboardInterrupt
-    def unexpected(*args): raise AssertionError("No prompt is allowed during cancellation")
+    def cancel(**kwargs):
+        raise KeyboardInterrupt
+    def unexpected(*args):
+        raise AssertionError("No prompt is allowed during cancellation")
     monkeypatch.setattr(launcher, "choose_action", choose)
     monkeypatch.setattr("setup_wizard.configure", cancel)
     monkeypatch.setattr("wizard_ui.field", unexpected)

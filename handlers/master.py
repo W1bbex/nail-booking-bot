@@ -1,11 +1,12 @@
 import html
-from aiogram import Router, F
+
+from aiogram import F, Router
 from aiogram.types import CallbackQuery
 
-from notifiers.booking_notifier import notify_master_claimed, notify_master_declined
 from core import booking_service
 from core.database import get_session
 from core.logger import setup_logger
+from notifiers.booking_notifier import notify_master_claimed, notify_master_declined
 from ui.dashboards import master_assigned_card
 from ui.keyboards import back_to_menu_keyboard, master_assigned_keyboard
 
