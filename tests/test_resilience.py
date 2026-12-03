@@ -12,13 +12,14 @@ import time
 import hmac
 import hashlib
 import json
+import sqlite3
 from urllib.parse import urlencode
 from datetime import date, time as dtime, datetime, timezone, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import BigInteger, insert, select
+from sqlalchemy import BigInteger, insert, select, text
 
 from core.config import settings
 from core.security import (
@@ -196,10 +197,12 @@ async def test_security_auto_register_handles_integrity_error():
     first_result.scalar_one_or_none.return_value = None
 
     second_result = MagicMock()
-    second_result.scalar_one.return_value = existing_user
+    second_result.scalar_one_or_none.return_value = existing_user
 
     db.execute.side_effect = [first_result, second_result]
-    db.commit.side_effect = [IntegrityError("statement", "params", "orig")]
+    original_error = sqlite3.IntegrityError("UNIQUE constraint failed: users.telegram_id")
+    original_error.sqlite_errorcode = sqlite3.SQLITE_CONSTRAINT_UNIQUE
+    db.commit.side_effect = [IntegrityError("statement", "params", original_error)]
 
     with patch("core.security.validate_telegram_init_data", return_value={"user": {"id": 999999, "first_name": "Concurrent"}}):
         with patch.object(settings, "bot_token", "real_bot_token"):
@@ -207,6 +210,24 @@ async def test_security_auto_register_handles_integrity_error():
             assert user.id == 10
             assert user.telegram_id == 999999
             assert db.rollback.called
+
+
+@pytest.mark.asyncio
+async def test_auto_register_preserves_unrelated_integrity_error(db_session, monkeypatch):
+    await db_session.execute(text(
+        "CREATE TEMP TRIGGER reject_user BEFORE INSERT ON users "
+        "BEGIN SELECT RAISE(ABORT, 'registration rejected'); END"
+    ))
+    await db_session.commit()
+    monkeypatch.setattr(settings, "bot_token", "test-bot-token")
+    monkeypatch.setattr(
+        "core.security.validate_telegram_init_data", lambda *_: {"user": {"id": 999999, "first_name": "Client"}}
+    )
+
+    with pytest.raises(IntegrityError, match="registration rejected"):
+        await get_current_user(x_telegram_init_data="test_init_data", db=db_session)
+
+    assert not db_session.in_transaction()
 
 
 @pytest.mark.asyncio

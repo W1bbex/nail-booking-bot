@@ -25,6 +25,7 @@ from core.models import (
 )
 from core.security import canonical_phone_digits, deterministic_virtual_telegram_id, normalize_phone
 from core.slot_service import add_minutes, get_available_slots, get_moscow_now
+from core.sqlite_errors import matches_sqlite_constraint
 
 logger = setup_logger("booking_service")
 
@@ -35,14 +36,13 @@ ACTIVE_BOOKING_STATUSES = ["pending", "confirmed", "awaiting_client_choice"]
 
 
 def _is_active_slot_integrity_error(exc: IntegrityError) -> bool:
-    original = exc.orig
-    code = getattr(original, "sqlite_errorcode", None)
-    if code == sqlite3.SQLITE_CONSTRAINT_TRIGGER:
-        return str(original) == "BOOKING_MASTER_INTERVAL_OVERLAP"
-    if code == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
-        # SQLite reports the indexed columns rather than the index name.
-        return str(original) == "UNIQUE constraint failed: bookings.master_id, bookings.booking_date, bookings.start_time"
-    return False
+    return matches_sqlite_constraint(
+        exc, sqlite3.SQLITE_CONSTRAINT_TRIGGER, "BOOKING_MASTER_INTERVAL_OVERLAP"
+    ) or matches_sqlite_constraint(
+        exc,
+        sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+        "UNIQUE constraint failed: bookings.master_id, bookings.booking_date, bookings.start_time",
+    )
 
 
 def _mask_phone(phone: str) -> str:

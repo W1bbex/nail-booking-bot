@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import sqlite3
 import time
 from urllib.parse import parse_qsl
 from typing import Any, Dict, Optional
@@ -14,6 +15,7 @@ from core.config import settings
 from core.database import get_db
 from core.logger import setup_logger
 from core.models import Master, User
+from core.sqlite_errors import matches_sqlite_constraint
 
 logger = setup_logger("security")
 
@@ -150,9 +152,16 @@ async def get_current_user(
         try:
             await db.commit()
             await db.refresh(user)
-        except IntegrityError:
+        except IntegrityError as exc:
             await db.rollback()
-            user = (await db.execute(select(User).where(User.telegram_id == telegram_id))).scalar_one()
+            if not matches_sqlite_constraint(
+                exc, sqlite3.SQLITE_CONSTRAINT_UNIQUE, "UNIQUE constraint failed: users.telegram_id"
+            ):
+                raise
+            user = (await db.execute(select(User).where(User.telegram_id == telegram_id))).scalar_one_or_none()
+            if user is None:
+                await db.rollback()
+                raise
     else:
         # Update admin role dynamically based on settings.admin_telegram_ids without clobbering master role
         if settings.is_admin(telegram_id):
