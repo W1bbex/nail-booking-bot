@@ -11,7 +11,6 @@ from sqlalchemy.orm import selectinload
 from api.dependencies import get_bot
 from api.schemas import BookingPayloadBase
 from notifiers.booking_notifier import (
-    enqueue_notification,
     notify_booking_cancelled,
     notify_booking_confirmed,
     notify_manual_booking_created,
@@ -195,11 +194,9 @@ async def api_admin_confirm(
     bot: Optional[Bot] = Depends(get_bot),
 ) -> Dict[str, Any]:
     try:
-        booking = await confirm_booking(db, booking_id, admin_user.telegram_id)
-        if getattr(booking, "_just_confirmed", True):
-            await enqueue_notification(db, "booking_confirmed", booking.id, {"sync_cards": True})
-            if bot:
-                await notify_booking_confirmed(db, bot, booking, sync_cards=True)
+        booking = await confirm_booking(db, booking_id, admin_user.telegram_id, sync_cards=True)
+        if getattr(booking, "_just_confirmed", True) and bot:
+            await notify_booking_confirmed(db, bot, booking, sync_cards=True)
 
         return {"success": True, "booking_id": booking.id, "status": booking.status}
     except (DomainError, PermissionError, LookupError, ValueError) as e:
@@ -214,12 +211,17 @@ async def api_admin_cancel(
     bot: Optional[Bot] = Depends(get_bot),
 ) -> Dict[str, Any]:
     try:
-        booking = await cancel_booking(db, booking_id, admin_user.telegram_id, is_admin_action=True)
-        await enqueue_notification(
+        booking = await cancel_booking(
             db,
-            "booking_cancelled",
-            booking.id,
-            {"actor_role": "admin", "alert_admins": False, "alert_client": True, "sync_cards": True},
+            booking_id,
+            admin_user.telegram_id,
+            is_admin_action=True,
+            outbox_payload={
+                "actor_role": "admin",
+                "alert_admins": False,
+                "alert_client": True,
+                "sync_cards": True,
+            },
         )
         if bot:
             await notify_booking_cancelled(
@@ -703,6 +705,7 @@ async def api_admin_manual_booking(
             ignore_lead_time=True,
             outbox_event_type="manual_booking_created",
             auto_confirm=True,
+            actor_admin_id=admin_user.telegram_id,
         )
         booking_result_id = booking.id
         booking_result_status = booking.status

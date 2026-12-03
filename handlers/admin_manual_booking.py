@@ -323,6 +323,7 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
                 ignore_lead_time=True,
                 outbox_event_type="manual_booking_created",
                 auto_confirm=True,
+                actor_admin_id=message.from_user.id,
             )
             await state.clear()
 

@@ -8,7 +8,6 @@ from sqlalchemy.orm import selectinload
 
 from core.booking_service import cancel_booking
 from notifiers.booking_notifier import (
-    enqueue_notification,
     notify_booking_cancelled,
     notify_client_accepted_any_master,
 )
@@ -268,15 +267,14 @@ async def cb_client_cancel_confirm(call: CallbackQuery) -> None:
                 booking_id=booking_id,
                 actor_telegram_id=call.from_user.id,
                 is_admin_action=False,
+                outbox_payload={
+                    "actor_role": "client",
+                    "alert_admins": True,
+                    "alert_client": False,
+                    "sync_cards": True,
+                },
             )
 
-            # Enqueue outbox & alert salon admins and sync existing cards
-            await enqueue_notification(
-                session,
-                "booking_cancelled",
-                booking.id,
-                {"actor_role": "client", "alert_admins": True, "alert_client": False, "sync_cards": True},
-            )
             if call.bot:
                 await notify_booking_cancelled(
                     session,

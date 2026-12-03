@@ -512,18 +512,25 @@ async def notify_booking_confirmed(
     """Sync tracked cards (if requested) and notify client about booking confirmation."""
     if not bot or not booking:
         return
-    if sync_cards:
-        await sync_booking_messages(session, bot, booking.id)
+    errors: List[str] = []
     handled_chats: Set[int] = set(skip_chats or ())
     permanent_errors: List[str] = []
-    errors = await _notify_client_message(
-        bot,
-        booking,
-        notification_booking_confirmed(booking),
-        skip_chats=skip_chats,
-        handled_chats=handled_chats,
-        permanent_errors=permanent_errors,
-    )
+    try:
+        if sync_cards:
+            await sync_booking_messages(session, bot, booking.id)
+        errors.extend(
+            await _notify_client_message(
+                bot,
+                booking,
+                notification_booking_confirmed(booking),
+                skip_chats=skip_chats,
+                handled_chats=handled_chats,
+                permanent_errors=permanent_errors,
+            )
+        )
+    except Exception as err:
+        errors.append(f"unexpected:{err}")
+        logger.warning(f"Confirmation notification error for booking #{booking.id}: {err}")
     await _sync_outbox_delivery(
         session,
         booking.id,
@@ -742,6 +749,16 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_chats=skip_chats,
             )
+        elif entry.event_type == "booking_reassigned":
+            await notify_booking_reassigned(
+                session,
+                bot,
+                booking,
+                sync_cards=bool(payload.get("sync_cards", True)),
+                dedup_sent=True,
+                outbox_id=entry.id,
+                skip_chats=skip_chats,
+            )
         else:
             entry.status = "failed"
             entry.last_error = f"Unknown event_type: {entry.event_type}"
@@ -754,13 +771,56 @@ async def notify_booking_reassigned(
     session: AsyncSession,
     bot: Any,
     booking: Booking,
+    *,
+    sync_cards: bool = True,
+    dedup_sent: bool = False,
+    outbox_id: Optional[int] = None,
+    skip_chats: Optional[Set[int]] = None,
 ) -> None:
     """Notify newly assigned master, client, and sync existing booking cards."""
     if not bot or not booking:
         return
-    await _notify_assigned_master(session, bot, booking, is_auto=False)
-    await _notify_client_message(bot, booking, notification_booking_confirmed(booking), positional=True)
-    await sync_booking_messages(session, bot, booking.id)
+    errors: List[str] = []
+    permanent_errors: List[str] = []
+    handled_chats: Set[int] = set(skip_chats or ())
+    try:
+        errors.extend(
+            await _notify_assigned_master(
+                session,
+                bot,
+                booking,
+                is_auto=False,
+                dedup_sent=dedup_sent,
+                skip_chats=skip_chats,
+                handled_chats=handled_chats,
+                permanent_errors=permanent_errors,
+            )
+        )
+        errors.extend(
+            await _notify_client_message(
+                bot,
+                booking,
+                notification_booking_confirmed(booking),
+                positional=True,
+                skip_chats=skip_chats,
+                handled_chats=handled_chats,
+                permanent_errors=permanent_errors,
+            )
+        )
+        if sync_cards:
+            await sync_booking_messages(session, bot, booking.id)
+    except Exception as err:
+        errors.append(f"unexpected:{err}")
+        logger.warning(f"Reassignment notification error for booking #{booking.id}: {err}")
+    await _sync_outbox_delivery(
+        session,
+        booking.id,
+        "booking_reassigned",
+        errors,
+        outbox_id=outbox_id,
+        handled_chats=handled_chats,
+        permanent_errors=permanent_errors,
+    )
 
 
 async def notify_client_accepted_any_master(

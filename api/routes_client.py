@@ -12,7 +12,6 @@ from api.dependencies import get_bot
 from api.schemas import BookingPayloadBase
 
 from notifiers.booking_notifier import (
-    enqueue_notification,
     notify_booking_cancelled,
     notify_booking_created,
 )
@@ -257,19 +256,13 @@ async def api_cancel_booking(
     bot: Optional[Bot] = Depends(get_bot),
 ) -> Dict[str, Any]:
     try:
+        actor_role = "admin" if settings.is_admin(current_user.telegram_id) else "client"
         booking = await cancel_booking(
             session=db,
             booking_id=booking_id,
             actor_telegram_id=current_user.telegram_id,
             is_admin_action=settings.is_admin(current_user.telegram_id),
-        )
-
-        actor_role = "admin" if settings.is_admin(current_user.telegram_id) else "client"
-        await enqueue_notification(
-            db,
-            "booking_cancelled",
-            booking.id,
-            {"actor_role": actor_role, "alert_admins": True, "alert_client": True},
+            outbox_payload={"actor_role": actor_role, "alert_admins": True, "alert_client": True, "sync_cards": True},
         )
         if bot:
             await notify_booking_cancelled(db, bot, booking, actor_role=actor_role, alert_admins=True)

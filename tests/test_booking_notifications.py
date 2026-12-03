@@ -435,3 +435,241 @@ async def test_double_click_confirm_and_claim_flag_idempotent_noop(db_session):
     assert ok1 and getattr(cl1, "_just_claimed") is True
     ok2, _, cl2 = await claim_booking_by_master(db_session, b2.id, 501)
     assert ok2 and getattr(cl2, "_just_claimed") is False
+
+
+@pytest.mark.asyncio
+async def test_admin_transitions_enqueue_outbox_atomically_and_retry_on_tg_failure(
+    db_session, client, monkeypatch
+):
+    from datetime import datetime, timezone
+    import json
+
+    from api.app import app
+    from core.config import settings
+    from core.models import NotificationOutbox
+    from handlers import admin as admin_handler
+    from notifiers.booking_notifier import process_notification_outbox
+
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(admin_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 601
+    masters[1].telegram_id = 602
+    await db_session.commit()
+
+    base_day = get_moscow_now().date() + timedelta(days=8)
+
+    # 1. API /confirm & /cancel with failing Telegram bot -> outbox persists atomically & retries
+    b_api = await create_booking(
+        db_session, 999000101, "API Client", "+70000000020",
+        masters[0].id, 1, base_day, time(10), outbox_event_type=None,
+    )
+
+    failing_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=RuntimeError("502 Bad Gateway")),
+        edit_message_text=AsyncMock(),
+    )
+    old_app_bot = getattr(app.state, "bot", None)
+    app.state.bot = failing_bot
+    try:
+        resp_confirm = await client.post(
+            f"/api/admin/bookings/{b_api.id}/confirm",
+            headers={"X-Dev-User-Id": "5568814893"},
+        )
+        assert resp_confirm.status_code == 200
+
+        resp_cancel = await client.post(
+            f"/api/admin/bookings/{b_api.id}/cancel",
+            headers={"X-Dev-User-Id": "5568814893"},
+        )
+        assert resp_cancel.status_code == 200
+    finally:
+        app.state.bot = old_app_bot
+
+    api_rows = list(
+        (
+            await db_session.execute(
+                select(NotificationOutbox)
+                .where(NotificationOutbox.booking_id == b_api.id)
+                .order_by(NotificationOutbox.id)
+            )
+        ).scalars()
+    )
+    assert [r.event_type for r in api_rows] == ["booking_confirmed", "booking_cancelled"]
+    assert all(r.status == "pending" and r.attempts == 1 for r in api_rows)
+
+    for row in api_rows:
+        row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    healthy_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=901)),
+        edit_message_text=AsyncMock(),
+    )
+    assert await process_notification_outbox(db_session, healthy_bot) == 2
+    for row in api_rows:
+        await db_session.refresh(row)
+        assert row.status == "sent"
+
+    # 2. Telegram admin handlers (confirm, reassign with partial failure, cancel)
+    b_tg = await create_booking(
+        db_session, 999000101, "TG Client", "+70000000021",
+        masters[0].id, 1, base_day, time(13), outbox_event_type=None,
+    )
+
+    # confirm fails completely on first send
+    call_confirm = SimpleNamespace(
+        data=f"admin_confirm:{b_tg.id}:today",
+        from_user=SimpleNamespace(id=5568814893),
+        bot=failing_bot,
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_handler.cb_admin_confirm(call_confirm)
+
+    # assign: new master 602 succeeds, client 999000101 fails -> retry must only send to 999000101
+    async def partial_assign_send(*args, **kwargs):
+        cid = kwargs.get("chat_id") if "chat_id" in kwargs else args[0]
+        if cid == 999000101:
+            raise RuntimeError("Temporary timeout")
+        return SimpleNamespace(message_id=702)
+
+    partial_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=partial_assign_send),
+        edit_message_text=AsyncMock(),
+    )
+    call_assign = SimpleNamespace(
+        data=f"admin_assign:{b_tg.id}:{masters[1].id}:today",
+        from_user=SimpleNamespace(id=5568814893),
+        bot=partial_bot,
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_handler.cb_admin_assign(call_assign)
+
+    # cancel fails on first send
+    call_cancel = SimpleNamespace(
+        data=f"admin_cancel:{b_tg.id}:today",
+        from_user=SimpleNamespace(id=5568814893),
+        bot=failing_bot,
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_handler.cb_admin_cancel(call_cancel)
+
+    tg_rows = list(
+        (
+            await db_session.execute(
+                select(NotificationOutbox)
+                .where(NotificationOutbox.booking_id == b_tg.id)
+                .order_by(NotificationOutbox.id)
+            )
+        ).scalars()
+    )
+    assert [r.event_type for r in tg_rows] == [
+        "booking_confirmed",
+        "booking_reassigned",
+        "booking_cancelled",
+    ]
+    assert all(r.status == "pending" and r.attempts == 1 for r in tg_rows)
+    reassign_payload = json.loads(tg_rows[1].payload_json)
+    assert 602 in reassign_payload.get("handled_chats", [])
+
+    for row in tg_rows:
+        row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    retry_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=902)),
+        edit_message_text=AsyncMock(),
+    )
+    assert await process_notification_outbox(db_session, retry_bot) == 3
+    for row in tg_rows:
+        await db_session.refresh(row)
+        assert row.status == "sent"
+
+    sent_ids = [c.kwargs.get("chat_id") or c.args[0] for c in retry_bot.send_message.await_args_list]
+    assert 602 not in sent_ids
+    assert sent_ids.count(999000101) == 3
+
+
+@pytest.mark.asyncio
+async def test_manual_booking_api_records_actor_admin_id_for_outbox_retry(
+    db_session, client, monkeypatch
+):
+    from datetime import datetime, timezone
+    import json
+
+    from api.app import app
+    from core.config import settings
+    from core.models import NotificationOutbox
+    from notifiers.booking_notifier import process_notification_outbox
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893, 9002])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 401
+    await db_session.commit()
+
+    # Master succeeds, peer admin 9002 transiently fails
+    async def flaky_manual_send(*args, **kwargs):
+        cid = kwargs.get("chat_id") if "chat_id" in kwargs else args[0]
+        if cid == 9002:
+            raise RuntimeError("502 Peer Admin Timeout")
+        return SimpleNamespace(message_id=777)
+
+    flaky_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=flaky_manual_send),
+        edit_message_text=AsyncMock(),
+    )
+    target_date = (get_moscow_now().date() + timedelta(days=9)).isoformat()
+    old_app_bot = getattr(app.state, "bot", None)
+    app.state.bot = flaky_bot
+    try:
+        resp = await client.post(
+            "/api/admin/manual-booking",
+            headers={"X-Dev-User-Id": "5568814893"},
+            json={
+                "master_id": masters[0].id,
+                "service_id": 1,
+                "date": target_date,
+                "start_time": "14:00",
+                "client_name": "Ручная Запись",
+                "client_phone": "+79990007788",
+            },
+        )
+    finally:
+        app.state.bot = old_app_bot
+
+    assert resp.status_code == 200
+    booking_id = resp.json()["booking_id"]
+
+    entry = (
+        await db_session.execute(
+            select(NotificationOutbox).where(NotificationOutbox.booking_id == booking_id)
+        )
+    ).scalar_one()
+    assert entry.event_type == "manual_booking_created"
+    assert entry.status == "pending"
+    assert entry.attempts == 1
+    payload = json.loads(entry.payload_json)
+    assert payload.get("actor_admin_id") == 5568814893
+
+    entry.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    retry_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=778)),
+        edit_message_text=AsyncMock(),
+    )
+    assert await process_notification_outbox(db_session, retry_bot) == 1
+    await db_session.refresh(entry)
+    assert entry.status == "sent"
+
+    retried_targets = [c.kwargs.get("chat_id") or c.args[0] for c in retry_bot.send_message.await_args_list]
+    assert retried_targets == [9002]
+

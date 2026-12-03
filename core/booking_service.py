@@ -52,6 +52,22 @@ def _mask_phone(phone: str) -> str:
     return "***"
 
 
+def _add_outbox_event(
+    session: AsyncSession,
+    event_type: str,
+    booking_id: int,
+    payload: Optional[Dict[str, Any]] = None,
+) -> None:
+    session.add(
+        NotificationOutbox(
+            event_type=event_type,
+            booking_id=booking_id,
+            payload_json=json.dumps(payload or {}, ensure_ascii=False),
+            status="pending",
+        )
+    )
+
+
 async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -> int:
     """Finds an existing client by normalized phone or allocates a collision-free virtual ID."""
     clean_phone = (phone or "").strip()
@@ -110,6 +126,7 @@ async def create_booking(
     idempotency_key: Optional[str] = None,
     idempotency_hash: Optional[str] = None,
     auto_confirm: bool = False,
+    actor_admin_id: Optional[int] = None,
 ) -> Booking:
     async with _booking_lock:
         existing_idem = None
@@ -331,14 +348,10 @@ async def create_booking(
         try:
             await session.flush()
             if outbox_event_type:
-                session.add(
-                    NotificationOutbox(
-                        event_type=outbox_event_type,
-                        booking_id=booking.id,
-                        payload_json=json.dumps({"client_telegram_id": client_telegram_id}),
-                        status="pending",
-                    )
-                )
+                outbox_payload: Dict[str, Any] = {"client_telegram_id": client_telegram_id}
+                if actor_admin_id is not None:
+                    outbox_payload["actor_admin_id"] = actor_admin_id
+                _add_outbox_event(session, outbox_event_type, booking.id, outbox_payload)
             if idempotency_key:
                 if existing_idem is not None:
                     existing_idem.booking_id = booking.id
@@ -379,6 +392,8 @@ async def cancel_booking(
     booking_id: int,
     actor_telegram_id: int,
     is_admin_action: bool = False,
+    outbox_payload: Optional[Dict[str, Any]] = None,
+    enqueue_outbox: bool = True,
 ) -> Booking:
     async with _booking_lock:
         res = await session.execute(
@@ -396,7 +411,8 @@ async def cancel_booking(
         if booking.status == "completed":
             raise ValueError("Нельзя отменить уже завершённый визит")
 
-        if is_admin_action or settings.is_admin(actor_telegram_id):
+        is_admin_actor = bool(is_admin_action or settings.is_admin(actor_telegram_id))
+        if is_admin_actor:
             booking.status = "cancelled_by_admin"
         else:
             # Client check
@@ -414,6 +430,20 @@ async def cancel_booking(
 
             booking.status = "cancelled_by_client"
 
+        if enqueue_outbox:
+            actor_role = "admin" if is_admin_actor else "client"
+            event_payload = (
+                dict(outbox_payload)
+                if outbox_payload is not None
+                else {
+                    "actor_role": actor_role,
+                    "alert_admins": not is_admin_actor,
+                    "alert_client": True,
+                    "sync_cards": True,
+                }
+            )
+            _add_outbox_event(session, "booking_cancelled", booking.id, event_payload)
+
         await session.commit()
         await session.refresh(booking, attribute_names=["status"])
         logger.info(f"Booking #{booking.id} cancelled. New status: {booking.status}")
@@ -424,6 +454,9 @@ async def confirm_booking(
     session: AsyncSession,
     booking_id: int,
     admin_telegram_id: int,
+    *,
+    enqueue_outbox: bool = True,
+    sync_cards: bool = True,
 ) -> Booking:
     if not settings.is_admin(admin_telegram_id):
         raise DomainPermissionError("Действие разрешено только администратору или мастеру")
@@ -449,6 +482,8 @@ async def confirm_booking(
         booking.confirmed_at = datetime.now(timezone.utc)
         booking.assignment_deadline = None
         booking.client_reassign_deadline = None
+        if enqueue_outbox:
+            _add_outbox_event(session, "booking_confirmed", booking.id, {"sync_cards": sync_cards})
         await session.commit()
         await session.refresh(booking, attribute_names=["status", "confirmed_at", "assignment_deadline", "client_reassign_deadline"])
         setattr(booking, "_just_confirmed", True)
@@ -708,6 +743,8 @@ async def admin_reassign_booking(
     booking_id: int,
     new_master_id: int,
     admin_telegram_id: int,
+    *,
+    enqueue_outbox: bool = True,
 ) -> Booking:
     if not settings.is_admin(admin_telegram_id):
         raise DomainPermissionError("Действие разрешено только администраторам")
@@ -775,6 +812,8 @@ async def admin_reassign_booking(
         booking.assignment_deadline = None
 
         try:
+            if enqueue_outbox:
+                _add_outbox_event(session, "booking_reassigned", booking.id, {"sync_cards": True})
             await session.commit()
         except IntegrityError as e:
             await session.rollback()
