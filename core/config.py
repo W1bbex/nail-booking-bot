@@ -1,11 +1,12 @@
 import json
-import logging
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 from dotenv import load_dotenv
 
 from core.logger import setup_logger
@@ -14,13 +15,43 @@ logger = setup_logger("config")
 
 BASE_DIR = Path(os.environ.get("NAIL_BASE_DIR") or Path(__file__).resolve().parent.parent).resolve()
 ENV_PATH = BASE_DIR / ".env"
-CONFIG_PATH = BASE_DIR / "config.json"
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "studio.db"
 
 # Load environment variables without shell-style interpolation
 load_dotenv(dotenv_path=ENV_PATH, interpolate=False)
+
+BUNDLED_CONFIG_PATH = BASE_DIR / "config.json"
+
+
+def resolve_config_path(base_dir: Path = BASE_DIR, override: str | None = None) -> Path:
+    raw = (os.getenv("NAIL_CONFIG_PATH", "") if override is None else override).strip()
+    if not raw:
+        return base_dir / "config.json"
+    candidate = Path(raw)
+    return candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+
+
+def ensure_persisted_config(config_path: Path, seed_path: Path = BUNDLED_CONFIG_PATH) -> Path:
+    """Seed persistent config file from bundled template when absent without overwriting live settings."""
+    if config_path == seed_path or config_path.is_file() or not seed_path.is_file():
+        return config_path
+    if config_path.parent:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=config_path.parent, prefix=".config_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(seed_path.read_text(encoding="utf-8"))
+        os.replace(tmp_name, config_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return config_path
+
+
+CONFIG_PATH = ensure_persisted_config(resolve_config_path(BASE_DIR), BUNDLED_CONFIG_PATH)
 
 
 def get_salon_timezone(name: str) -> ZoneInfo:

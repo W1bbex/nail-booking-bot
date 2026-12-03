@@ -12,6 +12,8 @@ services:
       - "8080:8080"
     env_file:
       - .env
+    environment:
+      NAIL_CONFIG_PATH: /app/data/config.json
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
