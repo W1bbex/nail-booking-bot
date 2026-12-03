@@ -6,8 +6,8 @@ import uvicorn
 from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 
-from api.app import app
 import api.routes_client as api_client
+from api.app import app
 from core.backup import database_backup_loop
 from core.config import settings
 from core.database import close_db
@@ -47,7 +47,7 @@ async def setup_bot_commands(bot: Bot) -> None:
                 await bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=admin_id))
             except Exception as scope_err:
                 logger.warning(f"Could not register personal admin scope for {admin_id}: {scope_err}")
-        logger.info(f"Successfully registered scoped commands via setMyCommands")
+        logger.info("Successfully registered scoped commands via setMyCommands")
     except Exception as e:
         logger.warning(f"Could not register commands via setMyCommands (offline/mock token): {e}")
 
@@ -63,13 +63,13 @@ async def booking_watchdog_loop(bot: Bot | None, stop_event: asyncio.Event) -> N
     from core.database import get_session
     from notifiers.booking_notifier import process_notification_outbox
     while not stop_event.is_set():
-        if bot:
-            try:
-                async with get_session() as session:
-                    await process_expired_bookings(session, bot)
+        try:
+            async with get_session() as session:
+                await process_expired_bookings(session, bot)
+                if bot:
                     await process_notification_outbox(session, bot)
-            except Exception as e:
-                logger.error(f"Error in booking watchdog loop: {e}", exc_info=True)
+        except Exception as e:
+            logger.error(f"Error in booking watchdog loop: {e}", exc_info=True)
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=30.0)
         except asyncio.TimeoutError:
