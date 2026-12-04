@@ -4,7 +4,7 @@
 (function () {
   const AdminModule = {
     switchAdminSubtab(subtab) {
-      this.state.adminSubtab = subtab;
+      this.state.admin.subtab = subtab;
       tg?.HapticFeedback?.impactOccurred("light");
 
       document.getElementById("btnSubtabSchedule")?.classList.toggle("active", subtab === "schedule");
@@ -34,11 +34,11 @@
 
     async refreshAdminView() {
       tg?.HapticFeedback?.impactOccurred("medium");
-      if (this.state.adminSubtab === "services") {
+      if (this.state.admin.subtab === "services") {
         await this.loadAdminServices();
-      } else if (this.state.adminSubtab === "masters") {
+      } else if (this.state.admin.subtab === "masters") {
         await this.loadAdminMasters();
-      } else if (this.state.adminSubtab === "studio") {
+      } else if (this.state.admin.subtab === "studio") {
         await this.loadAdminStudioSettings();
       } else {
         await this.loadAdminSchedule();
@@ -46,7 +46,7 @@
     },
 
     setAdminStatusFilter(status, pillEl) {
-      this.state.adminStatusFilter = status;
+      this.state.admin.statusFilter = status;
       tg?.HapticFeedback?.impactOccurred("light");
       document.querySelectorAll(".admin-filter-pill").forEach((el) => el.classList.remove("active"));
       if (pillEl) pillEl.classList.add("active");
@@ -54,12 +54,12 @@
     },
 
     onAdminSearch(val) {
-      this.state.adminSearchQuery = (val || "").trim().toLowerCase();
+      this.state.admin.searchQuery = (val || "").trim().toLowerCase();
       this.renderAdminBookings();
     },
 
     onAdminMasterFilter(val) {
-      this.state.adminMasterFilter = val;
+      this.state.admin.masterFilter = val;
       tg?.HapticFeedback?.impactOccurred("light");
       this.renderAdminBookings();
     },
@@ -90,7 +90,7 @@
         dateInput.value = target;
       }
 
-      this.state.adminDate = target;
+      this.state.admin.date = target;
       const parts = target.split("-");
       const dFormatted = parts.length === 3 ? `${parts[2]}.${parts[1]}.${parts[0]}` : target;
       const dateLabel = document.getElementById("adminSelectedDateLabel");
@@ -110,8 +110,8 @@
       if (listEl) listEl.innerHTML = `<div class="slots-loading">Загружаем расписание...</div>`;
 
       try {
-        const data = await this.apiRequest(`/api/admin/schedule?date=${this.state.adminDate}`);
-        this.state.adminScheduleRaw = data;
+        const data = await this.apiRequest(`/api/admin/schedule?date=${this.state.admin.date}`);
+        this.state.admin.scheduleRaw = data;
 
         const stats = data.stats || {};
         const revLabelEl = document.getElementById("adminKpiRevenueLabel");
@@ -120,7 +120,7 @@
         const pendingEl = document.getElementById("adminKpiPending");
 
         const todayIso = getLocalDateString(new Date());
-        const isFutureDate = this.state.adminDate > todayIso;
+        const isFutureDate = this.state.admin.date > todayIso;
         if (revLabelEl) {
           revLabelEl.textContent = isFutureDate ? "Ожидаемая касса" : "Выручка дня";
         }
@@ -141,12 +141,12 @@
         }
         const filterSelect = document.getElementById("adminMasterFilterSelect");
         if (filterSelect && this.state.masters?.length) {
-          const prevFilter = filterSelect.value || this.state.adminMasterFilter || "all";
+          const prevFilter = filterSelect.value || this.state.admin.masterFilter || "all";
           filterSelect.innerHTML = `<option value="all">Все мастера</option>` +
             this.state.masters.map((m) => `<option value="${m.id}">${escapeHtml(m.full_name)}</option>`).join("");
           const hasPrev = Array.from(filterSelect.options).some((opt) => opt.value === prevFilter);
           filterSelect.value = hasPrev ? prevFilter : "all";
-          this.state.adminMasterFilter = filterSelect.value;
+          this.state.admin.masterFilter = filterSelect.value;
         }
 
         this.renderAdminBookings();
@@ -184,7 +184,7 @@
     renderAdminBookings() {
       const listEl = document.getElementById("adminBookingsList");
       if (!listEl) return;
-      const raw = this.state.adminScheduleRaw;
+      const raw = this.state.admin.scheduleRaw;
       if (!raw || !raw.bookings) return;
 
       const allBookings = raw.bookings;
@@ -206,23 +206,23 @@
       if (elCanc) elCanc.textContent = countCancelled;
 
       let filtered = allBookings;
-      if (this.state.adminStatusFilter === "pending") {
+      if (this.state.admin.statusFilter === "pending") {
         filtered = filtered.filter((b) => b.status === "pending");
-      } else if (this.state.adminStatusFilter === "confirmed") {
+      } else if (this.state.admin.statusFilter === "confirmed") {
         filtered = filtered.filter((b) => b.status === "confirmed");
-      } else if (this.state.adminStatusFilter === "completed") {
+      } else if (this.state.admin.statusFilter === "completed") {
         filtered = filtered.filter((b) => b.status === "completed");
-      } else if (this.state.adminStatusFilter === "cancelled") {
+      } else if (this.state.admin.statusFilter === "cancelled") {
         filtered = filtered.filter((b) => b.status.startsWith("cancelled"));
       }
 
-      if (this.state.adminMasterFilter !== "all") {
-        const mid = parseInt(this.state.adminMasterFilter);
+      if (this.state.admin.masterFilter !== "all") {
+        const mid = parseInt(this.state.admin.masterFilter);
         filtered = filtered.filter((b) => b.master_id === mid);
       }
 
-      if (this.state.adminSearchQuery) {
-        const q = this.state.adminSearchQuery;
+      if (this.state.admin.searchQuery) {
+        const q = this.state.admin.searchQuery;
         filtered = filtered.filter((b) => {
           const nameMatch = (b.client_name || "").toLowerCase().includes(q);
           const phoneMatch = (b.client_phone || "").includes(q);
@@ -305,7 +305,7 @@
     },
 
     renderAdminAnalytics() {
-      const raw = this.state.adminScheduleRaw;
+      const raw = this.state.admin.scheduleRaw;
       if (!raw) return;
       const stats = raw.stats || {};
       const rev = stats.revenue || 0;
@@ -376,7 +376,7 @@
 
       try {
         const services = await this.apiRequest("/api/admin/services");
-        this.state.adminServicesRaw = services;
+        this.state.admin.servicesRaw = services;
 
         if (!services || services.length === 0) {
           listEl.innerHTML = `<div class="slots-empty">Услуги не найдены</div>`;
@@ -418,7 +418,7 @@
 
     async deleteService(serviceId, btnEl = null) {
       if (btnEl?.disabled) return;
-      const srv = (this.state.adminServicesRaw || []).find((s) => s.id === serviceId);
+      const srv = (this.state.admin.servicesRaw || []).find((s) => s.id === serviceId);
       const title = srv ? `«${srv.name}»` : `#${serviceId}`;
       const msg = `Удалить услугу ${title} из каталога?`;
 
@@ -429,12 +429,7 @@
           tg?.HapticFeedback?.notificationOccurred("success");
           this.showToast(`Услуга ${title} удалена`);
           await this.loadAdminServices();
-          const refreshedServices = await this.apiRequest("/api/services");
-          this.state.services = refreshedServices;
-          const catSet = new Set(refreshedServices.map((s) => s.category));
-          this.state.categories = ["Все", ...Array.from(catSet)];
-          this.renderCategories();
-          this.renderServices();
+          await this.refreshServicesCatalog();
         } catch (err) {
           this.showToast("Ошибка удаления: " + err.message);
         } finally {
@@ -486,7 +481,7 @@
     },
 
     openServiceModalById(serviceId) {
-      const srv = (this.state.adminServicesRaw || []).find((s) => s.id === serviceId);
+      const srv = (this.state.admin.servicesRaw || []).find((s) => s.id === serviceId);
       this.openServiceModal(srv);
     },
 
@@ -546,13 +541,7 @@
         tg?.HapticFeedback?.notificationOccurred("success");
         this.toggleServiceModal(false);
         await this.loadAdminServices();
-
-        const refreshedServices = await this.apiRequest("/api/services");
-        this.state.services = refreshedServices;
-        const catSet = new Set(refreshedServices.map((s) => s.category));
-        this.state.categories = ["Все", ...Array.from(catSet)];
-        this.renderCategories();
-        this.renderServices();
+        await this.refreshServicesCatalog();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
       } finally {
@@ -567,7 +556,7 @@
 
       try {
         const masters = await this.apiRequest("/api/admin/masters");
-        this.state.adminMastersRaw = masters;
+        this.state.admin.mastersRaw = masters;
 
         if (!masters || masters.length === 0) {
           listEl.innerHTML = `<div class="slots-empty">Мастера не найдены</div>`;
@@ -612,7 +601,7 @@
 
     async deleteMaster(masterId, btnEl = null) {
       if (btnEl?.disabled) return;
-      const m = (this.state.adminMastersRaw || []).find((item) => item.id === masterId);
+      const m = (this.state.admin.mastersRaw || []).find((item) => item.id === masterId);
       const title = m ? `«${m.full_name}»` : `#${masterId}`;
       const msg = `Удалить мастера ${title} из команды студии?`;
 
@@ -623,9 +612,7 @@
           tg?.HapticFeedback?.notificationOccurred("success");
           this.showToast(`Мастер ${title} удалён`);
           await this.loadAdminMasters();
-          const refreshedMasters = await this.apiRequest("/api/masters");
-          this.state.masters = refreshedMasters;
-          this.renderMasters();
+          await this.refreshMastersCatalog();
         } catch (err) {
           this.showToast("Ошибка удаления: " + err.message);
         } finally {
@@ -674,7 +661,7 @@
     },
 
     openMasterModalById(masterId) {
-      const m = (this.state.adminMastersRaw || []).find((item) => item.id === masterId);
+      const m = (this.state.admin.mastersRaw || []).find((item) => item.id === masterId);
       this.openMasterModal(m);
     },
 
@@ -727,10 +714,7 @@
         tg?.HapticFeedback?.notificationOccurred("success");
         this.toggleMasterModal(false);
         await this.loadAdminMasters();
-
-        const refreshedMasters = await this.apiRequest("/api/masters");
-        this.state.masters = refreshedMasters;
-        this.renderMasters();
+        await this.refreshMastersCatalog();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
       } finally {
@@ -746,10 +730,7 @@
         const res = await this.apiRequest(`/api/admin/masters/${masterId}/toggle`, { method: "POST" });
         this.showToast(`Мастер ${res.is_active ? "активирован" : "отключен"}`);
         await this.loadAdminMasters();
-
-        const refreshedMasters = await this.apiRequest("/api/masters");
-        this.state.masters = refreshedMasters;
-        this.renderMasters();
+        await this.refreshMastersCatalog();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
       } finally {
@@ -864,8 +845,7 @@
         const res = await this.apiRequest(`/api/admin/services/${serviceId}/toggle`, { method: "POST" });
         this.showToast(`Услуга ${res.is_active ? "активирована" : "скрыта из каталога"}`);
         await this.loadAdminServices();
-        await this.loadInitialData();
-        this.renderServices();
+        await this.refreshServicesCatalog();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
       } finally {

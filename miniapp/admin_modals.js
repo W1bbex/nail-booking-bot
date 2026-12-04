@@ -28,7 +28,7 @@
             .join("");
         }
         if (dInput) {
-          dInput.value = this.state.adminDate;
+          dInput.value = this.state.admin.date;
         }
         if (tInput) tInput.value = "";
         if (cName) cName.value = "";
@@ -149,7 +149,7 @@
         if (dateInput) {
           const todayIso = getLocalDateString(new Date());
           dateInput.min = todayIso;
-          dateInput.value = this.state.adminDate || todayIso;
+          dateInput.value = this.state.admin.date || todayIso;
         }
         const masterSelect = document.getElementById("blockMasterSelect");
         if (masterSelect && this.state.masters?.length) {
@@ -179,7 +179,7 @@
     async submitBlockInterval() {
       const masterVal = document.getElementById("blockMasterSelect")?.value;
       const masterId = parseInt(masterVal ?? "1", 10);
-      const blockDate = document.getElementById("blockDateInput")?.value || this.state.adminDate;
+      const blockDate = document.getElementById("blockDateInput")?.value || this.state.admin.date;
       const startTime = document.getElementById("blockStartTime")?.value;
       const endTime = document.getElementById("blockEndTime")?.value;
       const reason = document.getElementById("blockReasonInput")?.value;
@@ -219,7 +219,7 @@
         tg?.HapticFeedback?.notificationOccurred("success");
         this.toggleBlockModal(false);
         this.showToast("Перерыв успешно установлен");
-        if (blockDate !== this.state.adminDate) {
+        if (blockDate !== this.state.admin.date) {
           this.setAdminDate(blockDate);
         } else {
           await this.loadAdminSchedule();

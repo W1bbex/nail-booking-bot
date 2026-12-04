@@ -24,9 +24,10 @@ function sanitizeImageUrl(url) {
 }
 
 function getSalonTimezone() {
-  const tz = typeof app !== "undefined"
-    ? (app?.state?.salonInfo?.salon?.timezone || app?.state?.salonInfo?.timezone)
-    : null;
+  const appObj = (typeof window !== "undefined" && window.app)
+    ? window.app
+    : (typeof globalThis !== "undefined" ? globalThis.app : null);
+  const tz = appObj?.state?.salonInfo?.salon?.timezone || appObj?.state?.salonInfo?.timezone;
   return (typeof tz === "string" && tz.trim()) ? tz.trim() : "Europe/Moscow";
 }
 
@@ -85,24 +86,31 @@ const app = {
     salonInfo: null,
     currentUser: null,
     isAdmin: false,
-    adminDate: getLocalDateString(),
-    adminSubtab: "schedule",
-    adminStatusFilter: "all",
-    adminMasterFilter: "all",
-    adminSearchQuery: "",
-    adminScheduleRaw: null,
-    adminServicesRaw: null,
     services: [],
     masters: [],
     categories: [],
     activeTab: "book",
-    currentStep: 1,
 
-    // Active booking selection
-    selectedService: null,
-    selectedMaster: null,
-    selectedDate: null,
-    selectedSlot: null,
+    // Isolated client booking flow state
+    client: {
+      currentStep: 1,
+      selectedService: null,
+      selectedMaster: null,
+      selectedDate: null,
+      selectedSlot: null,
+    },
+
+    // Isolated admin panel state
+    admin: {
+      date: getLocalDateString(),
+      subtab: "schedule",
+      statusFilter: "all",
+      masterFilter: "all",
+      searchQuery: "",
+      scheduleRaw: null,
+      servicesRaw: null,
+      mastersRaw: null,
+    },
 
     // Dev mode
     isDev: false,
@@ -185,7 +193,7 @@ const app = {
       // Telegram BackButton integration
       if (tg?.BackButton) {
         tg.BackButton.onClick(() => {
-          if (this.state.activeTab === "book" && this.state.currentStep > 1 && this.state.currentStep < 5) {
+          if (this.state.activeTab === "book" && this.state.client.currentStep > 1 && this.state.client.currentStep < 5) {
             this.prevStep();
           } else {
             tg.BackButton.hide();
@@ -343,7 +351,9 @@ const app = {
     ]);
 
     this.state.salonInfo = salon;
-    this.state.adminDate = getLocalDateString();
+    if (!this.state.admin.date) {
+      this.state.admin.date = getLocalDateString();
+    }
     if (!salon.server?.dev_mode && !tg?.initData) {
       this.state.isDev = false;
       this.elements.devBanner?.classList.add("hidden");
@@ -385,6 +395,21 @@ const app = {
     this.state.categories = ["Все", ...Array.from(catSet)];
 
     await this.loadUserData();
+  },
+
+  async refreshServicesCatalog() {
+    const refreshedServices = await this.apiRequest("/api/services");
+    this.state.services = refreshedServices;
+    const catSet = new Set(refreshedServices.map((s) => s.category));
+    this.state.categories = ["Все", ...Array.from(catSet)];
+    this.renderCategories();
+    this.renderServices();
+  },
+
+  async refreshMastersCatalog() {
+    const refreshedMasters = await this.apiRequest("/api/masters");
+    this.state.masters = refreshedMasters;
+    this.renderMasters();
   },
 
   async loadUserData() {
@@ -486,7 +511,7 @@ const app = {
   selectService(serviceId) {
     const s = this.state.services.find((x) => x.id === serviceId);
     if (!s) return;
-    this.state.selectedService = s;
+    this.state.client.selectedService = s;
 
     // Update summary chip
     this.elements.serviceSummaryChip.innerHTML = `
@@ -538,7 +563,7 @@ const app = {
 
   selectMaster(masterId) {
     if (masterId === 0) {
-      this.state.selectedMaster = {
+      this.state.client.selectedMaster = {
         id: 0,
         full_name: "Любой свободный мастер",
         specialization: "Ближайший доступный специалист",
@@ -547,7 +572,7 @@ const app = {
     } else {
       const m = this.state.masters.find((x) => x.id === masterId);
       if (!m) return;
-      this.state.selectedMaster = m;
+      this.state.client.selectedMaster = m;
     }
     this.setStep(3);
     this.loadSlots();
@@ -571,7 +596,7 @@ const app = {
       });
     }
 
-    this.state.selectedDate = dates[0].iso;
+    this.state.client.selectedDate = dates[0].iso;
 
     this.elements.datesStrip.innerHTML = dates
       .map(
@@ -590,18 +615,18 @@ const app = {
   selectDate(isoDate, el) {
     document.querySelectorAll(".date-item").forEach((item) => item.classList.remove("active"));
     el.classList.add("active");
-    this.state.selectedDate = isoDate;
+    this.state.client.selectedDate = isoDate;
     this.loadSlots();
   },
 
   async loadSlots() {
-    if (!this.state.selectedMaster || !this.state.selectedService || !this.state.selectedDate) {
+    if (!this.state.client.selectedMaster || !this.state.client.selectedService || !this.state.client.selectedDate) {
       return;
     }
 
     this._slotsRequestSeq = (this._slotsRequestSeq || 0) + 1;
     const reqSeq = this._slotsRequestSeq;
-    const targetDate = this.state.selectedDate;
+    const targetDate = this.state.client.selectedDate;
     if (this._slotsAbortController) {
       this._slotsAbortController.abort();
     }
@@ -610,7 +635,7 @@ const app = {
     this.elements.slotsContainer.innerHTML = `<div class="slots-loading">Загружаем свободные слоты...</div>`;
 
     try {
-      const url = `/api/slots?master_id=${this.state.selectedMaster.id}&service_id=${this.state.selectedService.id}&date=${targetDate}&include_unavailable=true`;
+      const url = `/api/slots?master_id=${this.state.client.selectedMaster.id}&service_id=${this.state.client.selectedService.id}&date=${targetDate}&include_unavailable=true`;
       const fetchOpts = this._slotsAbortController ? { signal: this._slotsAbortController.signal } : {};
       const slots = await this.apiRequest(url, fetchOpts);
       if (reqSeq !== this._slotsRequestSeq) {
@@ -630,7 +655,7 @@ const app = {
           </div>` : "";
         this.elements.slotsContainer.innerHTML = `
           <div class="slots-empty">
-            На выбранную дату нет свободных окон продолжительностью ${this.state.selectedService.duration_minutes} мин.<br>
+            На выбранную дату нет свободных окон продолжительностью ${this.state.client.selectedService.duration_minutes} мин.<br>
             Пожалуйста, выберите другой день или мастера.
           </div>${busyGrid}`;
         return;
@@ -664,22 +689,22 @@ const app = {
   },
 
   selectSlot(startTime, endTime) {
-    this.state.selectedSlot = { startTime, endTime };
+    this.state.client.selectedSlot = { startTime, endTime };
     this._bookingIdempotencyKey = null;
     this.setStep(4);
     this.renderReceipt();
   },
 
   renderReceipt() {
-    const s = this.state.selectedService;
-    const m = this.state.selectedMaster;
-    const slot = this.state.selectedSlot;
+    const s = this.state.client.selectedService;
+    const m = this.state.client.selectedMaster;
+    const slot = this.state.client.selectedSlot;
 
     document.getElementById("receiptService").textContent = s.name;
     document.getElementById("receiptDuration").textContent = `${s.duration_minutes} мин`;
     document.getElementById("receiptMaster").textContent = m.full_name;
 
-    const parts = this.state.selectedDate.split("-");
+    const parts = this.state.client.selectedDate.split("-");
     const dFormatted = `${parts[2]}.${parts[1]}.${parts[0]}`;
     document.getElementById("receiptDateTime").textContent = `${dFormatted} в ${slot.startTime}`;
     document.getElementById("receiptPrice").textContent = `${s.price.toLocaleString("ru-RU")} ₽`;
@@ -707,10 +732,10 @@ const app = {
             : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       }
       const payload = {
-        master_id: this.state.selectedMaster.id,
-        service_id: this.state.selectedService.id,
-        date: this.state.selectedDate,
-        start_time: this.state.selectedSlot.startTime,
+        master_id: this.state.client.selectedMaster.id,
+        service_id: this.state.client.selectedService.id,
+        date: this.state.client.selectedDate,
+        start_time: this.state.client.selectedSlot.startTime,
         client_name: name,
         client_phone: phone,
         comment: comment || null,
@@ -726,7 +751,7 @@ const app = {
 
       this._bookingIdempotencyKey = null;
       if (result.master) {
-        this.state.selectedMaster = result.master;
+        this.state.client.selectedMaster = result.master;
       }
 
       this.renderSuccess(result.booking_id);
@@ -739,10 +764,10 @@ const app = {
   },
 
   renderSuccess(bookingId) {
-    const s = this.state.selectedService;
-    const m = this.state.selectedMaster;
-    const slot = this.state.selectedSlot;
-    const parts = this.state.selectedDate.split("-");
+    const s = this.state.client.selectedService;
+    const m = this.state.client.selectedMaster;
+    const slot = this.state.client.selectedSlot;
+    const parts = this.state.client.selectedDate.split("-");
     const dFormatted = `${parts[2]}.${parts[1]}.${parts[0]}`;
 
     document.getElementById("successDetails").innerHTML = `
@@ -768,7 +793,7 @@ const app = {
   },
 
   setStep(stepNumber) {
-    this.state.currentStep = stepNumber;
+    this.state.client.currentStep = stepNumber;
 
     // Update dots
     document.querySelectorAll(".step-dot").forEach((dot, idx) => {
@@ -801,15 +826,15 @@ const app = {
   },
 
   prevStep() {
-    if (this.state.currentStep > 1) {
-      this.setStep(this.state.currentStep - 1);
+    if (this.state.client.currentStep > 1) {
+      this.setStep(this.state.client.currentStep - 1);
     }
   },
 
   resetBookingFlow() {
-    this.state.selectedService = null;
-    this.state.selectedMaster = null;
-    this.state.selectedSlot = null;
+    this.state.client.selectedService = null;
+    this.state.client.selectedMaster = null;
+    this.state.client.selectedSlot = null;
     const submitBtn = document.getElementById("submitBtn");
     if (submitBtn) {
       submitBtn.disabled = false;
@@ -820,7 +845,7 @@ const app = {
   },
 
   async showTab(tabName) {
-    if (tabName === "book" && this.state.currentStep === 5) {
+    if (tabName === "book" && this.state.client.currentStep === 5) {
       this.resetBookingFlow();
     }
     this.state.activeTab = tabName;

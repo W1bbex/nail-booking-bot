@@ -459,3 +459,84 @@ async def test_dev_mode_blocked_when_external_x_forwarded_for_present(client: As
         },
     )
     assert res.status_code == 401
+
+
+def test_miniapp_toggle_service_active_preserves_admin_date_and_client_inputs():
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("Node.js runtime not installed")
+
+    miniapp_dir = Path(__file__).resolve().parents[1] / "miniapp"
+    app_js = (miniapp_dir / "app.js").read_text(encoding="utf-8")
+    admin_js = (miniapp_dir / "admin.js").read_text(encoding="utf-8")
+
+    # Strip DOMContentLoaded auto-init from app.js
+    app_core = app_js.split("// Start application on DOM content loaded", 1)[0]
+    harness = f"""
+const elements = {{
+  clientPhoneInput: {{ value: "+7 (999) 123-45-67" }},
+  clientNameInput: {{ value: "Мария" }},
+  categoryFilters: {{ innerHTML: "", querySelectorAll: () => [] }},
+  servicesList: {{ innerHTML: "" }},
+  adminServicesCatalogList: {{ innerHTML: "" }},
+  toast: {{ textContent: "", classList: {{ add() {{}}, remove() {{}}, toggle() {{}} }} }},
+}};
+globalThis.window = {{
+  location: {{ pathname: "/miniapp/", search: "", hash: "" }},
+  addEventListener() {{}},
+  Telegram: {{ WebApp: {{ ready() {{}}, expand() {{}}, initData: "" }} }},
+}};
+globalThis.document = {{
+  getElementById(id) {{ return elements[id] || null; }},
+  querySelectorAll() {{ return []; }},
+  addEventListener() {{}},
+}};
+const fetchedPaths = [];
+globalThis.fetch = async (url) => {{
+  fetchedPaths.push(url);
+  if (url === "/api/admin/services/1/toggle") {{
+    return {{ ok: true, json: async () => ({{ id: 1, is_active: false }}) }};
+  }}
+  if (url === "/api/admin/services") {{
+    return {{ ok: true, json: async () => ([{{ id: 1, category: "Маникюр", name: "Классика", duration_minutes: 60, price: 1500, is_active: false }}]) }};
+  }}
+  if (url === "/api/services") {{
+    return {{ ok: true, json: async () => ([{{ id: 2, category: "Педикюр", name: "Педикюр", duration_minutes: 60, price: 2000 }}]) }};
+  }}
+  throw new Error("Unexpected fetch: " + url);
+}};
+{app_core}
+{admin_js}
+(async () => {{
+  app.state.admin.date = "2026-12-20";
+  await app.toggleServiceActive(1);
+  console.log(JSON.stringify({{
+    adminDate: app.state.admin.date,
+    phone: elements.clientPhoneInput.value,
+    name: elements.clientNameInput.value,
+    servicesCount: app.state.services.length,
+    fetchedPaths,
+  }}));
+}})();
+"""
+    res = subprocess.run(
+        [node_bin, "-"],
+        input=harness,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert res.returncode == 0, res.stderr
+    payload = json.loads(res.stdout.strip())
+    assert payload["adminDate"] == "2026-12-20"
+    assert payload["phone"] == "+7 (999) 123-45-67"
+    assert payload["name"] == "Мария"
+    assert payload["servicesCount"] == 1
+    assert "/api/salon" not in payload["fetchedPaths"]
+    assert "/api/me" not in payload["fetchedPaths"]
+
