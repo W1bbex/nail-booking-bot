@@ -57,15 +57,15 @@ def _add_outbox_event(
     event_type: str,
     booking_id: int,
     payload: Optional[Dict[str, Any]] = None,
-) -> None:
-    session.add(
-        NotificationOutbox(
-            event_type=event_type,
-            booking_id=booking_id,
-            payload_json=json.dumps(payload or {}, ensure_ascii=False),
-            status="pending",
-        )
+) -> NotificationOutbox:
+    entry = NotificationOutbox(
+        event_type=event_type,
+        booking_id=booking_id,
+        payload_json=json.dumps(payload or {}, ensure_ascii=False),
+        status="pending",
     )
+    session.add(entry)
+    return entry
 
 
 async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -> int:
@@ -345,13 +345,14 @@ async def create_booking(
         )
         master_name = master.full_name
         session.add(booking)
+        outbox_entry: Optional[NotificationOutbox] = None
         try:
             await session.flush()
             if outbox_event_type:
                 outbox_payload: Dict[str, Any] = {"client_telegram_id": client_telegram_id}
                 if actor_admin_id is not None:
                     outbox_payload["actor_admin_id"] = actor_admin_id
-                _add_outbox_event(session, outbox_event_type, booking.id, outbox_payload)
+                outbox_entry = _add_outbox_event(session, outbox_event_type, booking.id, outbox_payload)
             if idempotency_key:
                 if existing_idem is not None:
                     existing_idem.booking_id = booking.id
@@ -378,6 +379,7 @@ async def create_booking(
             logger.error(f"Неожиданная ошибка целостности базы данных при создании брони: {e}")
             raise
         await session.refresh(booking)
+        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
 
         logger.info(
             f"Booking created #{booking.id}: user_id={user.id} (phone={_mask_phone(clean_phone)}) -> "
@@ -430,6 +432,7 @@ async def cancel_booking(
 
             booking.status = "cancelled_by_client"
 
+        outbox_entry: Optional[NotificationOutbox] = None
         if enqueue_outbox:
             actor_role = "admin" if is_admin_actor else "client"
             event_payload = (
@@ -442,10 +445,11 @@ async def cancel_booking(
                     "sync_cards": True,
                 }
             )
-            _add_outbox_event(session, "booking_cancelled", booking.id, event_payload)
+            outbox_entry = _add_outbox_event(session, "booking_cancelled", booking.id, event_payload)
 
         await session.commit()
         await session.refresh(booking, attribute_names=["status"])
+        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
         logger.info(f"Booking #{booking.id} cancelled. New status: {booking.status}")
         return booking
 
@@ -482,11 +486,13 @@ async def confirm_booking(
         booking.confirmed_at = datetime.now(timezone.utc)
         booking.assignment_deadline = None
         booking.client_reassign_deadline = None
+        outbox_entry: Optional[NotificationOutbox] = None
         if enqueue_outbox:
-            _add_outbox_event(session, "booking_confirmed", booking.id, {"sync_cards": sync_cards})
+            outbox_entry = _add_outbox_event(session, "booking_confirmed", booking.id, {"sync_cards": sync_cards})
         await session.commit()
         await session.refresh(booking, attribute_names=["status", "confirmed_at", "assignment_deadline", "client_reassign_deadline"])
         setattr(booking, "_just_confirmed", True)
+        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
         logger.info(f"Booking #{booking.id} confirmed by admin {admin_telegram_id}")
         return booking
 
@@ -495,6 +501,8 @@ async def complete_booking(
     session: AsyncSession,
     booking_id: int,
     admin_telegram_id: int,
+    *,
+    enqueue_outbox: bool = True,
 ) -> Booking:
     if not settings.is_admin(admin_telegram_id):
         raise DomainPermissionError("Действие разрешено только администратору или мастеру")
@@ -513,8 +521,12 @@ async def complete_booking(
             raise ValueError(f"Невозможно завершить запись в статусе '{booking.status}'")
 
         booking.status = "completed"
+        outbox_entry: Optional[NotificationOutbox] = None
+        if enqueue_outbox:
+            outbox_entry = _add_outbox_event(session, "booking_completed", booking.id, {"sync_cards": True})
         await session.commit()
         await session.refresh(booking, attribute_names=["status"])
+        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
         logger.info(f"Booking #{booking.id} marked as completed by admin {admin_telegram_id}")
         return booking
 
@@ -523,6 +535,8 @@ async def claim_booking_by_master(
     session: AsyncSession,
     booking_id: int,
     master_telegram_id: int,
+    *,
+    enqueue_outbox: bool = True,
 ) -> tuple[bool, str, Optional[Booking]]:
     async with _booking_lock:
         master = (await session.execute(
@@ -591,6 +605,14 @@ async def claim_booking_by_master(
         booking.confirmed_at = datetime.now(timezone.utc)
         booking.assignment_deadline = None
         booking.client_reassign_deadline = None
+        outbox_entry: Optional[NotificationOutbox] = None
+        if enqueue_outbox:
+            outbox_entry = _add_outbox_event(
+                session,
+                "booking_claimed",
+                booking.id,
+                {"claimer_telegram_id": master_telegram_id, "sync_cards": True},
+            )
         try:
             await session.commit()
         except IntegrityError as e:
@@ -601,6 +623,7 @@ async def claim_booking_by_master(
             raise
         await session.refresh(booking)
         setattr(booking, "_just_claimed", True)
+        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
         logger.info(f"Booking #{booking.id} claimed by master {master.full_name} (tg: {master_telegram_id})")
         return True, f"Вы успешно приняли заказ #{booking.id}!", booking
 
@@ -609,6 +632,8 @@ async def decline_booking_by_master(
     session: AsyncSession,
     booking_id: int,
     master_telegram_id: int,
+    *,
+    enqueue_outbox: bool = True,
 ) -> tuple[bool, str, Optional[Booking]]:
     async with _booking_lock:
         master = (await session.execute(
@@ -635,6 +660,7 @@ async def decline_booking_by_master(
         if booking.status not in ("pending", "confirmed"):
             return False, f"Нельзя отклонить заказ в статусе '{booking.status}'", booking
 
+        master_name = master.full_name
         if booking.master_id != master.id:
             if booking.is_any_master:
                 # Мастер не назначен персонально, но получил броадкаст и отказывается от заявки
@@ -642,8 +668,19 @@ async def decline_booking_by_master(
                 if master.id not in cur_declined:
                     cur_declined.append(master.id)
                 booking.declined_master_ids = ",".join(str(x) for x in cur_declined)
+                outbox_entry = (
+                    _add_outbox_event(
+                        session,
+                        "booking_declined",
+                        booking.id,
+                        {"flow_status": "declined_broadcast", "master_name": master_name, "sync_cards": True},
+                    )
+                    if enqueue_outbox
+                    else None
+                )
                 await session.commit()
                 await session.refresh(booking)
+                setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
                 return True, "declined_broadcast", booking
             return False, "Вы не являетесь назначенным мастером этой записи", booking
 
@@ -668,24 +705,58 @@ async def decline_booking_by_master(
                 booking.status = "pending"
                 booking.assignment_deadline = calculate_assignment_deadline(booking.booking_date)
                 booking.master_id = other_free[0].id
+                booking.master = other_free[0]
+                outbox_entry = (
+                    _add_outbox_event(
+                        session,
+                        "booking_declined",
+                        booking.id,
+                        {"flow_status": "declined_any", "master_name": master_name, "sync_cards": True},
+                    )
+                    if enqueue_outbox
+                    else None
+                )
                 await session.commit()
                 await session.refresh(booking)
-                logger.info(f"Master {master.full_name} declined booking #{booking.id} (any_master). Status: pending.")
+                setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
+                logger.info(f"Master {master_name} declined booking #{booking.id} (any_master). Status: pending.")
                 return True, "declined_any", booking
             else:
                 booking.status = "cancelled_by_admin"
                 booking.assignment_deadline = None
+                outbox_entry = (
+                    _add_outbox_event(
+                        session,
+                        "booking_declined",
+                        booking.id,
+                        {"flow_status": "all_declined", "master_name": master_name, "sync_cards": True},
+                    )
+                    if enqueue_outbox
+                    else None
+                )
                 await session.commit()
                 await session.refresh(booking)
-                logger.info(f"Master {master.full_name} declined booking #{booking.id} (any_master). No other free masters left. Status: cancelled_by_admin.")
+                setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
+                logger.info(f"Master {master_name} declined booking #{booking.id} (any_master). No other free masters left. Status: cancelled_by_admin.")
                 return True, "all_declined", booking
         else:
             # Specific master chosen by client: give client 10 minutes to choose another or auto-reassign
             booking.status = "awaiting_client_choice"
             booking.client_reassign_deadline = get_moscow_now() + timedelta(minutes=10)
+            outbox_entry = (
+                _add_outbox_event(
+                    session,
+                    "booking_declined",
+                    booking.id,
+                    {"flow_status": "declined_specific", "master_name": master_name, "sync_cards": True},
+                )
+                if enqueue_outbox
+                else None
+            )
             await session.commit()
             await session.refresh(booking)
-            logger.info(f"Master {master.full_name} declined specific booking #{booking.id}. Status: awaiting_client_choice.")
+            setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
+            logger.info(f"Master {master_name} declined specific booking #{booking.id}. Status: awaiting_client_choice.")
             return True, "declined_specific", booking
 
 
@@ -693,6 +764,8 @@ async def client_accept_any_master(
     session: AsyncSession,
     booking_id: int,
     client_telegram_id: int,
+    *,
+    enqueue_outbox: bool = True,
 ) -> tuple[bool, str, Optional[Booking]]:
     async with _booking_lock:
         booking = (await session.execute(
@@ -732,8 +805,19 @@ async def client_accept_any_master(
         booking.master_id = other_free[0].id
         booking.master = other_free[0]
 
+        outbox_entry = (
+            _add_outbox_event(
+                session,
+                "client_accepted_any_master",
+                booking.id,
+                {"exclude_ids": cur_declined, "sync_cards": True},
+            )
+            if enqueue_outbox
+            else None
+        )
         await session.commit()
         await session.refresh(booking)
+        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
         logger.info(f"Client {client_telegram_id} accepted any master for booking #{booking.id}. Status: pending.")
         return True, "Поиск свободного мастера запущен!", booking
 
@@ -811,9 +895,10 @@ async def admin_reassign_booking(
         booking.client_reassign_deadline = None
         booking.assignment_deadline = None
 
+        outbox_entry: Optional[NotificationOutbox] = None
         try:
             if enqueue_outbox:
-                _add_outbox_event(session, "booking_reassigned", booking.id, {"sync_cards": True})
+                outbox_entry = _add_outbox_event(session, "booking_reassigned", booking.id, {"sync_cards": True})
             await session.commit()
         except IntegrityError as e:
             await session.rollback()
@@ -822,6 +907,7 @@ async def admin_reassign_booking(
             logger.error(f"Неожиданная ошибка целостности базы данных при переназначении записи #{booking_id}: {e}")
             raise
         await session.refresh(booking)
+        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
         logger.info(f"Booking #{booking.id} manually reassigned to master {master.full_name} by admin {admin_telegram_id}")
         return booking
 
@@ -865,6 +951,12 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
                     b.assignment_deadline = calculate_assignment_deadline(b.booking_date)
                     b.master_id = other_free[0].id
                     b.master = other_free[0]
+                    outbox_entry = _add_outbox_event(
+                        session,
+                        "booking_awaiting_broadcast",
+                        b.id,
+                        {"exclude_ids": cur_declined, "sync_cards": True},
+                    )
                     await session.commit()
                     await session.refresh(b)
                     processed_count += 1
@@ -872,16 +964,24 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
 
                     if bot:
                         notifications_to_send.append((
-                            "awaiting_broadcast",
+                            "booking_awaiting_broadcast",
                             {
                                 "booking_id": b.id,
+                                "outbox_id": outbox_entry.id,
                                 "other_free": list(other_free),
+                                "exclude_ids": cur_declined,
                             },
                         ))
                 else:
                     b.status = "cancelled_by_admin"
                     b.client_reassign_deadline = None
                     b.assignment_deadline = None
+                    outbox_entry = _add_outbox_event(
+                        session,
+                        "booking_expired_cancelled",
+                        b.id,
+                        {"sync_cards": True},
+                    )
                     await session.commit()
                     await session.refresh(b)
                     processed_count += 1
@@ -889,9 +989,10 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
 
                     if bot:
                         notifications_to_send.append((
-                            "unassigned_alert",
+                            "booking_expired_cancelled",
                             {
                                 "booking_id": b.id,
+                                "outbox_id": outbox_entry.id,
                             },
                         ))
             except SQLAlchemyError as db_err:
@@ -934,6 +1035,18 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
                     b.status = "confirmed"
                     b.confirmed_at = datetime.now(timezone.utc)
                     b.assignment_deadline = None
+                    client_tg_id = b.client_user.telegram_id if b.client_user else None
+                    outbox_entry = _add_outbox_event(
+                        session,
+                        "booking_auto_assigned",
+                        b.id,
+                        {
+                            "client_telegram_id": client_tg_id,
+                            "master_id": best_master.id,
+                            "master_name": best_master.full_name,
+                            "sync_cards": True,
+                        },
+                    )
                     await session.commit()
                     await session.refresh(b, attribute_names=["master_id", "status", "confirmed_at", "assignment_deadline"])
                     processed_count += 1
@@ -941,25 +1054,33 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
 
                     if bot:
                         notifications_to_send.append((
-                            "auto_assigned",
+                            "booking_auto_assigned",
                             {
                                 "booking_id": b.id,
+                                "outbox_id": outbox_entry.id,
                                 "best_master": best_master,
-                                "client_telegram_id": b.client_user.telegram_id if b.client_user else None,
+                                "client_telegram_id": client_tg_id,
                             },
                         ))
                 else:
                     b.status = "cancelled_by_admin"
                     b.assignment_deadline = None
+                    outbox_entry = _add_outbox_event(
+                        session,
+                        "booking_expired_cancelled",
+                        b.id,
+                        {"sync_cards": True},
+                    )
                     await session.commit()
                     await session.refresh(b, attribute_names=["status", "assignment_deadline"])
                     processed_count += 1
                     logger.warning(f"Booking #{b.id} expired without auto-assignment. Cancelled and alerting owners.")
                     if bot:
                         notifications_to_send.append((
-                            "unassigned_alert",
+                            "booking_expired_cancelled",
                             {
                                 "booking_id": b.id,
+                                "outbox_id": outbox_entry.id,
                             },
                         ))
             except SQLAlchemyError as db_err:

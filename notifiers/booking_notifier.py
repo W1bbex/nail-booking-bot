@@ -4,8 +4,8 @@ import logging
 from datetime import timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -34,6 +34,8 @@ from ui.keyboards import (
 )
 
 logger = setup_logger("booking_notifier")
+
+OUTBOX_LEASE_SECONDS = 90
 
 _PERMANENT_TG_ERROR_MARKERS = (
     "bot was blocked",
@@ -285,6 +287,7 @@ async def _notify_assigned_master(
     skip_chats: Optional[Set[int]] = None,
     handled_chats: Optional[Set[int]] = None,
     permanent_errors: Optional[List[str]] = None,
+    log_level: int = logging.WARNING,
 ) -> List[str]:
     if not booking.master or not booking.master.telegram_id:
         return []
@@ -315,7 +318,11 @@ async def _notify_assigned_master(
         return []
     except Exception as err:
         err_entry = f"master:{booking.master.telegram_id}:{err}"
-        logger.warning(f"Failed to notify assigned master for booking #{booking.id}: {err}")
+        logger.log(
+            log_level,
+            f"Failed to notify assigned master for booking #{booking.id}: {err}",
+            exc_info=(log_level >= logging.ERROR),
+        )
         if _is_permanent_telegram_error(err):
             if handled_chats is not None:
                 handled_chats.add(booking.master.telegram_id)
@@ -323,6 +330,53 @@ async def _notify_assigned_master(
                 permanent_errors.append(err_entry)
                 return []
         return [err_entry]
+
+
+async def claim_outbox_entry(
+    session: AsyncSession,
+    outbox_id: int,
+    *,
+    lease_seconds: int = OUTBOX_LEASE_SECONDS,
+) -> bool:
+    """Atomically claim a pending or expired-processing NotificationOutbox row before Telegram I/O."""
+    now = utc_now()
+    lease_until = now + timedelta(seconds=lease_seconds)
+    stmt = (
+        update(NotificationOutbox)
+        .where(
+            NotificationOutbox.id == outbox_id,
+            or_(
+                and_(
+                    NotificationOutbox.status == "pending",
+                    or_(
+                        NotificationOutbox.next_attempt_at.is_(None),
+                        NotificationOutbox.next_attempt_at <= now,
+                    ),
+                ),
+                and_(
+                    NotificationOutbox.status == "processing",
+                    or_(
+                        NotificationOutbox.next_attempt_at.is_(None),
+                        NotificationOutbox.next_attempt_at <= now,
+                    ),
+                ),
+            ),
+        )
+        .values(status="processing", next_attempt_at=lease_until)
+    )
+    result = await session.execute(stmt)
+    await session.commit()
+    return result.rowcount == 1
+
+
+async def _claim_outbox_if_needed(
+    session: AsyncSession,
+    outbox_id: Optional[int],
+    already_claimed: bool,
+) -> bool:
+    if outbox_id is not None and not already_claimed:
+        return await claim_outbox_entry(session, outbox_id)
+    return True
 
 
 async def enqueue_notification(
@@ -394,17 +448,21 @@ async def _sync_outbox_delivery(
     if not errors and not permanent_errors:
         row.status = "sent"
         row.sent_at = now
+        row.next_attempt_at = None
         row.last_error = None
     elif not errors and permanent_errors:
         row.attempts = int(row.attempts or 0) + 1
         row.last_error = "; ".join(all_errors)[:500]
         row.status = "failed"
+        row.next_attempt_at = None
     else:
         row.attempts = int(row.attempts or 0) + 1
         row.last_error = "; ".join(all_errors)[:500]
         if row.attempts >= max_attempts:
             row.status = "failed"
+            row.next_attempt_at = None
         else:
+            row.status = "pending"
             delay_s = min(300, 15 * (2 ** min(row.attempts, 5)))
             row.next_attempt_at = now + timedelta(seconds=delay_s)
     await session.commit()
@@ -419,9 +477,12 @@ async def notify_booking_created(
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    _already_claimed: bool = False,
 ) -> None:
     """Notify admins, target/free masters, and client about a newly created booking."""
     if not bot or not booking:
+        return
+    if not await _claim_outbox_if_needed(session, outbox_id, _already_claimed):
         return
     errors: List[str] = []
     permanent_errors: List[str] = []
@@ -509,9 +570,12 @@ async def notify_booking_confirmed(
     sync_cards: bool = True,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    _already_claimed: bool = False,
 ) -> None:
     """Sync tracked cards (if requested) and notify client about booking confirmation."""
     if not bot or not booking:
+        return
+    if not await _claim_outbox_if_needed(session, outbox_id, _already_claimed):
         return
     errors: List[str] = []
     handled_chats: Set[int] = set(skip_chats or ())
@@ -554,9 +618,12 @@ async def notify_booking_cancelled(
     sync_cards: bool = True,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    _already_claimed: bool = False,
 ) -> None:
     """Sync tracked cards and alert admins/client about booking cancellation."""
     if not bot or not booking:
+        return
+    if not await _claim_outbox_if_needed(session, outbox_id, _already_claimed):
         return
     if sync_cards:
         await sync_booking_messages(session, bot, booking.id)
@@ -610,9 +677,12 @@ async def notify_manual_booking_created(
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    _already_claimed: bool = False,
 ) -> None:
     """Notify peer admins and assigned master about an admin-created confirmed booking."""
     if not bot or not booking:
+        return
+    if not await _claim_outbox_if_needed(session, outbox_id, _already_claimed):
         return
     errors: List[str] = []
     permanent_errors: List[str] = []
@@ -661,7 +731,7 @@ async def process_notification_outbox(
     *,
     limit: int = 20,
 ) -> int:
-    """Retry pending outbox notifications whose retry window has arrived."""
+    """Process pending and expired-lease outbox notifications."""
     if not bot:
         return 0
     now = utc_now()
@@ -670,11 +740,22 @@ async def process_notification_outbox(
             await session.execute(
                 select(NotificationOutbox)
                 .where(
-                    NotificationOutbox.status == "pending",
                     or_(
-                        NotificationOutbox.next_attempt_at.is_(None),
-                        NotificationOutbox.next_attempt_at <= now,
-                    ),
+                        and_(
+                            NotificationOutbox.status == "pending",
+                            or_(
+                                NotificationOutbox.next_attempt_at.is_(None),
+                                NotificationOutbox.next_attempt_at <= now,
+                            ),
+                        ),
+                        and_(
+                            NotificationOutbox.status == "processing",
+                            or_(
+                                NotificationOutbox.next_attempt_at.is_(None),
+                                NotificationOutbox.next_attempt_at <= now,
+                            ),
+                        ),
+                    )
                 )
                 .order_by(NotificationOutbox.id)
                 .limit(limit)
@@ -683,6 +764,9 @@ async def process_notification_outbox(
     )
     processed = 0
     for entry in rows:
+        if not await claim_outbox_entry(session, entry.id):
+            continue
+
         booking = (
             await session.execute(
                 select(Booking)
@@ -696,6 +780,7 @@ async def process_notification_outbox(
         ).scalar_one_or_none()
         if booking is None:
             entry.status = "failed"
+            entry.next_attempt_at = None
             entry.last_error = "Booking record not found"
             await session.commit()
             continue
@@ -718,6 +803,7 @@ async def process_notification_outbox(
                 dedup_sent=True,
                 outbox_id=entry.id,
                 skip_chats=skip_chats,
+                _already_claimed=True,
             )
         elif entry.event_type == "manual_booking_created":
             await notify_manual_booking_created(
@@ -728,6 +814,7 @@ async def process_notification_outbox(
                 dedup_sent=True,
                 outbox_id=entry.id,
                 skip_chats=skip_chats,
+                _already_claimed=True,
             )
         elif entry.event_type == "booking_confirmed":
             await notify_booking_confirmed(
@@ -737,6 +824,7 @@ async def process_notification_outbox(
                 sync_cards=bool(payload.get("sync_cards", False)),
                 outbox_id=entry.id,
                 skip_chats=skip_chats,
+                _already_claimed=True,
             )
         elif entry.event_type == "booking_cancelled":
             await notify_booking_cancelled(
@@ -749,6 +837,7 @@ async def process_notification_outbox(
                 sync_cards=bool(payload.get("sync_cards", False)),
                 outbox_id=entry.id,
                 skip_chats=skip_chats,
+                _already_claimed=True,
             )
         elif entry.event_type == "booking_reassigned":
             await notify_booking_reassigned(
@@ -759,9 +848,94 @@ async def process_notification_outbox(
                 dedup_sent=True,
                 outbox_id=entry.id,
                 skip_chats=skip_chats,
+                _already_claimed=True,
+            )
+        elif entry.event_type == "booking_completed":
+            await notify_booking_completed(
+                session,
+                bot,
+                booking,
+                sync_cards=bool(payload.get("sync_cards", True)),
+                outbox_id=entry.id,
+                skip_chats=skip_chats,
+                _already_claimed=True,
+            )
+        elif entry.event_type == "booking_claimed":
+            await notify_master_claimed(
+                session,
+                bot,
+                booking,
+                claimer_telegram_id=int(payload.get("claimer_telegram_id") or 0),
+                sync_cards=bool(payload.get("sync_cards", True)),
+                dedup_sent=True,
+                outbox_id=entry.id,
+                skip_chats=skip_chats,
+                _already_claimed=True,
+            )
+        elif entry.event_type == "booking_declined":
+            await notify_master_declined(
+                session,
+                bot,
+                booking,
+                flow_status=str(payload.get("flow_status") or ""),
+                master_name=str(payload.get("master_name") or "Мастер"),
+                sync_cards=bool(payload.get("sync_cards", True)),
+                dedup_sent=True,
+                outbox_id=entry.id,
+                skip_chats=skip_chats,
+                _already_claimed=True,
+            )
+        elif entry.event_type == "client_accepted_any_master":
+            await notify_client_accepted_any_master(
+                session,
+                bot,
+                booking,
+                exclude_ids=payload.get("exclude_ids"),
+                sync_cards=bool(payload.get("sync_cards", True)),
+                dedup_sent=True,
+                outbox_id=entry.id,
+                skip_chats=skip_chats,
+                _already_claimed=True,
+            )
+        elif entry.event_type == "booking_awaiting_broadcast":
+            await notify_booking_awaiting_broadcast(
+                session,
+                bot,
+                booking,
+                exclude_ids=payload.get("exclude_ids"),
+                sync_cards=bool(payload.get("sync_cards", True)),
+                dedup_sent=True,
+                outbox_id=entry.id,
+                skip_chats=skip_chats,
+                _already_claimed=True,
+            )
+        elif entry.event_type == "booking_auto_assigned":
+            await notify_booking_auto_assigned(
+                session,
+                bot,
+                booking,
+                client_telegram_id=payload.get("client_telegram_id"),
+                master_name=payload.get("master_name"),
+                sync_cards=bool(payload.get("sync_cards", True)),
+                dedup_sent=True,
+                outbox_id=entry.id,
+                skip_chats=skip_chats,
+                _already_claimed=True,
+            )
+        elif entry.event_type == "booking_expired_cancelled":
+            await notify_booking_expired_cancelled(
+                session,
+                bot,
+                booking,
+                sync_cards=bool(payload.get("sync_cards", True)),
+                dedup_sent=True,
+                outbox_id=entry.id,
+                skip_chats=skip_chats,
+                _already_claimed=True,
             )
         else:
             entry.status = "failed"
+            entry.next_attempt_at = None
             entry.last_error = f"Unknown event_type: {entry.event_type}"
             await session.commit()
         processed += 1
@@ -777,9 +951,12 @@ async def notify_booking_reassigned(
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    _already_claimed: bool = False,
 ) -> None:
     """Notify newly assigned master, client, and sync existing booking cards."""
     if not bot or not booking:
+        return
+    if not await _claim_outbox_if_needed(session, outbox_id, _already_claimed):
         return
     errors: List[str] = []
     permanent_errors: List[str] = []
@@ -824,19 +1001,93 @@ async def notify_booking_reassigned(
     )
 
 
+async def notify_booking_completed(
+    session: AsyncSession,
+    bot: Any,
+    booking: Booking,
+    *,
+    sync_cards: bool = True,
+    outbox_id: Optional[int] = None,
+    skip_chats: Optional[Set[int]] = None,
+    _already_claimed: bool = False,
+) -> None:
+    """Sync tracked booking cards when a booking is marked as completed."""
+    if not bot or not booking:
+        return
+    if not await _claim_outbox_if_needed(session, outbox_id, _already_claimed):
+        return
+    errors: List[str] = []
+    handled_chats: Set[int] = set(skip_chats or ())
+    permanent_errors: List[str] = []
+    try:
+        if sync_cards:
+            await sync_booking_messages(session, bot, booking.id)
+    except Exception as err:
+        errors.append(f"unexpected:{err}")
+        logger.warning(f"Completion card sync error for booking #{booking.id}: {err}")
+    await _sync_outbox_delivery(
+        session,
+        booking.id,
+        "booking_completed",
+        errors,
+        outbox_id=outbox_id,
+        handled_chats=handled_chats,
+        permanent_errors=permanent_errors,
+    )
+
+
 async def notify_client_accepted_any_master(
     session: AsyncSession,
     bot: Any,
     booking: Booking,
+    *,
+    exclude_ids: Optional[List[int]] = None,
+    sync_cards: bool = True,
+    dedup_sent: bool = False,
+    outbox_id: Optional[int] = None,
+    skip_chats: Optional[Set[int]] = None,
+    _already_claimed: bool = False,
 ) -> None:
     """Sync cards and broadcast open booking to remaining free masters."""
     if not bot or not booking:
         return
-    await sync_booking_messages(session, bot, booking.id)
-    declined_ids = [
-        int(x) for x in (booking.declined_master_ids or "").split(",") if x.strip().isdigit()
-    ]
-    await _broadcast_to_free_masters(session, bot, booking, exclude_ids=declined_ids)
+    if not await _claim_outbox_if_needed(session, outbox_id, _already_claimed):
+        return
+    errors: List[str] = []
+    permanent_errors: List[str] = []
+    handled_chats: Set[int] = set(skip_chats or ())
+    try:
+        if sync_cards:
+            await sync_booking_messages(session, bot, booking.id)
+        declined_ids = (
+            list(exclude_ids)
+            if exclude_ids is not None
+            else [int(x) for x in (booking.declined_master_ids or "").split(",") if x.strip().isdigit()]
+        )
+        errors.extend(
+            await _broadcast_to_free_masters(
+                session,
+                bot,
+                booking,
+                exclude_ids=declined_ids,
+                dedup_sent=dedup_sent,
+                skip_chats=skip_chats,
+                handled_chats=handled_chats,
+                permanent_errors=permanent_errors,
+            )
+        )
+    except Exception as err:
+        errors.append(f"unexpected:{err}")
+        logger.warning(f"Client-accept-any notification error for booking #{booking.id}: {err}")
+    await _sync_outbox_delivery(
+        session,
+        booking.id,
+        "client_accepted_any_master",
+        errors,
+        outbox_id=outbox_id,
+        handled_chats=handled_chats,
+        permanent_errors=permanent_errors,
+    )
 
 
 async def notify_master_claimed(
@@ -844,26 +1095,66 @@ async def notify_master_claimed(
     bot: Any,
     booking: Booking,
     *,
-    claimer_telegram_id: int,
+    claimer_telegram_id: int = 0,
+    sync_cards: bool = True,
+    dedup_sent: bool = False,
+    outbox_id: Optional[int] = None,
+    skip_chats: Optional[Set[int]] = None,
+    _already_claimed: bool = False,
 ) -> None:
     """Notify client and peer admins when a master claims a broadcast booking."""
     if not bot or not booking:
         return
-    await _notify_client_message(bot, booking, notification_booking_confirmed(booking), positional=True)
-    master_name, client_name, client_phone, date_str, time_str = _format_booking_summary_fields(booking)
-    await _notify_admins(
-        bot,
-        (
-            f"<b>Заказ #{booking.id} взят мастером!</b>\n\n"
-            f"Мастер: {master_name}\n"
-            f"Клиент: {client_name} ({client_phone})\n"
-            f"Дата: {date_str} {time_str}"
-        ),
-        exclude_telegram_id=claimer_telegram_id,
-        booking_id=booking.id,
-        positional=True,
+    if not await _claim_outbox_if_needed(session, outbox_id, _already_claimed):
+        return
+    errors: List[str] = []
+    permanent_errors: List[str] = []
+    handled_chats: Set[int] = set(skip_chats or ())
+    try:
+        errors.extend(
+            await _notify_client_message(
+                bot,
+                booking,
+                notification_booking_confirmed(booking),
+                positional=True,
+                skip_chats=skip_chats,
+                handled_chats=handled_chats,
+                permanent_errors=permanent_errors,
+            )
+        )
+        master_name, client_name, client_phone, date_str, time_str = _format_booking_summary_fields(booking)
+        errors.extend(
+            await _notify_admins(
+                bot,
+                (
+                    f"<b>Заказ #{booking.id} взят мастером!</b>\n\n"
+                    f"Мастер: {master_name}\n"
+                    f"Клиент: {client_name} ({client_phone})\n"
+                    f"Дата: {date_str} {time_str}"
+                ),
+                exclude_telegram_id=claimer_telegram_id or None,
+                booking_id=booking.id,
+                positional=True,
+                dedup_sent=dedup_sent,
+                skip_chats=skip_chats,
+                handled_chats=handled_chats,
+                permanent_errors=permanent_errors,
+            )
+        )
+        if sync_cards:
+            await sync_booking_messages(session, bot, booking.id)
+    except Exception as err:
+        errors.append(f"unexpected:{err}")
+        logger.warning(f"Master claim notification error for booking #{booking.id}: {err}")
+    await _sync_outbox_delivery(
+        session,
+        booking.id,
+        "booking_claimed",
+        errors,
+        outbox_id=outbox_id,
+        handled_chats=handled_chats,
+        permanent_errors=permanent_errors,
     )
-    await sync_booking_messages(session, bot, booking.id)
 
 
 async def notify_master_declined(
@@ -873,61 +1164,325 @@ async def notify_master_declined(
     *,
     flow_status: str,
     master_name: str,
+    sync_cards: bool = True,
+    dedup_sent: bool = False,
+    outbox_id: Optional[int] = None,
+    skip_chats: Optional[Set[int]] = None,
+    _already_claimed: bool = False,
 ) -> None:
     """Dispatch notifications for declined_specific, declined_any, and all_declined flows."""
     if not bot or not booking:
         return
-    _, client_name, _, date_str, time_str = _format_booking_summary_fields(booking)
+    if not await _claim_outbox_if_needed(session, outbox_id, _already_claimed):
+        return
+    errors: List[str] = []
+    permanent_errors: List[str] = []
+    handled_chats: Set[int] = set(skip_chats or ())
+    try:
+        _, client_name, _, date_str, time_str = _format_booking_summary_fields(booking)
 
-    if flow_status == "declined_specific":
-        await _notify_client_message(
-            bot,
-            booking,
-            client_master_declined_message(booking, master_name),
-            reply_markup=client_reassign_choice_keyboard(booking.id),
-        )
-        await _notify_admins(
-            bot,
-            (
-                f"<b>Мастер отказался от заказа #{booking.id}!</b>\n\n"
-                f"Мастер: {html.escape(master_name)}\n"
-                f"Клиент: {client_name}\n"
-                f"Клиенту предложено выбрать другого мастера (ожидание 10 мин)."
-            ),
-            booking_id=booking.id,
-            positional=True,
-        )
-    elif flow_status == "declined_any":
-        declined_ids = [
-            int(x) for x in (booking.declined_master_ids or "").split(",") if x.strip().isdigit()
-        ]
-        await _broadcast_to_free_masters(
-            session,
-            bot,
-            booking,
-            exclude_ids=declined_ids,
-            dedup_sent=True,
-        )
-    elif flow_status == "all_declined":
-        await _notify_client_message(
-            bot,
-            booking,
-            notification_booking_cancelled(booking, "admin"),
-            positional=True,
-        )
-        await _notify_admins(
-            bot,
-            (
-                f"<b>Все мастера отклонили заказ #{booking.id}!</b>\n\n"
-                f"Клиент: {client_name}\n"
-                f"Дата: {date_str} {time_str}\n"
-                f"Свободных мастеров не осталось, заявка отменена. Свяжитесь с клиентом при необходимости: /booking_{booking.id}"
-            ),
-            booking_id=booking.id,
-            positional=True,
-        )
+        if flow_status == "declined_specific":
+            errors.extend(
+                await _notify_client_message(
+                    bot,
+                    booking,
+                    client_master_declined_message(booking, master_name),
+                    reply_markup=client_reassign_choice_keyboard(booking.id),
+                    skip_chats=skip_chats,
+                    handled_chats=handled_chats,
+                    permanent_errors=permanent_errors,
+                )
+            )
+            errors.extend(
+                await _notify_admins(
+                    bot,
+                    (
+                        f"<b>Мастер отказался от заказа #{booking.id}!</b>\n\n"
+                        f"Мастер: {html.escape(master_name)}\n"
+                        f"Клиент: {client_name}\n"
+                        f"Клиенту предложено выбрать другого мастера (ожидание 10 мин)."
+                    ),
+                    booking_id=booking.id,
+                    positional=True,
+                    dedup_sent=dedup_sent,
+                    skip_chats=skip_chats,
+                    handled_chats=handled_chats,
+                    permanent_errors=permanent_errors,
+                )
+            )
+        elif flow_status == "declined_any":
+            declined_ids = [
+                int(x) for x in (booking.declined_master_ids or "").split(",") if x.strip().isdigit()
+            ]
+            errors.extend(
+                await _broadcast_to_free_masters(
+                    session,
+                    bot,
+                    booking,
+                    exclude_ids=declined_ids,
+                    dedup_sent=True,
+                    skip_chats=skip_chats,
+                    handled_chats=handled_chats,
+                    permanent_errors=permanent_errors,
+                )
+            )
+        elif flow_status == "all_declined":
+            errors.extend(
+                await _notify_client_message(
+                    bot,
+                    booking,
+                    notification_booking_cancelled(booking, "admin"),
+                    positional=True,
+                    skip_chats=skip_chats,
+                    handled_chats=handled_chats,
+                    permanent_errors=permanent_errors,
+                )
+            )
+            errors.extend(
+                await _notify_admins(
+                    bot,
+                    (
+                        f"<b>Все мастера отклонили заказ #{booking.id}!</b>\n\n"
+                        f"Клиент: {client_name}\n"
+                        f"Дата: {date_str} {time_str}\n"
+                        f"Свободных мастеров не осталось, заявка отменена. Свяжитесь с клиентом при необходимости: /booking_{booking.id}"
+                    ),
+                    booking_id=booking.id,
+                    positional=True,
+                    dedup_sent=dedup_sent,
+                    skip_chats=skip_chats,
+                    handled_chats=handled_chats,
+                    permanent_errors=permanent_errors,
+                )
+            )
 
-    await sync_booking_messages(session, bot, booking.id)
+        if sync_cards:
+            await sync_booking_messages(session, bot, booking.id)
+    except Exception as err:
+        errors.append(f"unexpected:{err}")
+        logger.warning(f"Master decline notification error for booking #{booking.id}: {err}")
+    await _sync_outbox_delivery(
+        session,
+        booking.id,
+        "booking_declined",
+        errors,
+        outbox_id=outbox_id,
+        handled_chats=handled_chats,
+        permanent_errors=permanent_errors,
+    )
+
+
+async def notify_booking_awaiting_broadcast(
+    session: AsyncSession,
+    bot: Any,
+    booking: Booking,
+    *,
+    free_masters: Optional[List[Any]] = None,
+    exclude_ids: Optional[List[int]] = None,
+    sync_cards: bool = True,
+    dedup_sent: bool = False,
+    outbox_id: Optional[int] = None,
+    skip_chats: Optional[Set[int]] = None,
+    _already_claimed: bool = False,
+) -> None:
+    """Sync cards and broadcast an expired awaiting_client_choice booking to free masters."""
+    if not bot or not booking:
+        return
+    if not await _claim_outbox_if_needed(session, outbox_id, _already_claimed):
+        return
+    errors: List[str] = []
+    permanent_errors: List[str] = []
+    handled_chats: Set[int] = set(skip_chats or ())
+    try:
+        if sync_cards:
+            try:
+                await sync_booking_messages(session, bot, booking.id)
+            except Exception as e:
+                logger.error(f"Failed to sync booking messages for #{booking.id}: {e}", exc_info=True)
+        declined_ids = (
+            list(exclude_ids)
+            if exclude_ids is not None
+            else [int(x) for x in (booking.declined_master_ids or "").split(",") if x.strip().isdigit()]
+        )
+        errors.extend(
+            await _broadcast_to_free_masters(
+                session,
+                bot,
+                booking,
+                exclude_ids=declined_ids,
+                free_masters=free_masters,
+                log_level=logging.ERROR,
+                dedup_sent=dedup_sent,
+                skip_chats=skip_chats,
+                handled_chats=handled_chats,
+                permanent_errors=permanent_errors,
+            )
+        )
+    except Exception as err:
+        errors.append(f"unexpected:{err}")
+        logger.error(f"Expired awaiting broadcast error for booking #{booking.id}: {err}", exc_info=True)
+    await _sync_outbox_delivery(
+        session,
+        booking.id,
+        "booking_awaiting_broadcast",
+        errors,
+        outbox_id=outbox_id,
+        handled_chats=handled_chats,
+        permanent_errors=permanent_errors,
+    )
+
+
+async def notify_booking_auto_assigned(
+    session: AsyncSession,
+    bot: Any,
+    booking: Booking,
+    *,
+    best_master: Any = None,
+    client_telegram_id: Optional[int] = None,
+    master_name: Optional[str] = None,
+    sync_cards: bool = True,
+    dedup_sent: bool = False,
+    outbox_id: Optional[int] = None,
+    skip_chats: Optional[Set[int]] = None,
+    _already_claimed: bool = False,
+) -> None:
+    """Notify auto-assigned master, client, and admins upon assignment timeout."""
+    if not bot or not booking:
+        return
+    if not await _claim_outbox_if_needed(session, outbox_id, _already_claimed):
+        return
+    errors: List[str] = []
+    permanent_errors: List[str] = []
+    handled_chats: Set[int] = set(skip_chats or ())
+    try:
+        if sync_cards:
+            try:
+                await sync_booking_messages(session, bot, booking.id)
+            except Exception as e:
+                logger.error(f"Failed to sync booking messages for #{booking.id}: {e}", exc_info=True)
+        if best_master is not None and booking.master is None:
+            booking.master = best_master
+        resolved_master = best_master or booking.master
+        resolved_master_name = (
+            resolved_master.full_name
+            if resolved_master is not None
+            else (master_name or "Мастер")
+        )
+        errors.extend(
+            await _notify_assigned_master(
+                session,
+                bot,
+                booking,
+                is_auto=True,
+                dedup_sent=dedup_sent,
+                skip_chats=skip_chats,
+                handled_chats=handled_chats,
+                permanent_errors=permanent_errors,
+                log_level=logging.ERROR,
+            )
+        )
+        errors.extend(
+            await _notify_client_message(
+                bot,
+                booking,
+                notification_booking_confirmed(booking),
+                client_telegram_id=client_telegram_id,
+                positional=True,
+                log_level=logging.ERROR,
+                skip_chats=skip_chats,
+                handled_chats=handled_chats,
+                permanent_errors=permanent_errors,
+            )
+        )
+        errors.extend(
+            await _notify_admins(
+                bot,
+                f"<b>Внимание:</b> Заявка #{booking.id} автоматически закреплена за мастером <b>{html.escape(resolved_master_name)}</b> (по истечении времени ожидания).",
+                booking_id=booking.id,
+                positional=True,
+                log_level=logging.ERROR,
+                dedup_sent=dedup_sent,
+                skip_chats=skip_chats,
+                handled_chats=handled_chats,
+                permanent_errors=permanent_errors,
+            )
+        )
+    except Exception as err:
+        errors.append(f"unexpected:{err}")
+        logger.error(f"Auto-assignment notification error for booking #{booking.id}: {err}", exc_info=True)
+    await _sync_outbox_delivery(
+        session,
+        booking.id,
+        "booking_auto_assigned",
+        errors,
+        outbox_id=outbox_id,
+        handled_chats=handled_chats,
+        permanent_errors=permanent_errors,
+    )
+
+
+async def notify_booking_expired_cancelled(
+    session: AsyncSession,
+    bot: Any,
+    booking: Booking,
+    *,
+    sync_cards: bool = True,
+    dedup_sent: bool = False,
+    outbox_id: Optional[int] = None,
+    skip_chats: Optional[Set[int]] = None,
+    _already_claimed: bool = False,
+) -> None:
+    """Notify client and admins when an expired booking is cancelled."""
+    if not bot or not booking:
+        return
+    if not await _claim_outbox_if_needed(session, outbox_id, _already_claimed):
+        return
+    errors: List[str] = []
+    permanent_errors: List[str] = []
+    handled_chats: Set[int] = set(skip_chats or ())
+    try:
+        if sync_cards:
+            try:
+                await sync_booking_messages(session, bot, booking.id)
+            except Exception as e:
+                logger.error(f"Failed to sync booking messages for #{booking.id}: {e}", exc_info=True)
+        errors.extend(
+            await _notify_client_message(
+                bot,
+                booking,
+                notification_booking_cancelled(booking, "admin"),
+                positional=True,
+                log_level=logging.ERROR,
+                skip_chats=skip_chats,
+                handled_chats=handled_chats,
+                permanent_errors=permanent_errors,
+            )
+        )
+        errors.extend(
+            await _notify_admins(
+                bot,
+                f"<b>Заявка #{booking.id} отменена (истёк срок ожидания назначения)!</b>\n\nНи один мастер не взял заказ в установленный срок. Время освобождено для других клиентов. Карточка: /booking_{booking.id}",
+                booking_id=booking.id,
+                positional=True,
+                log_level=logging.ERROR,
+                dedup_sent=dedup_sent,
+                skip_chats=skip_chats,
+                handled_chats=handled_chats,
+                permanent_errors=permanent_errors,
+            )
+        )
+    except Exception as err:
+        errors.append(f"unexpected:{err}")
+        logger.error(f"Expired cancellation notification error for booking #{booking.id}: {err}", exc_info=True)
+    await _sync_outbox_delivery(
+        session,
+        booking.id,
+        "booking_expired_cancelled",
+        errors,
+        outbox_id=outbox_id,
+        handled_chats=handled_chats,
+        permanent_errors=permanent_errors,
+    )
 
 
 async def record_booking_message(
@@ -1114,11 +1669,7 @@ async def dispatch_expired_booking_notifications(
 
     for action_type, payload in notifications_to_send:
         booking_id = payload["booking_id"]
-        try:
-            await sync_booking_messages(session, bot, booking_id)
-        except Exception as e:
-            logger.error(f"Failed to sync booking messages for #{booking_id}: {e}", exc_info=True)
-
+        outbox_id = payload.get("outbox_id")
         res_b = await session.execute(
             select(Booking)
             .options(
@@ -1132,67 +1683,28 @@ async def dispatch_expired_booking_notifications(
         if not b:
             continue
 
-        if action_type == "awaiting_broadcast":
-            await _broadcast_to_free_masters(
+        if action_type in ("awaiting_broadcast", "booking_awaiting_broadcast"):
+            await notify_booking_awaiting_broadcast(
                 session,
                 bot,
                 b,
-                free_masters=payload.get("other_free", []),
-                log_level=logging.ERROR,
+                free_masters=payload.get("other_free"),
+                exclude_ids=payload.get("exclude_ids"),
+                outbox_id=outbox_id,
             )
-
-        elif action_type == "auto_assigned":
-            best_master = payload["best_master"]
-            client_telegram_id = payload.get("client_telegram_id")
-
-            if best_master.telegram_id:
-                try:
-                    m_text = master_assigned_card(b, is_auto=True)
-                    m_kb = master_assigned_keyboard(b.id)
-                    sent_msg = await _send_telegram_message(
-                        bot,
-                        best_master.telegram_id,
-                        m_text,
-                        reply_markup=m_kb,
-                        positional=True,
-                    )
-                    msg_id = getattr(sent_msg, "message_id", None)
-                    if isinstance(msg_id, int):
-                        await record_booking_message(session, b.id, best_master.telegram_id, msg_id, "master_card")
-                except Exception as e:
-                    logger.error(
-                        f"Failed to notify master {best_master.id} ({best_master.telegram_id}) of auto-assignment for booking #{b.id}: {e}",
-                        exc_info=True,
-                    )
-
-            await _notify_client_message(
+        elif action_type in ("auto_assigned", "booking_auto_assigned"):
+            await notify_booking_auto_assigned(
+                session,
                 bot,
                 b,
-                notification_booking_confirmed(b),
-                client_telegram_id=client_telegram_id,
-                positional=True,
-                log_level=logging.ERROR,
+                best_master=payload.get("best_master"),
+                client_telegram_id=payload.get("client_telegram_id"),
+                outbox_id=outbox_id,
             )
-            await _notify_admins(
-                bot,
-                f"<b>Внимание:</b> Заявка #{b.id} автоматически закреплена за мастером <b>{html.escape(best_master.full_name)}</b> (по истечении времени ожидания).",
-                booking_id=b.id,
-                positional=True,
-                log_level=logging.ERROR,
-            )
-
-        elif action_type == "unassigned_alert":
-            await _notify_client_message(
+        elif action_type in ("unassigned_alert", "booking_expired_cancelled"):
+            await notify_booking_expired_cancelled(
+                session,
                 bot,
                 b,
-                notification_booking_cancelled(b, "admin"),
-                positional=True,
-                log_level=logging.ERROR,
-            )
-            await _notify_admins(
-                bot,
-                f"<b>Заявка #{b.id} отменена (истёк срок ожидания назначения)!</b>\n\nНи один мастер не взял заказ в установленный срок. Время освобождено для других клиентов. Карточка: /booking_{b.id}",
-                booking_id=b.id,
-                positional=True,
-                log_level=logging.ERROR,
+                outbox_id=outbox_id,
             )

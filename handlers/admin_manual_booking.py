@@ -325,6 +325,7 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
                 auto_confirm=True,
                 actor_admin_id=message.from_user.id,
             )
+            outbox_id = getattr(booking, "_outbox_id", None)
             await state.clear()
 
             full_booking = (
@@ -345,6 +346,7 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
                     message.bot,
                     full_booking,
                     actor_admin_id=message.from_user.id,
+                    outbox_id=outbox_id,
                 )
 
             card = admin_booking_card(full_booking)

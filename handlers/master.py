@@ -47,6 +47,7 @@ async def cb_master_claim(call: CallbackQuery) -> None:
                     call.bot,
                     booking,
                     claimer_telegram_id=call.from_user.id,
+                    outbox_id=getattr(booking, "_outbox_id", None),
                 )
 
             await call.answer("Заказ успешно взят в работу!", show_alert=False)
@@ -103,6 +104,7 @@ async def cb_master_decline(call: CallbackQuery) -> None:
                     booking,
                     flow_status=flow_status,
                     master_name=master_name,
+                    outbox_id=getattr(booking, "_outbox_id", None),
                 )
 
         except Exception as e:

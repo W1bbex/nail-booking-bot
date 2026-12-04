@@ -673,3 +673,284 @@ async def test_manual_booking_api_records_actor_admin_id_for_outbox_retry(
     retried_targets = [c.kwargs.get("chat_id") or c.args[0] for c in retry_bot.send_message.await_args_list]
     assert retried_targets == [9002]
 
+
+@pytest.mark.asyncio
+async def test_outbox_atomic_lease_prevents_double_send_and_recovers_expired_processing(
+    db_session, monkeypatch
+):
+    import asyncio
+    from datetime import datetime, timezone
+
+    from core.config import settings
+    from core.models import NotificationOutbox
+    from notifiers.booking_notifier import (
+        claim_outbox_entry,
+        notify_booking_created,
+        process_notification_outbox,
+    )
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    base_day = get_moscow_now().date() + timedelta(days=10)
+
+    # 1. Race between immediate delivery and outbox processor sends only once
+    b_race = await create_booking(
+        db_session, 999000101, "Race Client", "+70000000031",
+        masters[0].id, 1, base_day, time(10),
+    )
+    outbox_id = getattr(b_race, "_outbox_id")
+    assert isinstance(outbox_id, int)
+
+    async def slow_send(*args, **kwargs):
+        await asyncio.sleep(0.02)
+        return SimpleNamespace(message_id=1001)
+
+    race_bot = SimpleNamespace(send_message=AsyncMock(side_effect=slow_send), edit_message_text=AsyncMock())
+    await asyncio.gather(
+        notify_booking_created(db_session, race_bot, b_race, client_telegram_id=999000101, outbox_id=outbox_id),
+        process_notification_outbox(db_session, race_bot, limit=10),
+    )
+    sent_targets = [c.kwargs.get("chat_id") or c.args[0] for c in race_bot.send_message.await_args_list]
+    # Exactly 1 send per recipient (admin 9001, master 301, client 999000101)
+    assert sorted(sent_targets) == sorted([9001, 301, 999000101])
+
+    entry = (
+        await db_session.execute(select(NotificationOutbox).where(NotificationOutbox.id == outbox_id))
+    ).scalar_one()
+    assert entry.status == "sent"
+    assert entry.next_attempt_at is None
+
+    # 2. Active lease blocks immediate delivery; expired 'processing' lease recovers
+    b_lease = await create_booking(
+        db_session, 999000101, "Lease Client", "+70000000032",
+        masters[0].id, 1, base_day, time(13),
+    )
+    lease_outbox_id = getattr(b_lease, "_outbox_id")
+    assert await claim_outbox_entry(db_session, lease_outbox_id) is True
+
+    blocked_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1002)))
+    await notify_booking_created(
+        db_session, blocked_bot, b_lease, client_telegram_id=999000101, outbox_id=lease_outbox_id
+    )
+    assert blocked_bot.send_message.await_count == 0
+    assert await process_notification_outbox(db_session, blocked_bot, limit=10) == 0
+
+    # Expire the processing lease and verify recovery
+    lease_row = (
+        await db_session.execute(select(NotificationOutbox).where(NotificationOutbox.id == lease_outbox_id))
+    ).scalar_one()
+    lease_row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    recovery_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1003)))
+    recovered = await process_notification_outbox(db_session, recovery_bot, limit=10)
+    assert recovered == 1
+    await db_session.refresh(lease_row)
+    assert lease_row.status == "sent"
+    assert lease_row.next_attempt_at is None
+    assert recovery_bot.send_message.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_expired_bookings_enqueue_outbox_atomically_and_retry_via_outbox(
+    db_session, monkeypatch
+):
+    from datetime import datetime, timezone
+
+    from core.booking_service import process_expired_bookings
+    from core.config import settings
+    from core.models import NotificationOutbox
+    from notifiers.booking_notifier import process_notification_outbox
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = get_moscow_now().date() + timedelta(days=11)
+
+    # 1. Expired pending booking -> auto-assigned + outbox row created atomically
+    b_auto = await create_booking(
+        db_session, 999000101, "Auto Client", "+70000000041",
+        0, 2, target_date, time(10), outbox_event_type=None,
+    )
+    b_auto.assignment_deadline = get_moscow_now() - timedelta(minutes=5)
+
+    # 2. Expired awaiting_client_choice -> switched to pending broadcast + outbox row
+    b_await = await create_booking(
+        db_session, 999000101, "Await Client", "+70000000042",
+        masters[0].id, 2, target_date, time(12), outbox_event_type=None,
+    )
+    b_await.status = "awaiting_client_choice"
+    b_await.declined_master_ids = str(masters[0].id)
+    b_await.client_reassign_deadline = get_moscow_now() - timedelta(minutes=5)
+    await db_session.commit()
+
+    failing_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=RuntimeError("Transient Telegram failure")),
+        edit_message_text=AsyncMock(),
+    )
+    processed = await process_expired_bookings(db_session, failing_bot)
+    assert processed == 2
+
+    rows = list(
+        (
+            await db_session.execute(
+                select(NotificationOutbox)
+                .where(NotificationOutbox.booking_id.in_([b_auto.id, b_await.id]))
+                .order_by(NotificationOutbox.id)
+            )
+        ).scalars()
+    )
+    assert {r.event_type for r in rows} == {"booking_awaiting_broadcast", "booking_auto_assigned"}
+    assert all(r.status == "pending" and r.attempts == 1 for r in rows)
+
+    # 3. Expired booking when auto_assign_on_timeout=False -> booking_expired_cancelled outbox row
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "auto_assign_on_timeout": False})
+    b_cancel = await create_booking(
+        db_session, 999000101, "Expire Cancel", "+70000000043",
+        masters[0].id, 2, target_date, time(14), outbox_event_type=None,
+    )
+    b_cancel.assignment_deadline = get_moscow_now() - timedelta(minutes=5)
+    await db_session.commit()
+
+    assert await process_expired_bookings(db_session, failing_bot) == 1
+    cancel_row = (
+        await db_session.execute(
+            select(NotificationOutbox).where(NotificationOutbox.booking_id == b_cancel.id)
+        )
+    ).scalar_one()
+    assert cancel_row.event_type == "booking_expired_cancelled"
+    assert cancel_row.status == "pending"
+
+    all_rows = rows + [cancel_row]
+    for r in all_rows:
+        r.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    healthy_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=2001)),
+        edit_message_text=AsyncMock(),
+    )
+    assert await process_notification_outbox(db_session, healthy_bot, limit=10) == 3
+    for r in all_rows:
+        await db_session.refresh(r)
+        assert r.status == "sent"
+        assert r.next_attempt_at is None
+
+
+@pytest.mark.asyncio
+async def test_remaining_status_transitions_enqueue_outbox_and_deliver_via_outbox_id(
+    db_session, monkeypatch
+):
+    from datetime import datetime, timezone
+
+    from core.booking_service import (
+        claim_booking_by_master,
+        client_accept_any_master,
+        complete_booking,
+        decline_booking_by_master,
+    )
+    from core.config import settings
+    from core.models import NotificationOutbox
+    from notifiers.booking_notifier import (
+        notify_booking_completed,
+        notify_client_accepted_any_master,
+        notify_master_claimed,
+        notify_master_declined,
+        process_notification_outbox,
+    )
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    base_day = get_moscow_now().date() + timedelta(days=12)
+
+    failing_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=RuntimeError("Temporary 503")),
+        edit_message_text=AsyncMock(),
+    )
+
+    # 1. complete_booking
+    b_comp = await create_booking(
+        db_session, 999000101, "Complete Client", "+70000000051",
+        masters[0].id, 2, base_day, time(10), outbox_event_type=None,
+    )
+    comp_b = await complete_booking(db_session, b_comp.id, 9001)
+    comp_outbox_id = getattr(comp_b, "_outbox_id")
+    assert isinstance(comp_outbox_id, int)
+    healthy_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=3001)),
+        edit_message_text=AsyncMock(),
+    )
+    await notify_booking_completed(db_session, healthy_bot, comp_b, outbox_id=comp_outbox_id)
+    comp_entry = (
+        await db_session.execute(select(NotificationOutbox).where(NotificationOutbox.id == comp_outbox_id))
+    ).scalar_one()
+    assert comp_entry.event_type == "booking_completed"
+    assert comp_entry.status == "sent"
+
+    # 2. claim_booking_by_master
+    b_claim = await create_booking(
+        db_session, 999000101, "Claim Client", "+70000000052",
+        0, 2, base_day, time(11), outbox_event_type=None,
+    )
+    ok_claim, _, claimed_b = await claim_booking_by_master(db_session, b_claim.id, 302)
+    assert ok_claim and claimed_b is not None
+    claim_outbox_id = getattr(claimed_b, "_outbox_id")
+    await notify_master_claimed(
+        db_session, failing_bot, claimed_b, claimer_telegram_id=302, outbox_id=claim_outbox_id
+    )
+
+    # 3. decline_booking_by_master (declined_specific) -> 4. client_accept_any_master
+    b_dec = await create_booking(
+        db_session, 999000101, "Decline Client", "+70000000053",
+        masters[0].id, 2, base_day, time(12), outbox_event_type=None,
+    )
+    ok_dec, flow_status, dec_b = await decline_booking_by_master(db_session, b_dec.id, 301)
+    assert ok_dec and flow_status == "declined_specific" and dec_b is not None
+    dec_outbox_id = getattr(dec_b, "_outbox_id")
+    await notify_master_declined(
+        db_session, failing_bot, dec_b, flow_status=flow_status, master_name=masters[0].full_name, outbox_id=dec_outbox_id
+    )
+
+    ok_acc, _, acc_b = await client_accept_any_master(db_session, b_dec.id, 999000101)
+    assert ok_acc and acc_b is not None
+    acc_outbox_id = getattr(acc_b, "_outbox_id")
+    await notify_client_accepted_any_master(db_session, failing_bot, acc_b, outbox_id=acc_outbox_id)
+
+    pending_ids = [claim_outbox_id, dec_outbox_id, acc_outbox_id]
+    pending_rows = list(
+        (
+            await db_session.execute(
+                select(NotificationOutbox)
+                .where(NotificationOutbox.id.in_(pending_ids))
+                .order_by(NotificationOutbox.id)
+            )
+        ).scalars()
+    )
+    assert [r.event_type for r in pending_rows] == [
+        "booking_claimed",
+        "booking_declined",
+        "client_accepted_any_master",
+    ]
+    assert all(r.status == "pending" and r.attempts == 1 for r in pending_rows)
+
+    for r in pending_rows:
+        r.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    assert await process_notification_outbox(db_session, healthy_bot, limit=10) == 3
+    for r in pending_rows:
+        await db_session.refresh(r)
+        assert r.status == "sent"
+        assert r.next_attempt_at is None
+
+

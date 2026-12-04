@@ -29,6 +29,7 @@ from handlers.admin_manual_booking import admin_manual_booking_router
 from handlers.master import master_router
 from notifiers.booking_notifier import (
     notify_booking_cancelled,
+    notify_booking_completed,
     notify_booking_confirmed,
     notify_booking_reassigned,
     sync_booking_messages,
@@ -269,7 +270,13 @@ async def cb_admin_confirm(call: CallbackQuery) -> None:
             booking = await confirm_booking(session, booking_id, call.from_user.id)
             just_confirmed = getattr(booking, "_just_confirmed", True)
             if call.bot and just_confirmed:
-                await notify_booking_confirmed(session, call.bot, booking, sync_cards=False)
+                await notify_booking_confirmed(
+                    session,
+                    call.bot,
+                    booking,
+                    sync_cards=False,
+                    outbox_id=getattr(booking, "_outbox_id", None),
+                )
 
             text = (
                 f"<b>Заявка #{booking.id} подтверждена!</b>\n\n"
@@ -334,7 +341,12 @@ async def cb_admin_assign(call: CallbackQuery) -> None:
             booking = await admin_reassign_booking(session, booking_id, new_master_id, call.from_user.id)
 
             if call.bot:
-                await notify_booking_reassigned(session, call.bot, booking)
+                await notify_booking_reassigned(
+                    session,
+                    call.bot,
+                    booking,
+                    outbox_id=getattr(booking, "_outbox_id", None),
+                )
 
             m_name = booking.master.full_name if booking.master else "Мастер"
             await call.answer(f"Мастер {m_name[:80]} назначен!", show_alert=False)
@@ -377,7 +389,14 @@ async def cb_admin_cancel(call: CallbackQuery) -> None:
                 is_admin_action=True,
             )
             if call.bot:
-                await notify_booking_cancelled(session, call.bot, booking, actor_role="admin", sync_cards=False)
+                await notify_booking_cancelled(
+                    session,
+                    call.bot,
+                    booking,
+                    actor_role="admin",
+                    sync_cards=False,
+                    outbox_id=getattr(booking, "_outbox_id", None),
+                )
 
             text = (
                 f"<b>Заявка #{booking.id} отменена</b>\n\n"
@@ -430,7 +449,13 @@ async def cb_admin_complete(call: CallbackQuery) -> None:
             except TelegramBadRequest:
                 pass
             if call.bot:
-                await sync_booking_messages(session, call.bot, booking.id)
+                await notify_booking_completed(
+                    session,
+                    call.bot,
+                    booking,
+                    sync_cards=True,
+                    outbox_id=getattr(booking, "_outbox_id", None),
+                )
             await call.answer("Визит завершён и оплачен")
         except (ValueError, LookupError) as e:
             await call.answer(str(e)[:180], show_alert=True)

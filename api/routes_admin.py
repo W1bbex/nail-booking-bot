@@ -49,9 +49,9 @@ from core.validation import (
 )
 from notifiers.booking_notifier import (
     notify_booking_cancelled,
+    notify_booking_completed,
     notify_booking_confirmed,
     notify_manual_booking_created,
-    sync_booking_messages,
 )
 
 logger = setup_logger("api.admin")
@@ -196,7 +196,13 @@ async def api_admin_confirm(
     try:
         booking = await confirm_booking(db, booking_id, admin_user.telegram_id, sync_cards=True)
         if getattr(booking, "_just_confirmed", True) and bot:
-            await notify_booking_confirmed(db, bot, booking, sync_cards=True)
+            await notify_booking_confirmed(
+                db,
+                bot,
+                booking,
+                sync_cards=True,
+                outbox_id=getattr(booking, "_outbox_id", None),
+            )
 
         return {"success": True, "booking_id": booking.id, "status": booking.status}
     except (DomainError, PermissionError, LookupError, ValueError) as e:
@@ -232,6 +238,7 @@ async def api_admin_cancel(
                 alert_admins=False,
                 alert_client=True,
                 sync_cards=True,
+                outbox_id=getattr(booking, "_outbox_id", None),
             )
 
         return {"success": True, "booking_id": booking.id, "status": booking.status}
@@ -249,7 +256,13 @@ async def api_admin_complete(
     try:
         booking = await complete_booking(db, booking_id, admin_user.telegram_id)
         if bot:
-            await sync_booking_messages(db, bot, booking.id)
+            await notify_booking_completed(
+                db,
+                bot,
+                booking,
+                sync_cards=True,
+                outbox_id=getattr(booking, "_outbox_id", None),
+            )
         return {"success": True, "booking_id": booking.id, "status": booking.status}
     except (DomainError, PermissionError, LookupError, ValueError) as e:
         raise _handle_admin_service_error(e)
@@ -707,6 +720,7 @@ async def api_admin_manual_booking(
             auto_confirm=True,
             actor_admin_id=admin_user.telegram_id,
         )
+        outbox_id = getattr(booking, "_outbox_id", None)
         booking_result_id = booking.id
         booking_result_status = booking.status
 
@@ -727,6 +741,7 @@ async def api_admin_manual_booking(
                     bot,
                     full_booking,
                     actor_admin_id=admin_user.telegram_id,
+                    outbox_id=outbox_id,
                 )
 
         return {

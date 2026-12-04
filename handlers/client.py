@@ -283,6 +283,7 @@ async def cb_client_cancel_confirm(call: CallbackQuery) -> None:
                     actor_role="client",
                     alert_admins=True,
                     alert_client=False,
+                    outbox_id=getattr(booking, "_outbox_id", None),
                 )
 
             text = (
@@ -325,7 +326,12 @@ async def cb_client_accept_any(call: CallbackQuery) -> None:
                 await call.answer(msg[:180], show_alert=True)
                 return
             if call.bot:
-                await notify_client_accepted_any_master(session, call.bot, booking)
+                await notify_client_accepted_any_master(
+                    session,
+                    call.bot,
+                    booking,
+                    outbox_id=getattr(booking, "_outbox_id", None),
+                )
             try:
                 await call.message.edit_text(
                     f"<b>Заявка #{booking.id}</b>\n\n"

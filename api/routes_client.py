@@ -192,6 +192,7 @@ async def api_create_booking(
                 bot,
                 full_booking,
                 client_telegram_id=current_user.telegram_id,
+                outbox_id=getattr(booking, "_outbox_id", None),
             )
 
         master_info = None
@@ -265,7 +266,14 @@ async def api_cancel_booking(
             outbox_payload={"actor_role": actor_role, "alert_admins": True, "alert_client": True, "sync_cards": True},
         )
         if bot:
-            await notify_booking_cancelled(db, bot, booking, actor_role=actor_role, alert_admins=True)
+            await notify_booking_cancelled(
+                db,
+                bot,
+                booking,
+                actor_role=actor_role,
+                alert_admins=True,
+                outbox_id=getattr(booking, "_outbox_id", None),
+            )
 
         return {
             "success": True,
