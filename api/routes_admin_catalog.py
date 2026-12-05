@@ -1,0 +1,295 @@
+from typing import List
+
+from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from api.admin_common import handle_admin_service_error
+from api.schemas import (
+    AdminMasterDeleteResponse,
+    AdminMasterItem,
+    AdminMasterMutationResponse,
+    AdminMasterToggleResponse,
+    AdminServiceDeleteResponse,
+    AdminServiceItem,
+    AdminServiceMutationResponse,
+    AdminServicePriceResponse,
+    AdminServiceToggleResponse,
+    MasterCreateRequest,
+    MasterUpdateRequest,
+    ServiceCreateRequest,
+    ServiceUpdateRequest,
+    UpdatePriceRequest,
+)
+from core.catalog_service import (
+    create_master,
+    create_service,
+    delete_master,
+    delete_service,
+    get_all_masters,
+    get_all_services,
+    toggle_master_active,
+    toggle_service_active,
+    update_master,
+    update_service,
+    update_service_price,
+)
+from core.database import get_db
+from core.models import User
+from core.security import require_admin
+
+router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+
+@router.get("/services", response_model=List[AdminServiceItem])
+async def list_admin_services(
+    admin_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    services = await get_all_services(db, include_inactive=True)
+    return [
+        {
+            "id": s.id,
+            "category": s.category,
+            "name": s.name,
+            "description": s.description,
+            "duration_minutes": s.duration_minutes,
+            "price": float(s.price),
+            "is_active": s.is_active,
+        }
+        for s in services
+    ]
+
+
+@router.post("/services/{service_id}/toggle", response_model=AdminServiceToggleResponse)
+async def api_admin_toggle_service(
+    service_id: int,
+    admin_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        service = await toggle_service_active(db, service_id, admin_user.telegram_id)
+        return {
+            "success": True,
+            "id": service.id,
+            "name": service.name,
+            "is_active": service.is_active,
+        }
+    except (ValueError, PermissionError) as e:
+        raise handle_admin_service_error(e)
+
+
+@router.post("/services", response_model=AdminServiceMutationResponse)
+async def api_admin_create_service(
+    payload: ServiceCreateRequest,
+    admin_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        service = await create_service(
+            session=db,
+            category=payload.category,
+            name=payload.name,
+            description=payload.description,
+            duration_minutes=payload.duration_minutes,
+            price=payload.price,
+            is_active=payload.is_active,
+            admin_telegram_id=admin_user.telegram_id,
+        )
+        return {
+            "success": True,
+            "id": service.id,
+            "category": service.category,
+            "name": service.name,
+            "description": service.description,
+            "duration_minutes": service.duration_minutes,
+            "price": float(service.price),
+            "is_active": service.is_active,
+        }
+    except (ValueError, PermissionError) as e:
+        raise handle_admin_service_error(e)
+
+
+@router.put("/services/{service_id}", response_model=AdminServiceMutationResponse)
+async def api_admin_update_service(
+    service_id: int,
+    payload: ServiceUpdateRequest,
+    admin_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        service = await update_service(
+            session=db,
+            service_id=service_id,
+            category=payload.category,
+            name=payload.name,
+            description=payload.description,
+            duration_minutes=payload.duration_minutes,
+            price=payload.price,
+            is_active=payload.is_active,
+            admin_telegram_id=admin_user.telegram_id,
+        )
+        return {
+            "success": True,
+            "id": service.id,
+            "category": service.category,
+            "name": service.name,
+            "description": service.description,
+            "duration_minutes": service.duration_minutes,
+            "price": float(service.price),
+            "is_active": service.is_active,
+        }
+    except (ValueError, PermissionError) as e:
+        raise handle_admin_service_error(e)
+
+
+@router.delete("/services/{service_id}", response_model=AdminServiceDeleteResponse)
+async def api_admin_delete_service(
+    service_id: int,
+    admin_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        service = await delete_service(db, service_id, admin_user.telegram_id)
+        return {
+            "success": True,
+            "id": service.id,
+            "name": service.name,
+            "message": f"Услуга «{service.name}» удалена",
+        }
+    except (ValueError, PermissionError) as e:
+        raise handle_admin_service_error(e)
+
+
+@router.post("/services/{service_id}/price", response_model=AdminServicePriceResponse)
+async def api_admin_update_service_price(
+    service_id: int,
+    payload: UpdatePriceRequest,
+    admin_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        service = await update_service_price(db, service_id, payload.price, admin_user.telegram_id)
+        return {
+            "success": True,
+            "id": service.id,
+            "name": service.name,
+            "price": float(service.price),
+        }
+    except (ValueError, PermissionError) as e:
+        raise handle_admin_service_error(e)
+
+
+@router.get("/masters", response_model=List[AdminMasterItem])
+async def list_admin_masters(
+    admin_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    masters = await get_all_masters(db, include_inactive=True)
+    return [
+        {
+            "id": m.id,
+            "full_name": m.full_name,
+            "specialization": m.specialization,
+            "experience_years": m.experience_years,
+            "is_active": m.is_active,
+            "telegram_username": m.telegram_username,
+            "telegram_id": m.telegram_id,
+        }
+        for m in masters
+    ]
+
+
+@router.post("/masters", response_model=AdminMasterMutationResponse)
+async def api_admin_create_master(
+    payload: MasterCreateRequest,
+    admin_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        master = await create_master(
+            session=db,
+            full_name=payload.full_name,
+            specialization=payload.specialization,
+            experience_years=payload.experience_years,
+            is_active=payload.is_active,
+            telegram_username=payload.telegram_username,
+            admin_telegram_id=admin_user.telegram_id,
+        )
+        return {
+            "success": True,
+            "id": master.id,
+            "full_name": master.full_name,
+            "specialization": master.specialization,
+            "experience_years": master.experience_years,
+            "is_active": master.is_active,
+            "telegram_username": master.telegram_username,
+        }
+    except (ValueError, PermissionError) as e:
+        raise handle_admin_service_error(e)
+
+
+@router.put("/masters/{master_id}", response_model=AdminMasterMutationResponse)
+async def api_admin_update_master(
+    master_id: int,
+    payload: MasterUpdateRequest,
+    admin_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        master = await update_master(
+            session=db,
+            master_id=master_id,
+            full_name=payload.full_name,
+            specialization=payload.specialization,
+            experience_years=payload.experience_years,
+            is_active=payload.is_active,
+            telegram_username=payload.telegram_username,
+            admin_telegram_id=admin_user.telegram_id,
+        )
+        return {
+            "success": True,
+            "id": master.id,
+            "full_name": master.full_name,
+            "specialization": master.specialization,
+            "experience_years": master.experience_years,
+            "is_active": master.is_active,
+            "telegram_username": master.telegram_username,
+        }
+    except (ValueError, PermissionError) as e:
+        raise handle_admin_service_error(e)
+
+
+@router.post("/masters/{master_id}/toggle", response_model=AdminMasterToggleResponse)
+async def api_admin_toggle_master(
+    master_id: int,
+    admin_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        master = await toggle_master_active(db, master_id, admin_user.telegram_id)
+        return {
+            "success": True,
+            "id": master.id,
+            "full_name": master.full_name,
+            "is_active": master.is_active,
+        }
+    except (ValueError, PermissionError) as e:
+        raise handle_admin_service_error(e)
+
+
+@router.delete("/masters/{master_id}", response_model=AdminMasterDeleteResponse)
+async def api_admin_delete_master(
+    master_id: int,
+    admin_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        master = await delete_master(db, master_id, admin_user.telegram_id)
+        return {
+            "success": True,
+            "id": master.id,
+            "full_name": master.full_name,
+            "message": f"Мастер «{master.full_name}» удалён",
+        }
+    except (ValueError, PermissionError) as e:
+        raise handle_admin_service_error(e)

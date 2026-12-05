@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import api.routes_client as routes_client
 from api.app import app
-from api.routes_admin import _handle_admin_service_error
+from api.admin_common import handle_admin_service_error as _handle_admin_service_error
 from core.booking_service import _is_active_slot_integrity_error, create_booking
 from core.config import settings
 from core.database import _run_alembic_upgrade, get_db
@@ -478,3 +478,113 @@ async def test_salon_settings_validation_and_slot_horizon(client: AsyncClient, d
 
     beyond_horizon = date.today() + timedelta(days=365)
     assert await get_available_slots(db_session, 1, 1, beyond_horizon) == []
+
+
+def test_cross_table_interval_triggers_enforce_and_downgrade_cleanly(tmp_path: Path):
+    from alembic import command
+    from alembic.config import Config
+
+    db_file = tmp_path / "cross_triggers.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    _run_alembic_upgrade(db_url)
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        triggers = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+        }
+        assert {
+            "trg_bookings_no_blocked_overlap_insert",
+            "trg_bookings_no_blocked_overlap_update",
+            "trg_blocked_no_booking_overlap_insert",
+            "trg_blocked_no_booking_overlap_update",
+        }.issubset(triggers)
+
+        target_day = (date.today() + timedelta(days=12)).isoformat()
+        other_day = (date.today() + timedelta(days=13)).isoformat()
+        conn.execute("INSERT INTO users(telegram_id, full_name, role, is_active, created_at) VALUES(1, 'U', 'client', 1, datetime('now'))")
+        conn.execute("INSERT INTO masters(full_name, specialization, experience_years, is_active) VALUES('M', 'S', 2, 1)")
+        conn.execute("INSERT INTO services(category, name, duration_minutes, price, is_active) VALUES('C', 'S', 60, 1000, 1)")
+
+        # 1. Blocked interval prevents overlapping active booking insert & update, but allows cancelled insert
+        conn.execute(
+            "INSERT INTO blocked_intervals(master_id, booking_date, start_time, end_time, reason) "
+            "VALUES(1, ?, '12:00:00.000000', '13:00:00.000000', 'Обед')",
+            (target_day,),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="BOOKING_BLOCKED_INTERVAL_OVERLAP"):
+            conn.execute(
+                "INSERT INTO bookings(client_user_id, master_id, service_id, booking_date, start_time, end_time, price, status, is_any_master, client_name, client_phone, created_at) "
+                "VALUES(1, 1, 1, ?, '12:30:00.000000', '13:30:00.000000', 1000, 'pending', 0, 'A', '+79991112233', datetime('now'))",
+                (target_day,),
+            )
+
+        conn.execute(
+            "INSERT INTO bookings(client_user_id, master_id, service_id, booking_date, start_time, end_time, price, status, is_any_master, client_name, client_phone, created_at) "
+            "VALUES(1, 1, 1, ?, '12:30:00.000000', '13:30:00.000000', 1000, 'cancelled_by_client', 0, 'Cancelled', '+79991112233', datetime('now'))",
+            (target_day,),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="BOOKING_BLOCKED_INTERVAL_OVERLAP"):
+            conn.execute(
+                "UPDATE bookings SET status = 'confirmed' WHERE client_name = 'Cancelled'"
+            )
+
+        # 2. Active booking prevents overlapping blocked interval insert & update, cancelled booking does not
+        conn.execute(
+            "INSERT INTO bookings(client_user_id, master_id, service_id, booking_date, start_time, end_time, price, status, is_any_master, client_name, client_phone, created_at) "
+            "VALUES(1, 1, 1, ?, '15:00:00.000000', '16:00:00.000000', 1000, 'confirmed', 0, 'Active', '+79991112233', datetime('now'))",
+            (target_day,),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="BLOCKED_INTERVAL_BOOKING_OVERLAP"):
+            conn.execute(
+                "INSERT INTO blocked_intervals(master_id, booking_date, start_time, end_time, reason) "
+                "VALUES(1, ?, '15:30:00.000000', '16:30:00.000000', 'Конфликт')",
+                (target_day,),
+            )
+
+        conn.execute(
+            "INSERT INTO blocked_intervals(master_id, booking_date, start_time, end_time, reason) "
+            "VALUES(1, ?, '17:00:00.000000', '18:00:00.000000', 'Свободно')",
+            (other_day,),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="BLOCKED_INTERVAL_BOOKING_OVERLAP"):
+            conn.execute(
+                "UPDATE blocked_intervals SET booking_date = ?, start_time = '14:30:00.000000', end_time = '15:30:00.000000' WHERE reason = 'Свободно'",
+                (target_day,),
+            )
+    finally:
+        conn.close()
+
+    # 3. Verify clean Alembic downgrade and re-upgrade
+    root_dir = Path(__file__).resolve().parents[1]
+    alembic_cfg = Config(str(root_dir / "alembic.ini"))
+    alembic_cfg.attributes["database_url"] = db_url
+    command.downgrade(alembic_cfg, "9f3a8b21c4d0")
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        triggers_after_downgrade = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+        }
+        assert "trg_bookings_no_blocked_overlap_insert" not in triggers_after_downgrade
+        assert "trg_blocked_no_booking_overlap_insert" not in triggers_after_downgrade
+    finally:
+        conn.close()
+
+    command.upgrade(alembic_cfg, "head")
+    conn = sqlite3.connect(str(db_file))
+    try:
+        triggers_after_reupgrade = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+        }
+        assert {
+            "trg_bookings_no_blocked_overlap_insert",
+            "trg_bookings_no_blocked_overlap_update",
+            "trg_blocked_no_booking_overlap_insert",
+            "trg_blocked_no_booking_overlap_update",
+        }.issubset(triggers_after_reupgrade)
+    finally:
+        conn.close()

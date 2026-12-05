@@ -1,25 +1,40 @@
 import hashlib
 import json
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from aiogram import Bot
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from api.dependencies import get_bot
-from api.schemas import BookingPayloadBase
+from api.schemas import (
+    BookingActionMessageResponse,
+    BookingCreateRequest,
+    BookingCreateResponse,
+    ClientBookingItem,
+    ClientMasterItem,
+    ClientServiceItem,
+    CurrentUserResponse,
+    SalonInfoResponse,
+    SlotItemResponse,
+)
 from core.booking_service import (
     cancel_booking,
     create_booking,
+    get_booking_with_relations,
+    list_client_bookings,
+)
+from core.catalog_service import (
+    get_all_masters,
+    get_all_services,
+    get_master_by_telegram_id,
 )
 from core.config import settings
 from core.database import get_db
 from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.logger import setup_logger
-from core.models import Booking, Master, Service, User
+from core.models import User
 from core.security import get_current_user
 from core.slot_service import get_available_slots
 from notifiers.booking_notifier import (
@@ -34,12 +49,8 @@ router = APIRouter(prefix="/api", tags=["client"])
 telegram_bot_instance = None
 
 
-class BookingCreateRequest(BookingPayloadBase):
-    pass
-
-
-@router.get("/salon")
-async def get_salon_info() -> Dict[str, Any]:
+@router.get("/salon", response_model=SalonInfoResponse)
+async def get_salon_info() -> dict:
     return {
         "salon": settings.salon,
         "booking_rules": settings.booking,
@@ -50,16 +61,12 @@ async def get_salon_info() -> Dict[str, Any]:
     }
 
 
-@router.get("/me")
+@router.get("/me", response_model=CurrentUserResponse)
 async def get_me(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> Dict[str, Any]:
-    master_query = select(Master).where(
-        Master.telegram_id == current_user.telegram_id,
-        Master.archived_at.is_(None),
-    ).order_by(Master.id.desc())
-    master = (await db.execute(master_query)).scalars().first()
+) -> dict:
+    master = await get_master_by_telegram_id(db, current_user.telegram_id)
     return {
         "telegram_id": current_user.telegram_id,
         "full_name": current_user.full_name,
@@ -71,14 +78,9 @@ async def get_me(
     }
 
 
-@router.get("/services")
-async def list_services(db: AsyncSession = Depends(get_db)) -> List[Dict[str, Any]]:
-    res = await db.execute(
-        select(Service)
-        .where(Service.is_active.is_(True), Service.archived_at.is_(None))
-        .order_by(Service.category, Service.price)
-    )
-    services = res.scalars().all()
+@router.get("/services", response_model=List[ClientServiceItem])
+async def list_services(db: AsyncSession = Depends(get_db)) -> list[dict]:
+    services = await get_all_services(db, include_inactive=False, order_by_price=True)
     return [
         {
             "id": s.id,
@@ -92,14 +94,9 @@ async def list_services(db: AsyncSession = Depends(get_db)) -> List[Dict[str, An
     ]
 
 
-@router.get("/masters")
-async def list_masters(db: AsyncSession = Depends(get_db)) -> List[Dict[str, Any]]:
-    res = await db.execute(
-        select(Master)
-        .where(Master.is_active.is_(True), Master.archived_at.is_(None))
-        .order_by(Master.id)
-    )
-    masters = res.scalars().all()
+@router.get("/masters", response_model=List[ClientMasterItem])
+async def list_masters(db: AsyncSession = Depends(get_db)) -> list[dict]:
+    masters = await get_all_masters(db, include_inactive=False)
     return [
         {
             "id": m.id,
@@ -111,37 +108,36 @@ async def list_masters(db: AsyncSession = Depends(get_db)) -> List[Dict[str, Any
     ]
 
 
-@router.get("/slots")
+@router.get("/slots", response_model=List[SlotItemResponse])
 async def list_available_slots(
     master_id: int = Query(...),
     service_id: int = Query(...),
     date_str: str = Query(..., alias="date"),
     include_unavailable: bool = Query(False),
     db: AsyncSession = Depends(get_db),
-) -> List[Dict[str, Any]]:
+) -> list[dict]:
     try:
         target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
     except ValueError:
         raise HTTPException(status_code=400, detail="Неверный формат даты, ожидается ГГГГ-ММ-ДД")
 
-    slots = await get_available_slots(
+    return await get_available_slots(
         session=db,
         master_id=master_id,
         service_id=service_id,
         target_date=target_date,
         include_unavailable=include_unavailable,
     )
-    return slots
 
 
-@router.post("/bookings")
+@router.post("/bookings", response_model=BookingCreateResponse)
 async def api_create_booking(
     payload: BookingCreateRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     bot: Optional[Bot] = Depends(get_bot),
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key", max_length=128),
-) -> Dict[str, Any]:
+) -> dict:
     clean_idem_key = idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
     idem_hash = None
     if clean_idem_key:
@@ -174,16 +170,7 @@ async def api_create_booking(
         )
 
         # Reload booking with relations for notifications and safe response serialization
-        res = await db.execute(
-            select(Booking)
-            .options(
-                selectinload(Booking.client_user),
-                selectinload(Booking.master),
-                selectinload(Booking.service),
-            )
-            .where(Booking.id == booking.id)
-        )
-        full_booking = res.scalar_one_or_none() or booking
+        full_booking = await get_booking_with_relations(db, booking.id) or booking
 
         # Notify salon admins, masters, and client via Telegram Bot if running
         if bot and full_booking and not getattr(booking, "_idempotent_replay", False):
@@ -220,18 +207,12 @@ async def api_create_booking(
         raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера. Пожалуйста, попробуйте позже.")
 
 
-@router.get("/bookings")
+@router.get("/bookings", response_model=List[ClientBookingItem])
 async def list_my_bookings(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> List[Dict[str, Any]]:
-    res = await db.execute(
-        select(Booking)
-        .options(selectinload(Booking.service), selectinload(Booking.master))
-        .where(Booking.client_user_id == current_user.id)
-        .order_by(desc(Booking.booking_date), desc(Booking.start_time))
-    )
-    bookings = res.scalars().all()
+) -> list[dict]:
+    bookings = await list_client_bookings(db, current_user.id)
     return [
         {
             "id": b.id,
@@ -249,13 +230,13 @@ async def list_my_bookings(
     ]
 
 
-@router.post("/bookings/{booking_id}/cancel")
+@router.post("/bookings/{booking_id}/cancel", response_model=BookingActionMessageResponse)
 async def api_cancel_booking(
     booking_id: int,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     bot: Optional[Bot] = Depends(get_bot),
-) -> Dict[str, Any]:
+) -> dict:
     try:
         actor_role = "admin" if settings.is_admin(current_user.telegram_id) else "client"
         booking = await cancel_booking(

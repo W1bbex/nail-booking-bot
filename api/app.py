@@ -8,9 +8,13 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.routes_admin import router as admin_router
+from api.routes_admin_bookings import router as admin_bookings_router
+from api.routes_admin_catalog import router as admin_catalog_router
+from api.routes_admin_salon import router as admin_salon_router
+from api.routes_admin_schedule import router as admin_schedule_router
 from api.routes_client import router as client_router
-from core.config import settings
+from api.schemas import HealthCheckResponse
+from core.config import init_config, settings
 from core.database import close_db, get_db, init_db
 from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.logger import setup_logger
@@ -23,6 +27,7 @@ MINIAPP_DIR = BASE_DIR / "miniapp"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    init_config()
     logger.info("FastAPI application starting up...")
     await init_db()
     try:
@@ -61,7 +66,10 @@ app.add_middleware(
 
 # Mount API routers
 app.include_router(client_router)
-app.include_router(admin_router)
+app.include_router(admin_schedule_router)
+app.include_router(admin_bookings_router)
+app.include_router(admin_catalog_router)
+app.include_router(admin_salon_router)
 
 # Mount Telegram Mini App static assets
 if MINIAPP_DIR.is_dir():
@@ -94,7 +102,7 @@ async def root_redirect() -> RedirectResponse:
     return RedirectResponse(url="/miniapp/")
 
 
-@app.get("/api/health")
+@app.get("/api/health", response_model=HealthCheckResponse)
 async def health_check(db: AsyncSession = Depends(get_db)) -> JSONResponse:
     try:
         await db.execute(text("SELECT 1"))
