@@ -51,12 +51,15 @@
 ```text
 nail-booking-bot/
 ├── core/
-│   ├── config.py           # Двухуровневая конфигурация (.env + config.json)
+│   ├── config.py           # Двухуровневая конфигурация (.env + config.json) с ленивой загрузкой
 │   ├── container_config.py # Управление конфигом и статусом сервисов в контейнере
 │   ├── database.py         # aiosqlite + SQLAlchemy 2.0 движок, сессии и WAL-закрытие
 │   ├── models.py           # Модели User, Master, Service, Booking, BlockedInterval
-│   ├── booking_service.py  # Жизненный цикл заявки, мьютекс и защита от двойной записи
-│   ├── catalog_service.py  # CRUD мастеров/услуг, блокировки, настройки студии
+│   ├── booking_lock.py     # Единый асинхронный мьютекс операций расписания и каталога
+│   ├── booking_service.py  # Жизненный цикл заявки, Outbox и защита от двойной записи
+│   ├── catalog_service.py  # CRUD мастеров/услуг и привязка аккаунтов мастеров
+│   ├── schedule_service.py # Блокировки интервалов, балансировка нагрузки и расписание дня
+│   ├── salon_settings_service.py # Атомарное обновление настроек студии в config.json
 │   ├── slot_service.py     # Расчет свободных слотов, интервалы и шаг сетки
 │   ├── analytics_service.py# Финансовая статистика расписания и расчет среднего чека
 │   ├── exceptions.py       # Доменные исключения (BookingConflictError и др.)
@@ -71,8 +74,12 @@ nail-booking-bot/
 │   ├── app.py              # FastAPI приложение, lifespan, статика Mini App
 │   ├── dependencies.py     # Проверка initData, RBAC и зависимостей роутов
 │   ├── schemas.py          # Pydantic-схемы запросов и ответов API
+│   ├── admin_common.py     # Маппинг доменных ошибок в HTTPException
 │   ├── routes_client.py    # Клиентские эндпоинты (/api/services, /api/slots, /api/bookings)
-│   └── routes_admin.py     # Админские эндпоинты (/api/admin/schedule, confirm, cancel, block)
+│   ├── routes_admin_schedule.py # Админские эндпоинты расписания и блокировок
+│   ├── routes_admin_bookings.py # Админские эндпоинты управления заявками
+│   ├── routes_admin_catalog.py  # Админские эндпоинты каталога услуг и мастеров
+│   └── routes_admin_salon.py    # Админские эндпоинты настроек студии
 ├── ui/
 │   ├── icons.py            # Типографические бейджи статусов по tg-bot-ui
 │   ├── formatters.py       # Деревья box-drawing (├ └), форматирование цен и дат
@@ -88,7 +95,11 @@ nail-booking-bot/
 │   ├── index.html          # Разметка пошаговой записи и админ-модалок
 │   ├── styles.css          # Beauty-минимализм, адаптив, светлая/тёмная тема
 │   ├── app.js              # Клиентский движок и интеграция с Telegram WebApp
-│   ├── admin.js            # Админский модуль (расписание, каталог, мастера, аналитика)
+│   ├── admin.js            # Админский модуль навигации и расписания
+│   ├── admin_analytics.js  # Админский модуль дневной аналитики
+│   ├── admin_services.js   # Админский модуль управления каталогом услуг
+│   ├── admin_masters.js    # Админский модуль управления мастерами
+│   ├── admin_studio.js     # Админский модуль настроек студии
 │   └── admin_modals.js     # Админские модальные окна и действия над записями
 ├── alembic/                # Асинхронные миграции базы данных
 │   └── versions/           # Версионные ревизии схемы SQLite
@@ -96,8 +107,11 @@ nail-booking-bot/
 │   ├── conftest.py         # Изолированная временная БД и тестовый клиент
 │   ├── test_slots.py       # Расчёт слотов, учёт длительности, вытеснение занятых
 │   ├── test_booking.py     # Жизненный цикл заявки, дедлайны отмены
+│   ├── test_master_assignment.py # Назначение мастеров, отказы, автоназначение
 │   ├── test_concurrency.py # Конкурентная защита от двойной брони
 │   ├── test_rbac.py        # RBAC и HMAC-SHA256 валидация initData
+│   ├── test_admin_api.py   # Админские API-эндпоинты и OpenAPI-контракты
+│   ├── test_config.py      # Изолированные тесты ленивой загрузки конфигурации
 │   └── test_api_flow.py    # Полный E2E-сценарий API
 ├── bot.py                  # Точка входа (FastAPI + aiogram polling)
 ├── launcher.py             # Интерактивный терминальный лаунчер студии

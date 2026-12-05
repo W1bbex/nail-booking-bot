@@ -91,3 +91,55 @@ async def test_full_client_and_admin_api_flow(client: AsyncClient):
     )
     assert res_block.status_code == 200
     assert res_block.json()["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_any_master_booking_flow(client: AsyncClient):
+    target_date = (date.today() + timedelta(days=7)).strftime("%Y-%m-%d")
+    res_slots = await client.get(f"/api/slots?master_id=0&service_id=2&date={target_date}")
+    assert res_slots.status_code == 200
+    slots = res_slots.json()
+    assert len(slots) > 0
+
+    res_book = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": 0,
+            "service_id": 2,
+            "date": target_date,
+            "start_time": slots[0]["start_time"],
+            "client_name": "Клиент Любой",
+            "client_phone": "+79991230000",
+        },
+        headers={"X-Dev-User-Id": "999000101"},
+    )
+    assert res_book.status_code == 200
+    data = res_book.json()
+    assert data["success"] is True
+    assert data["master"] is not None
+    assert data["master"]["full_name"]
+
+
+@pytest.mark.asyncio
+async def test_client_create_booking_api_returns_master_without_missing_greenlet(client: AsyncClient):
+    target_date = (date.today() + timedelta(days=8)).strftime("%Y-%m-%d")
+    res_book = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": 1,
+            "service_id": 2,
+            "date": target_date,
+            "start_time": "15:00",
+            "client_name": "Тестовый Клиент",
+            "client_phone": "+79995554433",
+            "comment": "Пожелания без ошибок",
+        },
+        headers={"X-Dev-User-Id": "999000202"},
+    )
+    assert res_book.status_code == 200
+    data = res_book.json()
+    assert data["success"] is True
+    assert data["booking_id"] is not None
+    assert data["master"] is not None
+    assert data["master"]["id"] == 1
+    assert data["master"]["full_name"] != ""

@@ -954,3 +954,60 @@ async def test_remaining_status_transitions_enqueue_outbox_and_deliver_via_outbo
         assert r.next_attempt_at is None
 
 
+@pytest.mark.asyncio
+async def test_client_booking_receipt_and_admin_cancellation_notifications(
+    client,
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from datetime import date
+    from unittest.mock import MagicMock
+
+    import api.routes_client as routes_client
+    from ui.dashboards import contact_dashboard
+    from ui.keyboards import client_my_bookings_keyboard
+
+    mock_bot = MagicMock()
+    mock_bot.send_message = AsyncMock()
+    monkeypatch.setattr(routes_client, "telegram_bot_instance", mock_bot)
+
+    target_date = (date.today() + timedelta(days=4)).strftime("%Y-%m-%d")
+
+    res = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": 1,
+            "service_id": 2,
+            "date": target_date,
+            "start_time": "14:00",
+            "client_name": "Елена",
+            "client_phone": "+79993332211",
+        },
+        headers={"X-Dev-User-Id": "999000101"},
+    )
+    assert res.status_code == 200
+    booking_id = res.json()["booking_id"]
+
+    call_chat_ids = [call.kwargs.get("chat_id") for call in mock_bot.send_message.call_args_list]
+    assert 999000101 in call_chat_ids, "Client must receive confirmation message in Telegram"
+
+    booking_obj = await db_session.get(Booking, booking_id)
+    kb = client_my_bookings_keyboard([booking_obj])
+    buttons = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+    assert f"client_cancel:{booking_id}" in buttons, "Active booking must have cancel button in client keyboard"
+
+    mock_bot.send_message.reset_mock()
+    res_cancel = await client.post(
+        f"/api/bookings/{booking_id}/cancel",
+        headers={"X-Dev-User-Id": "999000101"},
+    )
+    assert res_cancel.status_code == 200
+
+    cancel_calls = [call.kwargs.get("chat_id") for call in mock_bot.send_message.call_args_list]
+    assert any(admin_id in cancel_calls for admin_id in routes_client.settings.admin_telegram_ids), "Admins must be alerted of client cancellation"
+
+    contacts = contact_dashboard()
+    assert "@nail_atelier_admin" not in contacts
+    assert "3 минуты от метро" not in contacts
+
+

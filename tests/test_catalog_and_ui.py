@@ -98,12 +98,12 @@ async def test_admin_services_crud(client: AsyncClient):
 async def test_admin_salon_settings_update(client: AsyncClient, tmp_path, monkeypatch):
     import json
 
-    from core import catalog_service
+    from core import config
     from core.config import settings
 
     cfg_path = tmp_path / "config.json"
     cfg_path.write_text(json.dumps({"salon": dict(settings.salon)}, ensure_ascii=False), encoding="utf-8")
-    monkeypatch.setattr(catalog_service, "CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(config, "CONFIG_PATH", cfg_path)
     monkeypatch.setattr(settings, "salon", dict(settings.salon))
 
     # 1. Update salon settings
@@ -473,7 +473,17 @@ def test_miniapp_toggle_service_active_preserves_admin_date_and_client_inputs():
 
     miniapp_dir = Path(__file__).resolve().parents[1] / "miniapp"
     app_js = (miniapp_dir / "app.js").read_text(encoding="utf-8")
-    admin_js = (miniapp_dir / "admin.js").read_text(encoding="utf-8")
+    admin_modules_js = "\n".join(
+        (miniapp_dir / name).read_text(encoding="utf-8")
+        for name in (
+            "admin.js",
+            "admin_analytics.js",
+            "admin_services.js",
+            "admin_masters.js",
+            "admin_studio.js",
+            "admin_modals.js",
+        )
+    )
 
     # Strip DOMContentLoaded auto-init from app.js
     app_core = app_js.split("// Start application on DOM content loaded", 1)[0]
@@ -511,7 +521,7 @@ globalThis.fetch = async (url) => {{
   throw new Error("Unexpected fetch: " + url);
 }};
 {app_core}
-{admin_js}
+{admin_modules_js}
 (async () => {{
   app.state.admin.date = "2026-12-20";
   await app.toggleServiceActive(1);
@@ -539,4 +549,119 @@ globalThis.fetch = async (url) => {{
     assert payload["servicesCount"] == 1
     assert "/api/salon" not in payload["fetchedPaths"]
     assert "/api/me" not in payload["fetchedPaths"]
+
+
+def test_miniapp_scripts_expose_all_html_handlers():
+    import json
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("Node.js runtime not installed")
+
+    miniapp_dir = Path(__file__).resolve().parents[1] / "miniapp"
+    html = (miniapp_dir / "index.html").read_text(encoding="utf-8")
+
+    local_scripts = [
+        src.split("?", 1)[0]
+        for src in re.findall(r'<script\s+src="([^"]+)"', html)
+        if not src.startswith("http")
+    ]
+    assert "admin_services.js" in local_scripts
+    assert "admin_masters.js" in local_scripts
+    assert "admin_analytics.js" in local_scripts
+    assert "admin_studio.js" in local_scripts
+
+    script_bodies = []
+    for rel_src in local_scripts:
+        script_path = miniapp_dir / rel_src
+        assert script_path.is_file(), f"Missing script referenced in index.html: {rel_src}"
+        body = script_path.read_text(encoding="utf-8")
+        if rel_src == "app.js":
+            body = body.split("// Start application on DOM content loaded", 1)[0]
+        script_bodies.append(body)
+
+    referenced_methods = sorted(set(re.findall(r"\bapp\.([A-Za-z_][A-Za-z0-9_]*)\(", html)))
+    assert len(referenced_methods) >= 15
+
+    joined = "\n".join(script_bodies)
+    harness = f"""
+globalThis.window = {{
+  location: {{ pathname: "/miniapp/", search: "", hash: "" }},
+  addEventListener() {{}},
+  Telegram: {{ WebApp: {{ ready() {{}}, expand() {{}}, initData: "" }} }},
+}};
+globalThis.document = {{
+  getElementById() {{ return null; }},
+  querySelectorAll() {{ return []; }},
+  addEventListener() {{}},
+}};
+{joined}
+const required = {json.dumps(referenced_methods)};
+const missing = required.filter((name) => typeof app[name] !== "function");
+console.log(JSON.stringify({{ missing }}));
+"""
+    res = subprocess.run(
+        [node_bin, "-"],
+        input=harness,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout.strip()) == {"missing": []}
+
+
+@pytest.mark.asyncio
+async def test_admin_booking_cmd_with_botname_suffix(db_session, monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    from handlers.admin import handle_booking_id_cmd
+
+    @asynccontextmanager
+    async def mock_get_session():
+        yield db_session
+
+    monkeypatch.setattr("handlers.admin.get_session", mock_get_session)
+
+    msg = MagicMock()
+    msg.text = "/booking_999@salon_booking_bot"
+    msg.from_user.id = 5568814893
+    msg.answer = AsyncMock()
+
+    await handle_booking_id_cmd(msg)
+    msg.answer.assert_called_once()
+    assert "999 не найдена" in msg.answer.call_args[0][0]
+
+
+@pytest.mark.asyncio
+async def test_bind_master_by_telegram_refuses_hijack_of_already_bound_master(db_session):
+    from sqlalchemy import select
+
+    from core.catalog_service import bind_master_by_telegram
+    from core.models import Master, User
+
+    master = Master(
+        full_name="Анна Смирнова",
+        specialization="Маникюр",
+        experience_years=3,
+        telegram_username="@anna_master",
+        telegram_id=111222333,
+        is_active=True,
+    )
+    db_session.add(master)
+    await db_session.commit()
+
+    hijacked = await bind_master_by_telegram(db_session, telegram_id=999000111, username="anna_master")
+    assert hijacked is None
+
+    await db_session.refresh(master)
+    assert master.telegram_id == 111222333
+
+    user_res = await db_session.execute(select(User).where(User.telegram_id == 999000111))
+    assert user_res.scalar_one_or_none() is None
 

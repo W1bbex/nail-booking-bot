@@ -114,3 +114,22 @@ async def test_client_cannot_cancel_foreign_booking(db_session: AsyncSession):
             actor_telegram_id=999000102,
             is_admin_action=False,
         )
+
+
+@pytest.mark.asyncio
+async def test_master_role_not_overwritten_by_get_current_user(db_session: AsyncSession):
+    from core.models import User
+    from core.security import get_current_user
+
+    master_tg_id = 777000333
+    master_user = User(
+        telegram_id=master_tg_id,
+        full_name="Мастер Анна",
+        role="master",
+    )
+    db_session.add(master_user)
+    await db_session.commit()
+
+    user = await get_current_user(x_dev_user_id=str(master_tg_id), db=db_session)
+    assert user.role == "master"
+    assert user.telegram_id == master_tg_id

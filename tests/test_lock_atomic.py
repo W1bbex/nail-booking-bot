@@ -76,3 +76,10 @@ def test_lock_stale_pid_concurrent_acquire_only_one_wins(tmp_path: Path):
     finally:
         for lock_obj in locks:
             lock_obj.release()
+
+
+def test_single_instance_lock_pid_check():
+    current_pid = os.getpid()
+    assert SingleInstanceLock._is_pid_running(current_pid) is True
+    assert SingleInstanceLock._is_pid_running(0) is False
+    assert SingleInstanceLock._is_pid_running(-1) is False

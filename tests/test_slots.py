@@ -5,7 +5,7 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.booking_service import create_booking
-from core.catalog_service import _get_masters_sorted_by_daily_load, block_time_interval
+from core.schedule_service import block_time_interval, get_masters_sorted_by_daily_load
 from core.config import get_salon_now, settings
 from core.models import Master
 from core.slot_service import get_available_slots
@@ -216,7 +216,7 @@ async def test_any_master_slots_bounded_queries_and_matches_per_master(db_sessio
     assert len(queries_with_none) <= 6, f"Expected <= 6 queries, got {len(queries_with_none)}: {queries_with_none}"
 
     # Build expected result via individual per-master calculations in load-priority order
-    ordered_masters = await _get_masters_sorted_by_daily_load(db_session, target_date)
+    ordered_masters = await get_masters_sorted_by_daily_load(db_session, target_date)
     assert [m.id for m in ordered_masters] == [3, 4, 5, 2, 1]
 
     expected_map: dict[str, dict] = {}
@@ -289,3 +289,34 @@ async def test_any_master_validates_step_and_horizon_before_master_queries(db_se
         assert len(executed_sql) == 1
     finally:
         event.remove(sync_engine, "before_cursor_execute", _count_queries)
+
+
+@pytest.mark.asyncio
+async def test_slots_for_past_date_returns_empty(db_session: AsyncSession):
+    yesterday = date.today() - timedelta(days=1)
+    slots = await get_available_slots(
+        session=db_session,
+        master_id=1,
+        service_id=2,
+        target_date=yesterday,
+    )
+    assert slots == [], "Slots for past dates must be strictly empty"
+
+
+@pytest.mark.asyncio
+async def test_slot_offered_with_45_minute_step_can_be_booked(db_session: AsyncSession, monkeypatch):
+    monkeypatch.setattr(settings, "booking", {**settings.booking, "slot_step_minutes": 45})
+    day = get_salon_now().date() + timedelta(days=3)
+    slots = await get_available_slots(db_session, 1, 1, day)
+    assert "11:30" in [slot["start_time"] for slot in slots]
+    booking = await create_booking(
+        session=db_session,
+        client_telegram_id=441122,
+        client_name="Client",
+        client_phone="+79990000000",
+        master_id=1,
+        service_id=1,
+        booking_date=day,
+        start_time=time(11, 30),
+    )
+    assert booking.start_time == time(11, 30)
