@@ -1,10 +1,13 @@
 from datetime import date, datetime, time, timedelta
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.booking_service import create_booking
-from core.catalog_service import block_time_interval
+from core.catalog_service import _get_masters_sorted_by_daily_load, block_time_interval
+from core.config import get_salon_now, settings
+from core.models import Master
 from core.slot_service import get_available_slots
 
 
@@ -109,3 +112,180 @@ async def test_blocked_interval_excludes_slots(db_session: AsyncSession):
     assert "13:00" not in start_times  # blocked
     assert "13:30" not in start_times  # blocked
     assert "14:00" in start_times  # 14:00-14:30 free
+
+
+@pytest.mark.asyncio
+async def test_any_master_slots_bounded_queries_and_matches_per_master(db_session: AsyncSession):
+    # Add 3 active masters (5 active total) plus 1 inactive master that must be ignored
+    extra_masters = [
+        Master(id=3, full_name="Мария Лебедева", specialization="Мастер", experience_years=2, is_active=True),
+        Master(id=4, full_name="Елена Новикова", specialization="Мастер", experience_years=4, is_active=True),
+        Master(id=5, full_name="Ольга Соколова", specialization="Топ-мастер", experience_years=6, is_active=True),
+        Master(id=6, full_name="Архивный Мастер", specialization="Мастер", experience_years=1, is_active=False),
+    ]
+    db_session.add_all(extra_masters)
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=3)
+    now_override = datetime.combine(target_date - timedelta(days=1), time(10, 0))
+
+    # Master 1: 2 bookings (highest daily load)
+    await create_booking(
+        session=db_session,
+        client_telegram_id=999000101,
+        client_name="Дарья",
+        client_phone="+79991112233",
+        master_id=1,
+        service_id=3,  # 60 min
+        booking_date=target_date,
+        start_time=time(11, 0),
+    )
+    await create_booking(
+        session=db_session,
+        client_telegram_id=999000101,
+        client_name="Дарья",
+        client_phone="+79991112233",
+        master_id=1,
+        service_id=3,
+        booking_date=target_date,
+        start_time=time(14, 0),
+    )
+    # Master 2: 1 booking (different client to avoid same-client overlap guard)
+    await create_booking(
+        session=db_session,
+        client_telegram_id=999000202,
+        client_name="Алина",
+        client_phone="+79992223344",
+        master_id=2,
+        service_id=3,
+        booking_date=target_date,
+        start_time=time(11, 0),
+    )
+    # Masters 3, 4, 5 have 0 bookings; block 10:00-10:30 for Master 3 so Master 4 upgrades 10:00,
+    # and block 11:00-12:00 for Masters 3, 4, 5 so 11:00 is unavailable for ALL masters.
+    await block_time_interval(
+        session=db_session,
+        master_id=3,
+        block_date=target_date,
+        start_time=time(10, 0),
+        end_time=time(10, 30),
+        reason="Утренний перерыв",
+    )
+    for mid in (3, 4, 5):
+        await block_time_interval(
+            session=db_session,
+            master_id=mid,
+            block_date=target_date,
+            start_time=time(11, 0),
+            end_time=time(12, 0),
+            reason="Обучение",
+        )
+
+    sync_engine = getattr(db_session.get_bind(), "sync_engine", db_session.get_bind())
+    executed_sql: list[str] = []
+
+    def _count_queries(_conn, _cursor, statement, _parameters, _context, _executemany):
+        executed_sql.append(statement)
+
+    event.listen(sync_engine, "before_cursor_execute", _count_queries)
+    try:
+        any_slots_with_unavail = await get_available_slots(
+            session=db_session,
+            master_id=0,
+            service_id=3,  # 60 min
+            target_date=target_date,
+            now_override=now_override,
+            include_unavailable=True,
+        )
+        queries_with_zero = list(executed_sql)
+        executed_sql.clear()
+
+        any_slots_avail_only = await get_available_slots(
+            session=db_session,
+            master_id=None,
+            service_id=3,
+            target_date=target_date,
+            now_override=now_override,
+            include_unavailable=False,
+        )
+        queries_with_none = list(executed_sql)
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", _count_queries)
+
+    assert len(queries_with_zero) <= 6, f"Expected <= 6 queries, got {len(queries_with_zero)}: {queries_with_zero}"
+    assert len(queries_with_none) <= 6, f"Expected <= 6 queries, got {len(queries_with_none)}: {queries_with_none}"
+
+    # Build expected result via individual per-master calculations in load-priority order
+    ordered_masters = await _get_masters_sorted_by_daily_load(db_session, target_date)
+    assert [m.id for m in ordered_masters] == [3, 4, 5, 2, 1]
+
+    expected_map: dict[str, dict] = {}
+    for m in ordered_masters:
+        per_master = await get_available_slots(
+            session=db_session,
+            master_id=m.id,
+            service_id=3,
+            target_date=target_date,
+            now_override=now_override,
+            include_unavailable=True,
+        )
+        for s in per_master:
+            st = s["start_time"]
+            is_avail = s.get("available", True)
+            if st not in expected_map:
+                entry = dict(s)
+                entry["master_id"] = m.id if is_avail else 0
+                entry["master_name"] = m.full_name if is_avail else ""
+                expected_map[st] = entry
+            elif is_avail and not expected_map[st].get("available", True):
+                entry = dict(s)
+                entry["master_id"] = m.id
+                entry["master_name"] = m.full_name
+                expected_map[st] = entry
+
+    expected_all = [expected_map[k] for k in sorted(expected_map.keys())]
+    assert any_slots_with_unavail == expected_all
+    assert any_slots_avail_only == [s for s in expected_all if s["available"]]
+
+    by_time = {s["start_time"]: s for s in any_slots_with_unavail}
+    # 10:00 is blocked for Master 3 (least loaded), so Master 4 upgrades it to available
+    assert by_time["10:00"]["available"] is True
+    assert by_time["10:00"]["master_id"] == 4
+    # 11:00 is unavailable across all 5 active masters
+    assert by_time["11:00"]["available"] is False
+    assert by_time["11:00"]["master_id"] == 0
+    assert by_time["11:00"]["master_name"] == ""
+    assert "11:00" not in {s["start_time"] for s in any_slots_avail_only}
+    # 16:00 is free for everyone -> assigned to least-loaded Master 3
+    assert by_time["16:00"]["available"] is True
+    assert by_time["16:00"]["master_id"] == 3
+
+
+@pytest.mark.asyncio
+async def test_any_master_validates_step_and_horizon_before_master_queries(db_session: AsyncSession, monkeypatch):
+    sync_engine = getattr(db_session.get_bind(), "sync_engine", db_session.get_bind())
+    executed_sql: list[str] = []
+
+    def _count_queries(_conn, _cursor, statement, _parameters, _context, _executemany):
+        executed_sql.append(statement)
+
+    beyond_horizon = get_salon_now().date() + timedelta(days=int(settings.booking.get("horizon_days", 14)) + 5)
+
+    event.listen(sync_engine, "before_cursor_execute", _count_queries)
+    try:
+        slots = await get_available_slots(db_session, master_id=0, service_id=1, target_date=beyond_horizon)
+        assert slots == []
+        assert len(executed_sql) == 1
+
+        executed_sql.clear()
+        monkeypatch.setattr(settings, "booking", {**settings.booking, "slot_step_minutes": 0})
+        with pytest.raises(ValueError, match="slot_step_minutes"):
+            await get_available_slots(
+                db_session,
+                master_id=0,
+                service_id=1,
+                target_date=get_salon_now().date() + timedelta(days=1),
+            )
+        assert len(executed_sql) == 1
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", _count_queries)
