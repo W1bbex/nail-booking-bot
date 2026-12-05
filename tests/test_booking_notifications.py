@@ -13,8 +13,8 @@ from handlers import master as handler
 from notifiers.booking_notifier import (
     notify_booking_created,
     notify_manual_booking_created,
-    sync_booking_messages,
 )
+from notifiers.telegram_transport import sync_booking_messages
 
 
 @pytest.mark.asyncio
@@ -266,7 +266,8 @@ async def test_outbox_permanent_error_fails_fast_and_skips_delivered_chats(db_se
     from datetime import datetime, timezone
 
     from core.config import settings
-    from notifiers.booking_notifier import enqueue_notification, process_notification_outbox
+    from notifiers.outbox_store import enqueue_notification
+    from notifiers.outbox_worker import process_notification_outbox
 
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001, 9002])
     booking = await create_booking(
@@ -325,7 +326,8 @@ async def test_outbox_permanent_error_fails_fast_and_skips_delivered_chats(db_se
 @pytest.mark.asyncio
 async def test_outbox_updates_oldest_specific_entry_not_newest(db_session, monkeypatch):
     from core.config import settings
-    from notifiers.booking_notifier import enqueue_notification, process_notification_outbox
+    from notifiers.outbox_store import enqueue_notification
+    from notifiers.outbox_worker import process_notification_outbox
 
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
     booking = await create_booking(
@@ -448,7 +450,7 @@ async def test_admin_transitions_enqueue_outbox_atomically_and_retry_on_tg_failu
     from core.config import settings
     from core.models import NotificationOutbox
     from handlers import admin as admin_handler
-    from notifiers.booking_notifier import process_notification_outbox
+    from notifiers.outbox_worker import process_notification_outbox
 
     @asynccontextmanager
     async def session_ctx():
@@ -608,7 +610,7 @@ async def test_manual_booking_api_records_actor_admin_id_for_outbox_retry(
     from api.app import app
     from core.config import settings
     from core.models import NotificationOutbox
-    from notifiers.booking_notifier import process_notification_outbox
+    from notifiers.outbox_worker import process_notification_outbox
 
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893, 9002])
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
@@ -683,11 +685,9 @@ async def test_outbox_atomic_lease_prevents_double_send_and_recovers_expired_pro
 
     from core.config import settings
     from core.models import NotificationOutbox
-    from notifiers.booking_notifier import (
-        claim_outbox_entry,
-        notify_booking_created,
-        process_notification_outbox,
-    )
+    from notifiers.booking_notifier import notify_booking_created
+    from notifiers.outbox_store import claim_outbox_entry
+    from notifiers.outbox_worker import process_notification_outbox
 
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
@@ -763,7 +763,7 @@ async def test_expired_bookings_enqueue_outbox_atomically_and_retry_via_outbox(
     from core.booking_service import process_expired_bookings
     from core.config import settings
     from core.models import NotificationOutbox
-    from notifiers.booking_notifier import process_notification_outbox
+    from notifiers.outbox_worker import process_notification_outbox
 
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
@@ -862,8 +862,8 @@ async def test_remaining_status_transitions_enqueue_outbox_and_deliver_via_outbo
         notify_client_accepted_any_master,
         notify_master_claimed,
         notify_master_declined,
-        process_notification_outbox,
     )
+    from notifiers.outbox_worker import process_notification_outbox
 
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())

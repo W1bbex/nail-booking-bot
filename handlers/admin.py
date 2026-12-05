@@ -31,8 +31,8 @@ from notifiers.booking_notifier import (
     notify_booking_completed,
     notify_booking_confirmed,
     notify_booking_reassigned,
-    sync_booking_messages,
 )
+from notifiers.telegram_transport import sync_booking_messages
 from ui.dashboards import (
     admin_booking_card,
     admin_schedule_dashboard,

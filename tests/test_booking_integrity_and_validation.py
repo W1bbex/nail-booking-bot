@@ -18,7 +18,7 @@ from core.config import settings
 from core.database import _run_alembic_upgrade, get_db
 from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.models import Booking, Master, NotificationOutbox
-from notifiers.booking_notifier import process_notification_outbox
+from notifiers.outbox_worker import process_notification_outbox
 
 
 @pytest.mark.asyncio

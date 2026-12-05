@@ -61,7 +61,7 @@ async def booking_watchdog_loop(bot: Bot | None, stop_event: asyncio.Event) -> N
     logger.info("Starting booking watchdog background task (interval=30s)...")
     from core.booking_service import process_expired_bookings
     from core.database import get_session
-    from notifiers.booking_notifier import process_notification_outbox
+    from notifiers.outbox_worker import process_notification_outbox
     while not stop_event.is_set():
         try:
             async with get_session() as session:
