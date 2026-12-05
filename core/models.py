@@ -257,3 +257,74 @@ for _idx, _ddl_sql in enumerate(SQLITE_BOOKING_OVERLAP_TRIGGERS):
     )
 
 
+SQLITE_CROSS_TABLE_OVERLAP_TRIGGERS = (
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_bookings_no_blocked_overlap_insert
+    BEFORE INSERT ON bookings
+    WHEN NEW.status IN ('pending', 'confirmed', 'awaiting_client_choice')
+    BEGIN
+        SELECT RAISE(ABORT, 'BOOKING_BLOCKED_INTERVAL_OVERLAP')
+        WHERE EXISTS (
+            SELECT 1 FROM blocked_intervals
+            WHERE master_id = NEW.master_id
+              AND booking_date = NEW.booking_date
+              AND start_time < NEW.end_time
+              AND end_time > NEW.start_time
+        );
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_bookings_no_blocked_overlap_update
+    BEFORE UPDATE OF master_id, booking_date, start_time, end_time, status ON bookings
+    WHEN NEW.status IN ('pending', 'confirmed', 'awaiting_client_choice')
+    BEGIN
+        SELECT RAISE(ABORT, 'BOOKING_BLOCKED_INTERVAL_OVERLAP')
+        WHERE EXISTS (
+            SELECT 1 FROM blocked_intervals
+            WHERE master_id = NEW.master_id
+              AND booking_date = NEW.booking_date
+              AND start_time < NEW.end_time
+              AND end_time > NEW.start_time
+        );
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_blocked_no_booking_overlap_insert
+    BEFORE INSERT ON blocked_intervals
+    BEGIN
+        SELECT RAISE(ABORT, 'BLOCKED_INTERVAL_BOOKING_OVERLAP')
+        WHERE EXISTS (
+            SELECT 1 FROM bookings
+            WHERE master_id = NEW.master_id
+              AND booking_date = NEW.booking_date
+              AND status IN ('pending', 'confirmed', 'awaiting_client_choice')
+              AND start_time < NEW.end_time
+              AND end_time > NEW.start_time
+        );
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_blocked_no_booking_overlap_update
+    BEFORE UPDATE OF master_id, booking_date, start_time, end_time ON blocked_intervals
+    BEGIN
+        SELECT RAISE(ABORT, 'BLOCKED_INTERVAL_BOOKING_OVERLAP')
+        WHERE EXISTS (
+            SELECT 1 FROM bookings
+            WHERE master_id = NEW.master_id
+              AND booking_date = NEW.booking_date
+              AND status IN ('pending', 'confirmed', 'awaiting_client_choice')
+              AND start_time < NEW.end_time
+              AND end_time > NEW.start_time
+        );
+    END;
+    """,
+)
+
+for _ddl_sql in SQLITE_CROSS_TABLE_OVERLAP_TRIGGERS:
+    event.listen(
+        Base.metadata,
+        "after_create",
+        DDL(_ddl_sql).execute_if(dialect="sqlite"),
+    )
+
+
