@@ -9,7 +9,7 @@ from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefaul
 import api.routes_client as api_client
 from api.app import app
 from core.backup import database_backup_loop
-from core.config import settings
+from core.config import init_config, settings
 from core.database import close_db
 from core.lock import SingleInstanceLock
 from core.logger import setup_logger
@@ -77,6 +77,8 @@ async def booking_watchdog_loop(bot: Bot | None, stop_event: asyncio.Event) -> N
 
 
 async def main() -> None:
+    init_config()
+
     # 1. Single Instance Check
     if not lock.acquire():
         logger.error("Another instance of nail-booking-bot is already running. Exiting.")

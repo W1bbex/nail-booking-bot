@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -10,20 +11,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
-from core.logger import setup_logger
-
-logger = setup_logger("config")
+logger = logging.getLogger("nail_studio.config")
 
 BASE_DIR = Path(os.environ.get("NAIL_BASE_DIR") or Path(__file__).resolve().parent.parent).resolve()
 ENV_PATH = BASE_DIR / ".env"
 DATA_DIR = BASE_DIR / "data"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "studio.db"
-
-# Load environment variables without shell-style interpolation
-load_dotenv(dotenv_path=ENV_PATH, interpolate=False)
-
 BUNDLED_CONFIG_PATH = BASE_DIR / "config.json"
+
+_env_loaded = False
 
 
 def resolve_config_path(base_dir: Path = BASE_DIR, override: str | None = None) -> Path:
@@ -32,6 +28,23 @@ def resolve_config_path(base_dir: Path = BASE_DIR, override: str | None = None) 
         return base_dir / "config.json"
     candidate = Path(raw)
     return candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+
+
+CONFIG_PATH = resolve_config_path(BASE_DIR)
+
+
+def ensure_env_loaded(*, force: bool = False) -> None:
+    """Load environment variables from .env once without shell-style interpolation."""
+    global _env_loaded
+    if _env_loaded and not force:
+        return
+    load_dotenv(dotenv_path=ENV_PATH, interpolate=False)
+    _env_loaded = True
+
+
+def ensure_runtime_dirs() -> None:
+    """Create runtime data directory on demand."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def ensure_persisted_config(config_path: Path, seed_path: Path = BUNDLED_CONFIG_PATH) -> Path:
@@ -52,9 +65,6 @@ def ensure_persisted_config(config_path: Path, seed_path: Path = BUNDLED_CONFIG_
     return config_path
 
 
-CONFIG_PATH = ensure_persisted_config(resolve_config_path(BASE_DIR), BUNDLED_CONFIG_PATH)
-
-
 def get_salon_timezone(name: str) -> ZoneInfo:
     if not isinstance(name, str) or not name.strip():
         raise ValueError("Часовой пояс студии должен быть непустым именем IANA")
@@ -72,17 +82,53 @@ def get_salon_now() -> datetime:
 
 
 class Settings:
-    def __init__(self) -> None:
+    def __init__(self, config_path: Path | None = None, *, lazy: bool = False) -> None:
+        self._loaded: bool = False
+        self._explicit_config_path: Path | None = config_path
+        if not lazy:
+            self.load(config_path=config_path)
+
+    def ensure_loaded(self) -> "Settings":
+        if not self._loaded:
+            init_config(config_path=self._explicit_config_path)
+        return self
+
+    def reload(self, config_path: Path | None = None) -> "Settings":
+        return init_config(config_path=config_path)
+
+    def reset(self) -> None:
+        for key in list(self.__dict__):
+            if key not in ("_loaded", "_explicit_config_path"):
+                del self.__dict__[key]
+        self._loaded = False
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if not self._loaded:
+            self.ensure_loaded()
+            if name in self.__dict__:
+                return self.__dict__[name]
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+
+    def load(self, config_path: Path | None = None) -> "Settings":
+        from core.logger import setup_logger
+
+        setup_logger("config")
+        ensure_env_loaded()
+
         # Tier 1: Secrets from environment
         self.bot_token: str = os.getenv("BOT_TOKEN", "").strip()
 
+        target_path = config_path or self._explicit_config_path or CONFIG_PATH
+
         # Tier 2: Operational config from JSON
-        if not CONFIG_PATH.is_file():
-            logger.critical(f"Missing configuration file: {CONFIG_PATH}")
+        if not target_path.is_file():
+            logger.critical(f"Missing configuration file: {target_path}")
             sys.exit(1)
 
         try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            with open(target_path, "r", encoding="utf-8") as f:
                 raw_config: Any = json.load(f)
 
             if not isinstance(raw_config, dict):
@@ -150,11 +196,13 @@ class Settings:
                 origins_set.add(f"http://localhost:{self.port}")
             self.allowed_origins: List[str] = sorted(origins_set)
         except Exception as e:
-            logger.critical(f"Failed to load or validate configuration from {CONFIG_PATH}: {e}")
+            logger.critical(f"Failed to load or validate configuration from {target_path}: {e}")
             sys.exit(1)
 
         # Database connection URL
         self.database_url: str = f"sqlite+aiosqlite:///{DB_PATH.as_posix()}"
+        self._loaded = True
+        return self
 
     def is_admin(self, telegram_id: int | None) -> bool:
         if not telegram_id:
@@ -162,4 +210,18 @@ class Settings:
         return int(telegram_id) in self.admin_telegram_ids
 
 
-settings = Settings()
+settings: Settings = Settings(lazy=True)
+
+
+def init_config(config_path: Path | None = None) -> Settings:
+    """Explicitly prepare runtime directories, environment variables, and configuration."""
+    ensure_runtime_dirs()
+    ensure_env_loaded()
+    target_path = config_path or CONFIG_PATH
+    persisted_path = ensure_persisted_config(target_path, BUNDLED_CONFIG_PATH)
+    return settings.load(config_path=persisted_path)
+
+
+def get_settings() -> Settings:
+    """Return initialized Settings instance, loading configuration lazily on first call."""
+    return settings.ensure_loaded()
