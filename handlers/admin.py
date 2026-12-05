@@ -16,13 +16,11 @@ from core.booking_service import (
     complete_booking,
     confirm_booking,
 )
-from core.catalog_service import (
-    get_blocked_intervals,
-)
 from core.config import get_salon_now, settings
 from core.database import get_session
 from core.logger import setup_logger
 from core.models import Booking, Master
+from core.schedule_service import get_blocked_intervals
 from handlers.admin_catalog import admin_catalog_router
 from handlers.admin_manual_booking import admin_manual_booking_router
 from handlers.master import master_router

@@ -274,7 +274,7 @@ def test_launcher_and_wizard_console_input_oserror_fallback():
 @pytest.mark.asyncio
 async def test_pending_reservation_blocks_slot_in_free_masters_search(db_session):
     """Verify that a pending any-master reservation blocks its assigned slot from other queries."""
-    from core.catalog_service import get_free_active_masters
+    from core.schedule_service import get_free_active_masters
 
     target_date = get_salon_now().date() + timedelta(days=4)
     # Master 1 is assigned an any-master booking on this slot
@@ -398,7 +398,7 @@ async def test_client_accept_any_master_when_no_other_masters_free(db_session):
 async def test_all_masters_declined_releases_slot(db_session):
     """Verify that when all masters decline an any-master booking, the order is cancelled and slot freed."""
     from core.booking_service import decline_booking_by_master
-    from core.catalog_service import get_free_active_masters
+    from core.schedule_service import get_free_active_masters
 
     all_masters = (await db_session.execute(select(Master))).scalars().all()
     for m in all_masters:
@@ -464,7 +464,7 @@ async def test_expired_pending_booking_cancels_when_no_masters_free(db_session, 
 @pytest.mark.asyncio
 async def test_block_time_interval_raises_value_error_for_nonexistent_master(db_session):
     """Verify that blocking an interval for an invalid master raises a clear ValueError instead of DB error."""
-    from core.catalog_service import block_time_interval
+    from core.schedule_service import block_time_interval
 
     target_date = get_salon_now().date() + timedelta(days=4)
     with pytest.raises(ValueError, match="не найден или деактивирован"):
@@ -481,7 +481,7 @@ async def test_block_time_interval_raises_value_error_for_nonexistent_master(db_
 @pytest.mark.asyncio
 async def test_batch_block_all_masters_atomic_rollback_on_conflict(db_session):
     """Verify salon-wide interval blocking is atomic: if any master has a conflict, no intervals are committed."""
-    from core.catalog_service import block_all_masters_time_interval
+    from core.schedule_service import block_all_masters_time_interval
     from core.models import BlockedInterval
 
     # Ensure Master 1 and Master 2 are active
@@ -707,7 +707,7 @@ async def test_client_cancellation_debounce_handles_already_cancelled_gracefully
 async def test_admin_unblock_cmd_with_botname_suffix(db_session, monkeypatch):
     from contextlib import asynccontextmanager
 
-    from core.catalog_service import block_time_interval
+    from core.schedule_service import block_time_interval
     from handlers.admin_catalog import handle_unblock_id_cmd
 
     target_date = get_salon_now().date() + timedelta(days=3)

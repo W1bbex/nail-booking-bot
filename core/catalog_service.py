@@ -1,21 +1,16 @@
-import asyncio
-import json
-import os
-import tempfile
-from datetime import date, datetime, time, timezone
+from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
-from core.config import CONFIG_PATH, get_salon_now, get_salon_timezone, settings
+from core.booking_lock import booking_lock
+from core.config import settings
 from core.exceptions import EntityNotFoundError
 from core.logger import setup_logger
 from core.models import (
     ACTIVE_BOOKING_STATUSES,
-    BlockedInterval,
     Booking,
     Master,
     Service,
@@ -26,132 +21,24 @@ from core.models import (
 logger = setup_logger("catalog_service")
 
 
-def _get_booking_lock() -> asyncio.Lock:
-    from core.booking_service import _booking_lock
-    return _booking_lock
-
-
-def update_salon_settings(salon_data: Dict[str, Any]) -> Dict[str, Any]:
-    if "timezone" in salon_data:
-        get_salon_timezone(salon_data["timezone"])
-    new_salon = dict(settings.salon)
-    new_salon.update(salon_data)
-
-    # Persist to config.json atomically before mutating in-memory settings
-    tmp_path: Optional[str] = None
-    try:
-        raw_config: Dict[str, Any] = {}
-        if CONFIG_PATH.is_file():
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    raw_config = loaded
-        raw_config["salon"] = new_salon
-
-        if CONFIG_PATH.parent:
-            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=CONFIG_PATH.parent, prefix=".config_", suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(raw_config, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, CONFIG_PATH)
-        tmp_path = None
-        settings.salon.clear()
-        settings.salon.update(new_salon)
-        logger.info("Salon settings updated and persisted to config.json")
-    except Exception as e:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        logger.error(f"Failed to persist salon settings to config.json: {e}")
-        raise
-    return settings.salon
-
-
-async def _get_masters_sorted_by_daily_load(
-    session: AsyncSession,
-    target_date: date,
-    exclude_booking_id: Optional[int] = None,
-) -> List[Master]:
-    masters_res = await session.execute(
-        select(Master)
-        .where(Master.is_active.is_(True), Master.archived_at.is_(None))
-        .order_by(Master.id)
-    )
-    active_masters = list(masters_res.scalars().all())
-    if not active_masters:
-        return []
-
-    count_stmt = select(Booking.master_id, func.count(Booking.id)).where(
-        Booking.booking_date == target_date,
-        Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-    )
-    if exclude_booking_id is not None:
-        count_stmt = count_stmt.where(Booking.id != exclude_booking_id)
-
-    counts_res = await session.execute(count_stmt.group_by(Booking.master_id))
-    load_map = {row[0]: int(row[1]) for row in counts_res.fetchall()}
-    active_masters.sort(key=lambda m: (load_map.get(m.id, 0), m.id))
-    return active_masters
-
-
-async def get_free_active_masters(
-    session: AsyncSession,
-    booking_date: date,
-    start_time: time,
-    end_time: time,
-    exclude_ids: Optional[List[int]] = None,
-    exclude_booking_id: Optional[int] = None,
-) -> List[Master]:
-    exclude_set = set(exclude_ids or [])
-    all_sorted = await _get_masters_sorted_by_daily_load(
-        session, booking_date, exclude_booking_id=exclude_booking_id
-    )
-    free_masters = []
-
-    for m in all_sorted:
-        if m.id in exclude_set or not m.is_active or m.archived_at is not None:
-            continue
-
-        # Check conflicting bookings (excluding specified booking if provided)
-        conflict_stmt = select(Booking).where(
-            Booking.master_id == m.id,
-            Booking.booking_date == booking_date,
-            Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-            Booking.start_time < end_time,
-            Booking.end_time > start_time,
-        )
-        if exclude_booking_id is not None:
-            conflict_stmt = conflict_stmt.where(Booking.id != exclude_booking_id)
-
-        conflict = (await session.execute(conflict_stmt)).scalars().first()
-        if conflict:
-            continue
-
-        # Check blocked intervals
-        blocked = (await session.execute(
-            select(BlockedInterval).where(
-                BlockedInterval.master_id == m.id,
-                BlockedInterval.booking_date == booking_date,
-                BlockedInterval.start_time < end_time,
-                BlockedInterval.end_time > start_time,
-            )
-        )).scalars().first()
-        if blocked:
-            continue
-
-        free_masters.append(m)
-
-    return free_masters
-
-
 async def get_all_masters(session: AsyncSession, include_inactive: bool = True) -> List[Master]:
     stmt = select(Master).where(Master.archived_at.is_(None)).order_by(Master.id)
     if not include_inactive:
         stmt = stmt.where(Master.is_active.is_(True))
     res = await session.execute(stmt)
     return list(res.scalars().all())
+
+
+async def get_master_by_telegram_id(session: AsyncSession, telegram_id: int) -> Optional[Master]:
+    res = await session.execute(
+        select(Master)
+        .where(
+            Master.telegram_id == telegram_id,
+            Master.archived_at.is_(None),
+        )
+        .order_by(Master.id.desc())
+    )
+    return res.scalars().first()
 
 
 async def create_master(
@@ -256,7 +143,7 @@ async def delete_master(
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Удаление мастера доступно только администраторам")
 
-    async with _get_booking_lock():
+    async with booking_lock:
         res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
         master = res.scalar_one_or_none()
         if not master:
@@ -282,8 +169,14 @@ async def delete_master(
         return master
 
 
-async def get_all_services(session: AsyncSession, include_inactive: bool = True) -> List[Service]:
-    stmt = select(Service).where(Service.archived_at.is_(None)).order_by(Service.category, Service.name)
+async def get_all_services(
+    session: AsyncSession,
+    include_inactive: bool = True,
+    *,
+    order_by_price: bool = False,
+) -> List[Service]:
+    order_col = Service.price if order_by_price else Service.name
+    stmt = select(Service).where(Service.archived_at.is_(None)).order_by(Service.category, order_col)
     if not include_inactive:
         stmt = stmt.where(Service.is_active.is_(True))
     res = await session.execute(stmt)
@@ -389,7 +282,7 @@ async def delete_service(
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Удаление услуги доступно только администраторам")
 
-    async with _get_booking_lock():
+    async with booking_lock:
         res = await session.execute(select(Service).where(Service.id == service_id, Service.archived_at.is_(None)))
         service = res.scalar_one_or_none()
         if not service:
@@ -508,203 +401,3 @@ async def bind_master_by_telegram(
     await session.refresh(master)
     logger.info(f"Master #{master.id} '{master.full_name}' successfully bound to telegram_id {telegram_id} (@{clean_name})")
     return master
-
-
-async def block_time_interval(
-    session: AsyncSession,
-    master_id: int,
-    block_date: date,
-    start_time: time,
-    end_time: time,
-    reason: Optional[str] = "Технический перерыв",
-    admin_telegram_id: Optional[int] = None,
-    now_override: Optional[datetime] = None,
-) -> BlockedInterval:
-    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Блокировка времени доступна только администраторам")
-
-    if start_time >= end_time:
-        raise ValueError("Время начала блокировки должно быть раньше времени окончания")
-
-    now_dt = now_override or get_salon_now()
-    if block_date < now_dt.date():
-        raise ValueError("Нельзя установить перерыв на прошедшую дату")
-    if block_date == now_dt.date() and end_time <= now_dt.time():
-        raise ValueError("Нельзя установить перерыв в прошедшем времени")
-
-    async with _get_booking_lock():
-        master = (await session.execute(
-            select(Master).where(Master.id == master_id, Master.archived_at.is_(None))
-        )).scalar_one_or_none()
-        if not master:
-            raise EntityNotFoundError(f"Мастер #{master_id} не найден или деактивирован")
-
-        # Check duplicate / overlapping blocked interval for the same master
-        existing_block = (await session.execute(
-            select(BlockedInterval).where(
-                BlockedInterval.master_id == master_id,
-                BlockedInterval.booking_date == block_date,
-                BlockedInterval.start_time < end_time,
-                BlockedInterval.end_time > start_time,
-            )
-        )).scalars().first()
-
-        if existing_block:
-            raise ValueError(
-                f"У мастера уже установлен перерыв на это время "
-                f"({existing_block.start_time.strftime('%H:%M')} — {existing_block.end_time.strftime('%H:%M')})"
-            )
-
-        # Check conflicting active (pending or confirmed) bookings
-        conflict = (await session.execute(
-            select(Booking).where(
-                Booking.master_id == master_id,
-                Booking.booking_date == block_date,
-                Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-                Booking.start_time < end_time,
-                Booking.end_time > start_time,
-            )
-        )).scalars().first()
-
-        if conflict:
-            raise ValueError(
-                f"Невозможно заблокировать интервал: на это время уже есть активная запись #{conflict.id} "
-                f"({conflict.client_name})"
-            )
-
-        interval = BlockedInterval(
-            master_id=master_id,
-            booking_date=block_date,
-            start_time=start_time,
-            end_time=end_time,
-            reason=reason,
-        )
-        session.add(interval)
-        await session.commit()
-        await session.refresh(interval)
-        logger.info(f"Blocked interval created for master {master_id} on {block_date}: {start_time}-{end_time}")
-        return interval
-
-
-async def block_all_masters_time_interval(
-    session: AsyncSession,
-    block_date: date,
-    start_time: time,
-    end_time: time,
-    reason: Optional[str] = "Технический перерыв",
-    admin_telegram_id: Optional[int] = None,
-    now_override: Optional[datetime] = None,
-) -> List[BlockedInterval]:
-    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Блокировка времени доступна только администраторам")
-
-    if start_time >= end_time:
-        raise ValueError("Время начала блокировки должно быть раньше времени окончания")
-
-    now_dt = now_override or get_salon_now()
-    if block_date < now_dt.date():
-        raise ValueError("Нельзя установить перерыв на прошедшую дату")
-    if block_date == now_dt.date() and end_time <= now_dt.time():
-        raise ValueError("Нельзя установить перерыв в прошедшем времени")
-
-    async with _get_booking_lock():
-        masters = await get_all_masters(session, include_inactive=False)
-        if not masters:
-            raise ValueError("Нет активных мастеров для блокировки времени")
-
-        # 1. Validate all masters first to guarantee transactional atomicity
-        for m in masters:
-            existing_block = (await session.execute(
-                select(BlockedInterval).where(
-                    BlockedInterval.master_id == m.id,
-                    BlockedInterval.booking_date == block_date,
-                    BlockedInterval.start_time < end_time,
-                    BlockedInterval.end_time > start_time,
-                )
-            )).scalars().first()
-            if existing_block:
-                raise ValueError(
-                    f"У мастера {m.full_name} уже установлен перерыв на это время "
-                    f"({existing_block.start_time.strftime('%H:%M')} — {existing_block.end_time.strftime('%H:%M')})"
-                )
-
-            conflict = (await session.execute(
-                select(Booking).where(
-                    Booking.master_id == m.id,
-                    Booking.booking_date == block_date,
-                    Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-                    Booking.start_time < end_time,
-                    Booking.end_time > start_time,
-                )
-            )).scalars().first()
-            if conflict:
-                raise ValueError(
-                    f"Невозможно заблокировать интервал: у мастера {m.full_name} уже есть активная запись #{conflict.id} "
-                    f"({conflict.client_name})"
-                )
-
-        # 2. Add all intervals and commit once atomically
-        created_intervals = []
-        for m in masters:
-            interval = BlockedInterval(
-                master_id=m.id,
-                booking_date=block_date,
-                start_time=start_time,
-                end_time=end_time,
-                reason=reason,
-            )
-            session.add(interval)
-            created_intervals.append(interval)
-
-        await session.commit()
-        for interval in created_intervals:
-            await session.refresh(interval)
-        logger.info(
-            f"Blocked intervals batch created for {len(created_intervals)} masters on {block_date}: {start_time}-{end_time}"
-        )
-        return created_intervals
-
-
-async def unblock_time_interval(
-    session: AsyncSession,
-    interval_id: int,
-    admin_telegram_id: Optional[int] = None,
-) -> BlockedInterval:
-    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Разблокировка времени доступна только администраторам")
-
-    async with _get_booking_lock():
-        res = await session.execute(
-            select(BlockedInterval)
-            .options(selectinload(BlockedInterval.master))
-            .where(BlockedInterval.id == interval_id)
-        )
-        interval = res.scalar_one_or_none()
-        if not interval:
-            raise EntityNotFoundError(f"Заблокированный интервал #{interval_id} не найден")
-
-        await session.delete(interval)
-        await session.commit()
-        logger.info(f"Unblocked interval #{interval_id} for master {interval.master_id} on {interval.booking_date}")
-        return interval
-
-
-async def get_blocked_intervals(
-    session: AsyncSession,
-    target_date: Optional[date] = None,
-    master_id: Optional[int] = None,
-    min_date: Optional[date] = None,
-) -> List[BlockedInterval]:
-    stmt = (
-        select(BlockedInterval)
-        .options(selectinload(BlockedInterval.master))
-        .order_by(BlockedInterval.booking_date, BlockedInterval.start_time)
-    )
-    if target_date:
-        stmt = stmt.where(BlockedInterval.booking_date == target_date)
-    if min_date:
-        stmt = stmt.where(BlockedInterval.booking_date >= min_date)
-    if master_id:
-        stmt = stmt.where(BlockedInterval.master_id == master_id)
-    res = await session.execute(stmt)
-    return list(res.scalars().all())

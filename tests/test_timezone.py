@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfoNotFoundError
 
 import pytest
 
-from core import catalog_service, config, database, slot_service
+from core import config, database, salon_settings_service, slot_service
 from core.booking_service import cancel_booking, create_booking
 from core.config import settings
 
@@ -51,10 +51,10 @@ def test_admin_rejects_invalid_timezone_before_mutating_settings(tmp_path, monke
     path = tmp_path / "config.json"
     original = {"salon": {"timezone": "Europe/Moscow"}}
     path.write_text(json.dumps(original), encoding="utf-8")
-    monkeypatch.setattr(catalog_service, "CONFIG_PATH", path)
+    monkeypatch.setattr(config, "CONFIG_PATH", path)
     monkeypatch.setattr(settings, "salon", dict(original["salon"]))
     with pytest.raises((ValueError, ZoneInfoNotFoundError)):
-        catalog_service.update_salon_settings({"timezone": "Invalid/Salon"})
+        salon_settings_service.update_salon_settings({"timezone": "Invalid/Salon"})
     assert settings.salon == original["salon"]
     assert json.loads(path.read_text(encoding="utf-8")) == original
 

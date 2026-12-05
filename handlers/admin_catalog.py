@@ -11,16 +11,18 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from sqlalchemy import select
 
 from core.catalog_service import (
-    block_time_interval,
-    get_blocked_intervals,
     toggle_service_active,
-    unblock_time_interval,
     update_service_price,
 )
 from core.config import get_salon_now, settings
 from core.database import get_session
 from core.logger import setup_logger
 from core.models import Master, Service
+from core.schedule_service import (
+    block_time_interval,
+    get_blocked_intervals,
+    unblock_time_interval,
+)
 from ui.formatters import escape, format_date, format_money, format_short_weekday_date
 from ui.keyboards import (
     admin_main_keyboard,

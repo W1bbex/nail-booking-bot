@@ -10,7 +10,6 @@ from typing import Any, Dict, List, Optional, Sequence
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.catalog_service import _get_masters_sorted_by_daily_load
 from core.config import get_salon_now, settings
 from core.logger import setup_logger
 from core.models import (
@@ -20,6 +19,7 @@ from core.models import (
     Master,
     Service,
 )
+from core.schedule_service import get_masters_sorted_by_daily_load
 
 logger = setup_logger("slot_service")
 
@@ -151,7 +151,7 @@ async def get_available_slots(
         if current_dt is None:
             return []
 
-        active_masters = await _get_masters_sorted_by_daily_load(session, target_date)
+        active_masters = await get_masters_sorted_by_daily_load(session, target_date)
         if not active_masters:
             return []
 

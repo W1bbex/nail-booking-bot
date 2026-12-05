@@ -5,10 +5,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from core.catalog_service import get_free_active_masters
 from core.config import settings
 from core.logger import setup_logger
 from core.models import Booking, BookingMessage, Master
+from core.schedule_service import get_free_active_masters
 from ui.dashboards import master_assigned_card, master_order_broadcast_card
 from ui.keyboards import admin_booking_keyboard, master_assigned_keyboard, master_claim_keyboard
 from ui.notifications import (

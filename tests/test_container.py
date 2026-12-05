@@ -39,7 +39,7 @@ def test_docker_compose_persists_config_on_data_volume():
 
 
 def test_ensure_persisted_config_seeds_once_and_preserves_changes(tmp_path):
-    from core import catalog_service, config
+    from core import config, salon_settings_service
 
     bundled = tmp_path / "config.json"
     bundled.write_text(
@@ -56,14 +56,14 @@ def test_ensure_persisted_config_seeds_once_and_preserves_changes(tmp_path):
     assert json.loads(persisted.read_text(encoding="utf-8"))["salon"]["name"] == "Initial"
 
     # Admin updates salon settings in the persisted file
-    old_path = catalog_service.CONFIG_PATH
+    old_path = config.CONFIG_PATH
     old_salon = dict(config.settings.salon)
     try:
-        catalog_service.CONFIG_PATH = persisted
+        config.CONFIG_PATH = persisted
         config.settings.salon = {"name": "Initial", "timezone": "Europe/Moscow"}
-        catalog_service.update_salon_settings({"name": "Persisted Salon"})
+        salon_settings_service.update_salon_settings({"name": "Persisted Salon"})
     finally:
-        catalog_service.CONFIG_PATH = old_path
+        config.CONFIG_PATH = old_path
         config.settings.salon = old_salon
 
     # Simulated container rebuild must preserve admin edits instead of overwriting with bundled template

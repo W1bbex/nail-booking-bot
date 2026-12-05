@@ -148,7 +148,8 @@ async def test_expired_bookings_releases_lock_before_network_io(db_session: Asyn
     from datetime import datetime, timezone
     from unittest.mock import AsyncMock, MagicMock
 
-    from core.booking_service import _booking_lock, process_expired_bookings
+    from core.booking_lock import booking_lock
+    from core.booking_service import process_expired_bookings
 
     target_date = date.today() + timedelta(days=2)
     b = Booking(
@@ -172,7 +173,7 @@ async def test_expired_bookings_releases_lock_before_network_io(db_session: Asyn
     mock_bot = MagicMock()
 
     async def fake_send_message(*args, **kwargs):
-        lock_held_during_io.append(_booking_lock.locked())
+        lock_held_during_io.append(booking_lock.locked())
         return MagicMock(message_id=999)
 
     mock_bot.send_message = AsyncMock(side_effect=fake_send_message)
