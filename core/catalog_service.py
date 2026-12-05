@@ -10,24 +10,25 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from core.config import CONFIG_PATH, get_salon_timezone, settings
+from core.config import CONFIG_PATH, get_salon_now, get_salon_timezone, settings
 from core.exceptions import EntityNotFoundError
 from core.logger import setup_logger
-from core.models import BlockedInterval, Booking, Master, Service, User, to_money
+from core.models import (
+    ACTIVE_BOOKING_STATUSES,
+    BlockedInterval,
+    Booking,
+    Master,
+    Service,
+    User,
+    to_money,
+)
 
 logger = setup_logger("catalog_service")
-
-ACTIVE_BOOKING_STATUSES = ["pending", "confirmed", "awaiting_client_choice"]
 
 
 def _get_booking_lock() -> asyncio.Lock:
     from core.booking_service import _booking_lock
     return _booking_lock
-
-
-def get_moscow_now() -> datetime:
-    tz_name = settings.salon.get("timezone") or "Europe/Moscow"
-    return datetime.now(get_salon_timezone(tz_name)).replace(tzinfo=None)
 
 
 def update_salon_settings(salon_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -525,7 +526,7 @@ async def block_time_interval(
     if start_time >= end_time:
         raise ValueError("Время начала блокировки должно быть раньше времени окончания")
 
-    now_dt = now_override or get_moscow_now()
+    now_dt = now_override or get_salon_now()
     if block_date < now_dt.date():
         raise ValueError("Нельзя установить перерыв на прошедшую дату")
     if block_date == now_dt.date() and end_time <= now_dt.time():
@@ -600,7 +601,7 @@ async def block_all_masters_time_interval(
     if start_time >= end_time:
         raise ValueError("Время начала блокировки должно быть раньше времени окончания")
 
-    now_dt = now_override or get_moscow_now()
+    now_dt = now_override or get_salon_now()
     if block_date < now_dt.date():
         raise ValueError("Нельзя установить перерыв на прошедшую дату")
     if block_date == now_dt.date() and end_time <= now_dt.time():

@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfoNotFoundError
 
 import pytest
 
-from core import booking_service, catalog_service, config, database, slot_service
+from core import catalog_service, config, database, slot_service
 from core.booking_service import cancel_booking, create_booking
 from core.config import settings
 
@@ -27,18 +27,16 @@ class FrozenDateTime(datetime):
     ("Europe/Moscow", datetime(2026, 11, 20, 18)),
     ("Asia/Vladivostok", datetime(2026, 11, 21, 1)),
 ])
-@pytest.mark.parametrize("module", [slot_service, catalog_service])
-def test_salon_clock_uses_selected_timezone(monkeypatch, module, zone, expected):
+def test_salon_clock_uses_selected_timezone(monkeypatch, zone, expected):
     monkeypatch.setattr(settings, "salon", {"timezone": zone})
-    monkeypatch.setattr(module, "datetime", FrozenDateTime)
-    assert module.get_moscow_now() == expected
+    monkeypatch.setattr(config, "datetime", FrozenDateTime)
+    assert config.get_salon_now() == expected
 
 
-@pytest.mark.parametrize("module", [slot_service, catalog_service])
-def test_invalid_timezone_never_silently_becomes_moscow(monkeypatch, module):
+def test_invalid_timezone_never_silently_becomes_moscow(monkeypatch):
     monkeypatch.setattr(settings, "salon", {"timezone": "Invalid/Salon"})
     with pytest.raises((ValueError, ZoneInfoNotFoundError)):
-        module.get_moscow_now()
+        config.get_salon_now()
 
 
 def test_startup_rejects_invalid_timezone(tmp_path, monkeypatch):
@@ -64,7 +62,7 @@ def test_admin_rejects_invalid_timezone_before_mutating_settings(tmp_path, monke
 @pytest.mark.asyncio
 async def test_vladivostok_midnight_slots_and_cancellation_deadline(db_session, monkeypatch):
     monkeypatch.setattr(settings, "salon", {"timezone": "Asia/Vladivostok"})
-    monkeypatch.setattr(slot_service, "datetime", FrozenDateTime)
+    monkeypatch.setattr(config, "datetime", FrozenDateTime)
     booking = await create_booking(db_session, 999000101, "Synthetic client", "+70000000000",
                                    1, 2, date(2026, 11, 21), time(10))
     assert await slot_service.get_available_slots(db_session, 1, 2, date(2026, 11, 20)) == []
@@ -87,10 +85,10 @@ async def test_watchdog_processes_expired_bookings_without_bot(db_session, monke
         "+70000000030",
         0,
         1,
-        slot_service.get_moscow_now().date() + timedelta(days=4),
+        config.get_salon_now().date() + timedelta(days=4),
         time(12),
     )
-    booking.assignment_deadline = booking_service.get_moscow_now() - timedelta(minutes=5)
+    booking.assignment_deadline = config.get_salon_now() - timedelta(minutes=5)
     await db_session.commit()
 
     stop_event = asyncio.Event()

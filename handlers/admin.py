@@ -15,12 +15,11 @@ from core.booking_service import (
     cancel_booking,
     complete_booking,
     confirm_booking,
-    get_moscow_now,
 )
 from core.catalog_service import (
     get_blocked_intervals,
 )
-from core.config import settings
+from core.config import get_salon_now, settings
 from core.database import get_session
 from core.logger import setup_logger
 from core.models import Booking, Master
@@ -123,7 +122,7 @@ async def handle_cmd_schedule(message: Message, state: FSMContext | None = None)
     if state is not None:
         await state.clear()
 
-    today = get_moscow_now().date()
+    today = get_salon_now().date()
     text, kb = await _render_schedule_view(today)
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
@@ -135,7 +134,7 @@ async def cb_schedule_today(call: CallbackQuery, state: FSMContext) -> None:
         return
     await state.clear()
     await call.answer()
-    today = get_moscow_now().date()
+    today = get_salon_now().date()
     text, kb = await _render_schedule_view(today)
     try:
         await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
@@ -150,7 +149,7 @@ async def cb_schedule_tomorrow(call: CallbackQuery, state: FSMContext) -> None:
         return
     await state.clear()
     await call.answer()
-    tomorrow = get_moscow_now().date() + timedelta(days=1)
+    tomorrow = get_salon_now().date() + timedelta(days=1)
     text, kb = await _render_schedule_view(tomorrow)
     try:
         await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
@@ -169,7 +168,7 @@ async def cb_schedule_date(call: CallbackQuery, state: FSMContext) -> None:
     try:
         target_date = date.fromisoformat(parts[2])
     except Exception:
-        target_date = get_moscow_now().date()
+        target_date = get_salon_now().date()
 
     text, kb = await _render_schedule_view(target_date)
     try:

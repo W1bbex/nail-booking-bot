@@ -10,10 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from core.catalog_service import _get_masters_sorted_by_daily_load, get_free_active_masters
-from core.config import settings
+from core.config import get_salon_now, settings
 from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import (
+    ACTIVE_BOOKING_STATUSES,
     BlockedInterval,
     Booking,
     IdempotencyRecord,
@@ -24,15 +25,13 @@ from core.models import (
     to_money,
 )
 from core.security import canonical_phone_digits, deterministic_virtual_telegram_id, normalize_phone
-from core.slot_service import add_minutes, get_available_slots, get_moscow_now
+from core.slot_service import add_minutes, get_available_slots
 from core.sqlite_errors import matches_sqlite_constraint
 
 logger = setup_logger("booking_service")
 
 # Global async mutex to prevent race conditions / double bookings
 _booking_lock = asyncio.Lock()
-
-ACTIVE_BOOKING_STATUSES = ["pending", "confirmed", "awaiting_client_choice"]
 
 
 def _is_active_slot_integrity_error(exc: IntegrityError) -> bool:
@@ -103,7 +102,7 @@ async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -
 
 
 def calculate_assignment_deadline(booking_date: date) -> datetime:
-    now_m = get_moscow_now()
+    now_m = get_salon_now()
     if booking_date == now_m.date():
         timeout_mins = int(settings.salon.get("timeout_today_minutes", 10))
     else:
@@ -194,7 +193,7 @@ async def create_booking(
         if offset_minutes < 0 or offset_minutes % slot_step != 0 or start_time.second != 0:
             raise ValueError(f"Время записи должно быть кратно шагу слота ({slot_step} мин)")
 
-        now_moscow = get_moscow_now()
+        now_moscow = get_salon_now()
         slot_dt = datetime.combine(booking_date, start_time)
         if booking_date < now_moscow.date() or (booking_date == now_moscow.date() and slot_dt < now_moscow):
             raise ValueError("Нельзя записаться на прошедшее время")
@@ -240,7 +239,7 @@ async def create_booking(
             all_masters = await _get_masters_sorted_by_daily_load(session, booking_date)
             chosen_master = None
             st_str = start_time.strftime("%H:%M")
-            now_override = get_moscow_now()
+            now_override = get_salon_now()
             for cand in all_masters:
                 cand_slots = await get_available_slots(
                     session=session,
@@ -424,7 +423,7 @@ async def cancel_booking(
             # Cancellation deadline check
             allow_hours = int(settings.booking.get("allow_client_cancel_hours", 2))
             booking_dt = datetime.combine(booking.booking_date, booking.start_time)
-            now_moscow = get_moscow_now()
+            now_moscow = get_salon_now()
             if (booking_dt - now_moscow) < timedelta(hours=allow_hours):
                 raise ValueError(
                     f"Самостоятельная отмена записи возможна не позднее чем за {allow_hours} ч. до визита"
@@ -742,7 +741,7 @@ async def decline_booking_by_master(
         else:
             # Specific master chosen by client: give client 10 minutes to choose another or auto-reassign
             booking.status = "awaiting_client_choice"
-            booking.client_reassign_deadline = get_moscow_now() + timedelta(minutes=10)
+            booking.client_reassign_deadline = get_salon_now() + timedelta(minutes=10)
             outbox_entry = (
                 _add_outbox_event(
                     session,
@@ -913,7 +912,7 @@ async def admin_reassign_booking(
 
 
 async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
-    now_m = get_moscow_now()
+    now_m = get_salon_now()
     processed_count = 0
     notifications_to_send: List[Tuple[str, Dict[str, Any]]] = []
 

@@ -13,12 +13,11 @@ from sqlalchemy import select
 from core.catalog_service import (
     block_time_interval,
     get_blocked_intervals,
-    get_moscow_now,
     toggle_service_active,
     unblock_time_interval,
     update_service_price,
 )
-from core.config import settings
+from core.config import get_salon_now, settings
 from core.database import get_session
 from core.logger import setup_logger
 from core.models import Master, Service
@@ -94,7 +93,7 @@ async def cb_block_choose_master(call: CallbackQuery) -> None:
         return
     await call.answer()
     master_id = int(call.data.split(":")[1])
-    today = get_moscow_now().date()
+    today = get_salon_now().date()
     dates = [today + timedelta(days=offset) for offset in range(14)]
     rows = [[InlineKeyboardButton(text=format_short_weekday_date(d), callback_data=f"admin_blk_d:{master_id}:{d.isoformat()}", style="primary") for d in dates[i:i + 3]] for i in range(0, len(dates), 3)]
     rows.append([InlineKeyboardButton(text="Назад к выбору мастера", callback_data="admin:block_prompt", style="primary")])
@@ -273,7 +272,7 @@ async def handle_unblock_list(event: Message | CallbackQuery, state: FSMContext 
     if isinstance(event, CallbackQuery):
         await event.answer()
 
-    today = get_moscow_now().date()
+    today = get_salon_now().date()
     async with get_session() as session:
         active_blocks = await get_blocked_intervals(session, min_date=today)
 
@@ -312,7 +311,7 @@ async def cb_admin_unblock_item(call: CallbackQuery) -> None:
             await unblock_time_interval(session, block_id, call.from_user.id)
             await call.answer("Интервал разблокирован!")
 
-            today = get_moscow_now().date()
+            today = get_salon_now().date()
             active_blocks = await get_blocked_intervals(session, min_date=today)
             if not active_blocks:
                 text = "<b>БЛОКИРОВКИ РАСПИСАНИЯ</b>\n\nВсе интервалы разблокированы."

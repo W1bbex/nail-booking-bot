@@ -7,8 +7,8 @@ from core.booking_service import (
     cancel_booking,
     confirm_booking,
     create_booking,
-    get_moscow_now,
 )
+from core.config import get_salon_now
 
 
 @pytest.mark.asyncio
@@ -58,7 +58,7 @@ async def test_client_cannot_cancel_past_deadline(db_session: AsyncSession, monk
     target_date = date.today()
     # Booking starts in 1 hour
     now_fixed = datetime.combine(target_date, time(14, 0))
-    monkeypatch.setattr("core.booking_service.get_moscow_now", lambda: now_fixed)
+    monkeypatch.setattr("core.booking_service.get_salon_now", lambda: now_fixed)
 
     booking = await create_booking(
         session=db_session,
@@ -84,8 +84,8 @@ async def test_client_cannot_cancel_past_deadline(db_session: AsyncSession, monk
 @pytest.mark.parametrize("minutes_before_start", [60, 0])
 async def test_admin_cancels_booking_inside_client_deadline(db_session: AsyncSession, monkeypatch, minutes_before_start):
     """The client is denied near the visit; the administrator can still cancel it."""
-    target_date = get_moscow_now().date()
-    monkeypatch.setattr("core.booking_service.get_moscow_now", lambda: datetime.combine(target_date, time(14, 0)))
+    target_date = get_salon_now().date()
+    monkeypatch.setattr("core.booking_service.get_salon_now", lambda: datetime.combine(target_date, time(14, 0)))
     booking = await create_booking(
         session=db_session,
         client_telegram_id=999000101,
@@ -98,7 +98,7 @@ async def test_admin_cancels_booking_inside_client_deadline(db_session: AsyncSes
     )
 
     cancellation_time = datetime.combine(target_date, time(15, 0)) - timedelta(minutes=minutes_before_start)
-    monkeypatch.setattr("core.booking_service.get_moscow_now", lambda: cancellation_time)
+    monkeypatch.setattr("core.booking_service.get_salon_now", lambda: cancellation_time)
     with pytest.raises(ValueError, match="не позднее чем за 2 ч"):
         await cancel_booking(
             session=db_session, booking_id=booking.id,

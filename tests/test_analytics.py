@@ -113,9 +113,9 @@ def test_free_booking_snapshot_remains_zero_after_catalog_price_changes():
 async def test_free_booking_snapshot_is_preserved_in_all_api_views(client, db_session):
     from datetime import timedelta
 
-    from core.slot_service import get_moscow_now
+    from core.config import get_salon_now
 
-    day = get_moscow_now().date() + timedelta(days=2)
+    day = get_salon_now().date() + timedelta(days=2)
     booking = Booking(client_user_id=1, master_id=1, service_id=1, booking_date=day,
                       start_time=time(12), end_time=time(13), price=0, status="completed",
                       client_name="Synthetic client", client_phone="synthetic-contact")

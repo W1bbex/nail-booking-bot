@@ -22,8 +22,8 @@ import pytest
 from sqlalchemy import BigInteger, insert, select, text
 from sqlalchemy.exc import IntegrityError
 
-from core.booking_service import create_booking, get_moscow_now
-from core.config import settings
+from core.booking_service import create_booking
+from core.config import get_salon_now, settings
 from core.models import Booking, BookingMessage, Master, Service, User
 from core.security import (
     deterministic_virtual_telegram_id,
@@ -173,7 +173,7 @@ async def test_integrity_error_re_raised_for_non_slot_failures(db_session, monke
 
     monkeypatch.setattr(db_session, "commit", mock_failing_commit)
 
-    target_date = get_moscow_now().date() + timedelta(days=2)
+    target_date = get_salon_now().date() + timedelta(days=2)
     with pytest.raises(IntegrityError) as failure:
         await create_booking(
             session=db_session,
@@ -276,7 +276,7 @@ async def test_pending_reservation_blocks_slot_in_free_masters_search(db_session
     """Verify that a pending any-master reservation blocks its assigned slot from other queries."""
     from core.catalog_service import get_free_active_masters
 
-    target_date = get_moscow_now().date() + timedelta(days=4)
+    target_date = get_salon_now().date() + timedelta(days=4)
     # Master 1 is assigned an any-master booking on this slot
     b = await create_booking(
         session=db_session,
@@ -310,7 +310,7 @@ async def test_cannot_decline_cancelled_or_completed_booking(db_session):
     """Verify masters cannot decline already cancelled or completed orders."""
     from core.booking_service import cancel_booking, decline_booking_by_master
 
-    target_date = get_moscow_now().date() + timedelta(days=4)
+    target_date = get_salon_now().date() + timedelta(days=4)
     b = await create_booking(
         session=db_session,
         client_telegram_id=888112,
@@ -341,7 +341,7 @@ async def test_admin_reassign_booking_rejects_cancelled_or_completed(db_session)
     """Verify administrator cannot reassign already cancelled or completed orders."""
     from core.booking_service import admin_reassign_booking, cancel_booking
 
-    target_date = get_moscow_now().date() + timedelta(days=4)
+    target_date = get_salon_now().date() + timedelta(days=4)
     b = await create_booking(
         session=db_session,
         client_telegram_id=888113,
@@ -370,7 +370,7 @@ async def test_client_accept_any_master_when_no_other_masters_free(db_session):
             m.is_active = False
     await db_session.commit()
 
-    target_date = get_moscow_now().date() + timedelta(days=4)
+    target_date = get_salon_now().date() + timedelta(days=4)
     b = await create_booking(
         session=db_session,
         client_telegram_id=888114,
@@ -408,7 +408,7 @@ async def test_all_masters_declined_releases_slot(db_session):
     m1.telegram_id = 777005
     await db_session.commit()
 
-    target_date = get_moscow_now().date() + timedelta(days=4)
+    target_date = get_salon_now().date() + timedelta(days=4)
     b = await create_booking(
         session=db_session,
         client_telegram_id=888115,
@@ -440,7 +440,7 @@ async def test_expired_pending_booking_cancels_when_no_masters_free(db_session, 
 
     monkeypatch.setattr(settings, "salon", {**settings.salon, "auto_assign_on_timeout": False})
 
-    target_date = get_moscow_now().date() + timedelta(days=4)
+    target_date = get_salon_now().date() + timedelta(days=4)
     b_pending = await create_booking(
         session=db_session,
         client_telegram_id=888116,
@@ -466,7 +466,7 @@ async def test_block_time_interval_raises_value_error_for_nonexistent_master(db_
     """Verify that blocking an interval for an invalid master raises a clear ValueError instead of DB error."""
     from core.catalog_service import block_time_interval
 
-    target_date = get_moscow_now().date() + timedelta(days=4)
+    target_date = get_salon_now().date() + timedelta(days=4)
     with pytest.raises(ValueError, match="не найден или деактивирован"):
         await block_time_interval(
             session=db_session,
@@ -491,7 +491,7 @@ async def test_batch_block_all_masters_atomic_rollback_on_conflict(db_session):
     m2.is_active = True
     await db_session.commit()
 
-    target_date = get_moscow_now().date() + timedelta(days=4)
+    target_date = get_salon_now().date() + timedelta(days=4)
     # Master 2 has an active confirmed booking at 17:00
     b2 = await create_booking(
         session=db_session,
@@ -670,7 +670,7 @@ async def test_client_cancellation_debounce_handles_already_cancelled_gracefully
     from core.booking_service import cancel_booking
     from handlers.client import cb_client_cancel_confirm
 
-    target_date = get_moscow_now().date() + timedelta(days=2)
+    target_date = get_salon_now().date() + timedelta(days=2)
     booking = await create_booking(
         session=db_session,
         client_telegram_id=999000101,
@@ -710,7 +710,7 @@ async def test_admin_unblock_cmd_with_botname_suffix(db_session, monkeypatch):
     from core.catalog_service import block_time_interval
     from handlers.admin_catalog import handle_unblock_id_cmd
 
-    target_date = get_moscow_now().date() + timedelta(days=3)
+    target_date = get_salon_now().date() + timedelta(days=3)
     block = await block_time_interval(
         session=db_session,
         master_id=1,
@@ -739,7 +739,7 @@ async def test_admin_unblock_cmd_with_botname_suffix(db_session, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_admin_bookings_pagination(client, db_session):
-    target_date = get_moscow_now().date() + timedelta(days=5)
+    target_date = get_salon_now().date() + timedelta(days=5)
     for i in range(5):
         await create_booking(
             session=db_session,
@@ -781,7 +781,7 @@ async def test_manual_booking_phone_normalization_and_master_notification(client
     mock_bot.send_message = AsyncMock(return_value=mock_sent_msg)
     monkeypatch.setattr(routes_client, "telegram_bot_instance", mock_bot)
 
-    target_date = (get_moscow_now().date() + timedelta(days=6)).strftime("%Y-%m-%d")
+    target_date = (get_salon_now().date() + timedelta(days=6)).strftime("%Y-%m-%d")
 
     res = await client.post(
         "/api/admin/manual-booking",
@@ -887,7 +887,7 @@ async def test_init_db_runs_alembic_and_enforces_numeric_price_and_text_declined
             long_declined = ",".join(str(i) for i in range(100, 220))
             assert len(long_declined) > 400
 
-            target_day = get_moscow_now().date() + timedelta(days=3)
+            target_day = get_salon_now().date() + timedelta(days=3)
             b1 = await create_booking(
                 session,
                 client_telegram_id=777001,

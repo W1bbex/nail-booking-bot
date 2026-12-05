@@ -7,16 +7,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.backup import backup_sqlite_database, cleanup_old_backups, get_backup_stats
-from core.booking_service import create_booking, get_moscow_now
+from core.booking_service import create_booking
 from core.catalog_service import update_service_price
-from core.config import settings
+from core.config import get_salon_now, settings
 from core.models import Booking, Service
 
 
 @pytest.mark.asyncio
 async def test_booking_slot_step_validation(db_session: AsyncSession):
     """Verify create_booking enforces slot_step_minutes (e.g. 30 min)"""
-    target_date = get_moscow_now().date() + timedelta(days=2)
+    target_date = get_salon_now().date() + timedelta(days=2)
 
     # 1. Non-multiple minutes (e.g. 14:17) must fail
     with pytest.raises(ValueError, match="кратно шагу слота"):
@@ -63,7 +63,7 @@ async def test_booking_slot_step_validation(db_session: AsyncSession):
 async def test_booking_horizon_validation(db_session: AsyncSession):
     """Verify create_booking rejects dates beyond horizon_days (14 days)"""
     horizon = int(settings.booking.get("horizon_days", 14))
-    now_date = get_moscow_now().date()
+    now_date = get_salon_now().date()
     far_future_date = now_date + timedelta(days=horizon + 5)
 
     with pytest.raises(ValueError, match="максимум на 14 дней вперед"):
@@ -85,7 +85,7 @@ async def test_booking_price_snapshot_immutability(db_session: AsyncSession):
     Verify booking captures service.price at creation time,
     and subsequent service price changes do NOT mutate the booking's price.
     """
-    target_date = get_moscow_now().date() + timedelta(days=3)
+    target_date = get_salon_now().date() + timedelta(days=3)
 
     # Service 1 initial price is 2400.0
     service = (await db_session.execute(select(Service).where(Service.id == 1))).scalar_one()

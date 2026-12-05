@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
 from urllib.parse import urlparse
@@ -63,6 +64,11 @@ def get_salon_timezone(name: str) -> ZoneInfo:
         raise ValueError(
             f"Часовой пояс студии {name!r} недоступен. Проверьте имя IANA и установите зависимость tzdata."
         ) from exc
+
+
+def get_salon_now() -> datetime:
+    tz_name = settings.salon.get("timezone") or "Europe/Moscow"
+    return datetime.now(get_salon_timezone(tz_name)).replace(tzinfo=None)
 
 
 class Settings:

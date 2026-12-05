@@ -7,8 +7,8 @@ import pytest
 from sqlalchemy import select
 
 from core.booking_service import create_booking
+from core.config import get_salon_now
 from core.models import Booking, BookingMessage, Master
-from core.slot_service import get_moscow_now
 from handlers import master as handler
 from notifiers.booking_notifier import (
     notify_booking_created,
@@ -24,7 +24,7 @@ async def test_last_master_decline_cancels_booking_and_notifies_client(db_sessio
     masters[1].is_active = False
     await db_session.commit()
     booking = await create_booking(db_session, 999000101, "Synthetic Client", "+70000000000",
-                                   0, 2, get_moscow_now().date() + timedelta(days=2), time(12))
+                                   0, 2, get_salon_now().date() + timedelta(days=2), time(12))
 
     @asynccontextmanager
     async def session():
@@ -45,7 +45,7 @@ async def test_last_master_decline_cancels_booking_and_notifies_client(db_sessio
 @pytest.mark.parametrize("status", ["cancelled_by_client", "cancelled_by_admin", "completed", "awaiting_client_choice"])
 async def test_personal_and_broadcast_master_cards_follow_terminal_status(db_session, status):
     booking = Booking(client_user_id=1, master_id=1, service_id=1,
-                      booking_date=get_moscow_now().date() + timedelta(days=2),
+                      booking_date=get_salon_now().date() + timedelta(days=2),
                       start_time=time(12), end_time=time(13), price=0, status=status,
                       client_name="Synthetic Client", client_phone="synthetic-contact")
     db_session.add(booking)
@@ -65,7 +65,7 @@ async def test_reassigned_personal_card_loses_actions_for_old_master(db_session)
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
     masters[0].telegram_id, masters[1].telegram_id = 201, 202
     booking = Booking(client_user_id=1, master_id=2, service_id=1,
-                      booking_date=get_moscow_now().date() + timedelta(days=2),
+                      booking_date=get_salon_now().date() + timedelta(days=2),
                       start_time=time(12), end_time=time(13), price=0, status="confirmed",
                       client_name="Synthetic Client", client_phone="synthetic-contact")
     db_session.add(booking)
@@ -97,7 +97,7 @@ async def test_notify_booking_created_dispatches_admins_master_and_client(db_ses
         "+70000000001",
         masters[0].id,
         1,
-        get_moscow_now().date() + timedelta(days=3),
+        get_salon_now().date() + timedelta(days=3),
         time(11),
     )
 
@@ -136,7 +136,7 @@ async def test_notify_manual_booking_created_excludes_actor_and_logs_failures(db
         "+70000000002",
         masters[0].id,
         1,
-        get_moscow_now().date() + timedelta(days=4),
+        get_salon_now().date() + timedelta(days=4),
         time(14),
     )
     loaded = (
@@ -187,7 +187,7 @@ async def test_admin_reassign_updates_master_relation_and_notifies_new_master(db
         "+70000000003",
         masters[0].id,
         1,
-        get_moscow_now().date() + timedelta(days=5),
+        get_salon_now().date() + timedelta(days=5),
         time(13),
     )
 
@@ -233,7 +233,7 @@ async def test_master_claim_updates_master_relation_in_client_and_admin_notifica
         "+70000000004",
         0,
         1,
-        get_moscow_now().date() + timedelta(days=5),
+        get_salon_now().date() + timedelta(days=5),
         time(15),
     )
     assert booking.master_id == masters[0].id
@@ -271,7 +271,7 @@ async def test_outbox_permanent_error_fails_fast_and_skips_delivered_chats(db_se
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001, 9002])
     booking = await create_booking(
         db_session, 999000101, "Outbox Client", "+70000000010",
-        1, 1, get_moscow_now().date() + timedelta(days=6), time(11),
+        1, 1, get_salon_now().date() + timedelta(days=6), time(11),
         outbox_event_type=None,
     )
 
@@ -330,7 +330,7 @@ async def test_outbox_updates_oldest_specific_entry_not_newest(db_session, monke
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
     booking = await create_booking(
         db_session, 999000101, "Dual Outbox", "+70000000011",
-        1, 1, get_moscow_now().date() + timedelta(days=6), time(13),
+        1, 1, get_salon_now().date() + timedelta(days=6), time(13),
         outbox_event_type=None,
     )
     older = await enqueue_notification(db_session, "booking_confirmed", booking.id, {"sync_cards": False})
@@ -352,7 +352,7 @@ async def test_master_claim_sync_redacts_phone_and_skips_declined_master(db_sess
         client_user_id=1,
         master_id=2,
         service_id=1,
-        booking_date=get_moscow_now().date() + timedelta(days=4),
+        booking_date=get_salon_now().date() + timedelta(days=4),
         start_time=time(12),
         end_time=time(13),
         price=2400,
@@ -388,7 +388,7 @@ async def test_master_claim_sync_redacts_phone_and_skips_declined_master(db_sess
 async def test_dashboards_cap_length_under_telegram_limit(db_session):
     from ui.dashboards import admin_schedule_dashboard, my_bookings_dashboard
 
-    target_date = get_moscow_now().date() + timedelta(days=3)
+    target_date = get_salon_now().date() + timedelta(days=3)
     bookings = [
         Booking(
             id=i + 1,
@@ -420,7 +420,7 @@ async def test_double_click_confirm_and_claim_flag_idempotent_noop(db_session):
 
     b1 = await create_booking(
         db_session, 999000101, "C1", "+70000000012",
-        masters[0].id, 1, get_moscow_now().date() + timedelta(days=7), time(10),
+        masters[0].id, 1, get_salon_now().date() + timedelta(days=7), time(10),
     )
     c1 = await confirm_booking(db_session, b1.id, 5568814893)
     assert getattr(c1, "_just_confirmed") is True
@@ -429,7 +429,7 @@ async def test_double_click_confirm_and_claim_flag_idempotent_noop(db_session):
 
     b2 = await create_booking(
         db_session, 999000101, "C2", "+70000000013",
-        0, 1, get_moscow_now().date() + timedelta(days=7), time(14),
+        0, 1, get_salon_now().date() + timedelta(days=7), time(14),
     )
     ok1, _, cl1 = await claim_booking_by_master(db_session, b2.id, 501)
     assert ok1 and getattr(cl1, "_just_claimed") is True
@@ -462,7 +462,7 @@ async def test_admin_transitions_enqueue_outbox_atomically_and_retry_on_tg_failu
     masters[1].telegram_id = 602
     await db_session.commit()
 
-    base_day = get_moscow_now().date() + timedelta(days=8)
+    base_day = get_salon_now().date() + timedelta(days=8)
 
     # 1. API /confirm & /cancel with failing Telegram bot -> outbox persists atomically & retries
     b_api = await create_booking(
@@ -626,7 +626,7 @@ async def test_manual_booking_api_records_actor_admin_id_for_outbox_retry(
         send_message=AsyncMock(side_effect=flaky_manual_send),
         edit_message_text=AsyncMock(),
     )
-    target_date = (get_moscow_now().date() + timedelta(days=9)).isoformat()
+    target_date = (get_salon_now().date() + timedelta(days=9)).isoformat()
     old_app_bot = getattr(app.state, "bot", None)
     app.state.bot = flaky_bot
     try:
@@ -694,7 +694,7 @@ async def test_outbox_atomic_lease_prevents_double_send_and_recovers_expired_pro
     masters[0].telegram_id = 301
     await db_session.commit()
 
-    base_day = get_moscow_now().date() + timedelta(days=10)
+    base_day = get_salon_now().date() + timedelta(days=10)
 
     # 1. Race between immediate delivery and outbox processor sends only once
     b_race = await create_booking(
@@ -771,14 +771,14 @@ async def test_expired_bookings_enqueue_outbox_atomically_and_retry_via_outbox(
     masters[1].telegram_id = 302
     await db_session.commit()
 
-    target_date = get_moscow_now().date() + timedelta(days=11)
+    target_date = get_salon_now().date() + timedelta(days=11)
 
     # 1. Expired pending booking -> auto-assigned + outbox row created atomically
     b_auto = await create_booking(
         db_session, 999000101, "Auto Client", "+70000000041",
         0, 2, target_date, time(10), outbox_event_type=None,
     )
-    b_auto.assignment_deadline = get_moscow_now() - timedelta(minutes=5)
+    b_auto.assignment_deadline = get_salon_now() - timedelta(minutes=5)
 
     # 2. Expired awaiting_client_choice -> switched to pending broadcast + outbox row
     b_await = await create_booking(
@@ -787,7 +787,7 @@ async def test_expired_bookings_enqueue_outbox_atomically_and_retry_via_outbox(
     )
     b_await.status = "awaiting_client_choice"
     b_await.declined_master_ids = str(masters[0].id)
-    b_await.client_reassign_deadline = get_moscow_now() - timedelta(minutes=5)
+    b_await.client_reassign_deadline = get_salon_now() - timedelta(minutes=5)
     await db_session.commit()
 
     failing_bot = SimpleNamespace(
@@ -815,7 +815,7 @@ async def test_expired_bookings_enqueue_outbox_atomically_and_retry_via_outbox(
         db_session, 999000101, "Expire Cancel", "+70000000043",
         masters[0].id, 2, target_date, time(14), outbox_event_type=None,
     )
-    b_cancel.assignment_deadline = get_moscow_now() - timedelta(minutes=5)
+    b_cancel.assignment_deadline = get_salon_now() - timedelta(minutes=5)
     await db_session.commit()
 
     assert await process_expired_bookings(db_session, failing_bot) == 1
@@ -871,7 +871,7 @@ async def test_remaining_status_transitions_enqueue_outbox_and_deliver_via_outbo
     masters[1].telegram_id = 302
     await db_session.commit()
 
-    base_day = get_moscow_now().date() + timedelta(days=12)
+    base_day = get_salon_now().date() + timedelta(days=12)
 
     failing_bot = SimpleNamespace(
         send_message=AsyncMock(side_effect=RuntimeError("Temporary 503")),

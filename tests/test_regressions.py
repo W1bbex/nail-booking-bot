@@ -692,7 +692,7 @@ async def test_create_booking_min_lead_time_enforcement(db_session: AsyncSession
     target_date = date.today()
     # Mock current time to 12:10 (so 12:30 is 20 min lead time, less than required 30 min)
     now_fixed = datetime.combine(target_date, time(12, 10))
-    monkeypatch.setattr("core.booking_service.get_moscow_now", lambda: now_fixed)
+    monkeypatch.setattr("core.booking_service.get_salon_now", lambda: now_fixed)
 
     # 1. Booking for 12:30 today (20 min < 30 min lead time) must fail for client
     with pytest.raises(ValueError, match="минимум за 30 минут"):
@@ -728,7 +728,7 @@ async def test_create_booking_min_lead_time_enforcement(db_session: AsyncSession
 async def test_any_master_walk_in_respects_ignore_lead_time(db_session: AsyncSession, monkeypatch):
     target_date = date.today()
     now_fixed = datetime.combine(target_date, time(12, 10))
-    monkeypatch.setattr("core.booking_service.get_moscow_now", lambda: now_fixed)
+    monkeypatch.setattr("core.booking_service.get_salon_now", lambda: now_fixed)
 
     # Walk-in booking for "Any master" (master_id=0) within 20 min with ignore_lead_time=True must succeed
     booking = await create_booking(
@@ -783,9 +783,9 @@ async def test_decline_any_master_returns_all_declined_when_no_masters_left(db_s
 
 @pytest.mark.asyncio
 async def test_any_master_does_not_exclude_its_own_reservation(db_session: AsyncSession, monkeypatch):
-    from core.booking_service import get_moscow_now, process_expired_bookings
+    from core.booking_service import process_expired_bookings
     from core.catalog_service import get_free_active_masters
-    from core.config import settings
+    from core.config import get_salon_now, settings
     from core.models import Master
 
     m2 = await db_session.get(Master, 2)
@@ -794,7 +794,7 @@ async def test_any_master_does_not_exclude_its_own_reservation(db_session: Async
         await db_session.commit()
 
     monkeypatch.setattr(settings, "salon", {**settings.salon, "auto_assign_on_timeout": True})
-    target_date = get_moscow_now().date() + timedelta(days=3)
+    target_date = get_salon_now().date() + timedelta(days=3)
     booking = await create_booking(
         session=db_session,
         client_telegram_id=441122,
@@ -817,9 +817,10 @@ async def test_any_master_does_not_exclude_its_own_reservation(db_session: Async
 
 @pytest.mark.asyncio
 async def test_stale_client_button_cannot_resurrect_cancelled_booking(db_session: AsyncSession):
-    from core.booking_service import client_accept_any_master, get_moscow_now
+    from core.booking_service import client_accept_any_master
+    from core.config import get_salon_now
 
-    target_date = get_moscow_now().date() + timedelta(days=3)
+    target_date = get_salon_now().date() + timedelta(days=3)
     booking = await create_booking(
         session=db_session,
         client_telegram_id=441122,
@@ -837,11 +838,10 @@ async def test_stale_client_button_cannot_resurrect_cancelled_booking(db_session
 
 @pytest.mark.asyncio
 async def test_slot_offered_with_45_minute_step_can_be_booked(db_session: AsyncSession, monkeypatch):
-    from core.booking_service import get_moscow_now
-    from core.config import settings
+    from core.config import get_salon_now, settings
 
     monkeypatch.setattr(settings, "booking", {**settings.booking, "slot_step_minutes": 45})
-    day = get_moscow_now().date() + timedelta(days=3)
+    day = get_salon_now().date() + timedelta(days=3)
     slots = await get_available_slots(db_session, 1, 1, day)
     assert "11:30" in [slot["start_time"] for slot in slots]
     booking = await create_booking(

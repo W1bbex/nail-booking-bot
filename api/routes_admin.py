@@ -17,7 +17,6 @@ from core.booking_service import (
     complete_booking,
     confirm_booking,
     create_booking,
-    get_moscow_now,
     resolve_manual_client_telegram_id,
 )
 from core.catalog_service import (
@@ -37,7 +36,7 @@ from core.catalog_service import (
     update_service,
     update_service_price,
 )
-from core.config import settings
+from core.config import get_salon_now, settings
 from core.database import get_db
 from core.exceptions import BookingConflictError, DomainError, EntityNotFoundError
 from core.logger import setup_logger
@@ -78,7 +77,7 @@ async def get_admin_schedule(
         except ValueError:
             raise HTTPException(status_code=400, detail="Неверный формат даты")
     else:
-        target_date = get_moscow_now().date()
+        target_date = get_salon_now().date()
 
     # Fetch bookings with client and service relations
     res_b = await db.execute(

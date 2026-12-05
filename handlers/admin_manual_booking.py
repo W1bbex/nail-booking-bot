@@ -16,11 +16,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from core.booking_service import create_booking, resolve_manual_client_telegram_id
-from core.config import settings
+from core.config import get_salon_now, settings
 from core.database import get_session
 from core.logger import setup_logger
 from core.models import Booking, Master, Service
-from core.slot_service import get_available_slots, get_moscow_now
+from core.slot_service import get_available_slots
 from notifiers.booking_notifier import notify_manual_booking_created
 from ui.dashboards import admin_booking_card
 from ui.formatters import escape, format_date, format_short_weekday_date
@@ -129,7 +129,7 @@ async def cb_manual_book_service(call: CallbackQuery) -> None:
     master_id = int(parts[1])
     service_id = int(parts[2])
 
-    today = get_moscow_now().date()
+    today = get_salon_now().date()
     dates = [today + timedelta(days=offset) for offset in range(14)]
     rows = [[InlineKeyboardButton(text=format_short_weekday_date(d), callback_data=f"admin_mb_d:{master_id}:{service_id}:{d.isoformat()}", style="primary") for d in dates[i:i + 3]] for i in range(0, len(dates), 3)]
     rows.append([InlineKeyboardButton(text="Назад", callback_data=f"admin_mb_m:{master_id}", style="primary")])

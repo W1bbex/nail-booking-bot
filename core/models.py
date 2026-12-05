@@ -42,6 +42,13 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+ACTIVE_BOOKING_STATUSES: tuple[str, ...] = (
+    "pending",
+    "confirmed",
+    "awaiting_client_choice",
+)
+
+
 class Base(DeclarativeBase):
     pass
 
