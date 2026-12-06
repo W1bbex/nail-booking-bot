@@ -11,8 +11,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import api.routes_client as routes_client
-from api.app import app
 from api.admin_common import handle_admin_service_error as _handle_admin_service_error
+from api.app import app
 from core.booking_service import _is_active_slot_integrity_error, create_booking
 from core.config import settings
 from core.database import _run_alembic_upgrade, get_db
@@ -481,8 +481,9 @@ async def test_salon_settings_validation_and_slot_horizon(client: AsyncClient, d
 
 
 def test_cross_table_interval_triggers_enforce_and_downgrade_cleanly(tmp_path: Path):
-    from alembic import command
     from alembic.config import Config
+
+    from alembic import command
 
     db_file = tmp_path / "cross_triggers.db"
     db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"

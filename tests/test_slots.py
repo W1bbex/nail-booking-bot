@@ -5,9 +5,9 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.booking_service import create_booking
-from core.schedule_service import block_time_interval, get_masters_sorted_by_daily_load
 from core.config import get_salon_now, settings
 from core.models import Master
+from core.schedule_service import block_time_interval, get_masters_sorted_by_daily_load
 from core.slot_service import get_available_slots
 
 

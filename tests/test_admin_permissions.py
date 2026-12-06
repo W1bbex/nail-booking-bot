@@ -5,7 +5,8 @@ import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 
-from core import booking_service, config as core_config
+from core import booking_service
+from core import config as core_config
 from core.config import settings
 from core.models import Master, User
 from core.security import require_admin

@@ -481,8 +481,8 @@ async def test_block_time_interval_raises_value_error_for_nonexistent_master(db_
 @pytest.mark.asyncio
 async def test_batch_block_all_masters_atomic_rollback_on_conflict(db_session):
     """Verify salon-wide interval blocking is atomic: if any master has a conflict, no intervals are committed."""
-    from core.schedule_service import block_all_masters_time_interval
     from core.models import BlockedInterval
+    from core.schedule_service import block_all_masters_time_interval
 
     # Ensure Master 1 and Master 2 are active
     m1 = await db_session.get(Master, 1)
