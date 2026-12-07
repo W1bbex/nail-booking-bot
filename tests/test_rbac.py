@@ -1,15 +1,26 @@
 import hashlib
 import hmac
 import json
+import sqlite3
 import time
 from datetime import date, timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import urlencode
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.booking_service import cancel_booking, create_booking
-from core.security import validate_telegram_init_data
+from core.config import settings
+from core.models import Master, User
+from core.security import (
+    deterministic_virtual_telegram_id,
+    get_current_user,
+    validate_telegram_init_data,
+)
 
 
 def generate_valid_telegram_init_data(
@@ -95,16 +106,18 @@ async def test_client_cannot_cancel_foreign_booking(db_session: AsyncSession):
     from datetime import time as time_val
 
     # Booking belongs to client 1 (999000101)
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999000101,
-        client_name="Дарья",
-        client_phone="+79991112233",
-        master_id=1,
-        service_id=2,
-        booking_date=target_date,
-        start_time=time_val(11, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Дарья",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=2,
+            booking_date=target_date,
+            start_time=time_val(11, 0),
+        )
+    ).booking
 
     # Client 2 (999000102) attempts to cancel
     with pytest.raises(PermissionError, match="только свои собственные записи"):
@@ -133,3 +146,175 @@ async def test_master_role_not_overwritten_by_get_current_user(db_session: Async
     user = await get_current_user(x_dev_user_id=str(master_tg_id), db=db_session)
     assert user.role == "master"
     assert user.telegram_id == master_tg_id
+
+
+def generate_valid_init_data(bot_token: str, user_dict: dict, auth_date: int = None) -> str:
+    if auth_date is None:
+        auth_date = int(time.time())
+    params = {
+        "auth_date": str(auth_date),
+        "query_id": "AAHdF6IQAAAAAN0XohDhrOrc",
+        "user": json.dumps(user_dict, separators=(",", ":")),
+    }
+    check_string = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    calc_hash = hmac.new(secret_key, check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    params["hash"] = calc_hash
+    return urlencode(params)
+
+
+def test_deterministic_virtual_telegram_id_stability():
+    """Verify virtual telegram ID generation is stable, deterministic and negative."""
+    phone1 = "+7 (999) 111-22-33"
+    phone2 = "+79991112233"
+    phone3 = "+7 (999) 444-55-66"
+
+    id1 = deterministic_virtual_telegram_id(phone1)
+    id2 = deterministic_virtual_telegram_id(phone2)
+    id3 = deterministic_virtual_telegram_id(phone3)
+
+    assert id1 < 0
+    assert id1 == id2  # Formatting differences normalize to same digits
+    assert id1 != id3
+
+
+def test_production_auth_valid_and_tampered():
+    """Verify production HMAC validation works with valid data and rejects forged/expired sessions."""
+    token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+    user_payload = {"id": 987654321, "first_name": "Anna", "username": "anna_nail"}
+
+    valid_data = generate_valid_init_data(token, user_payload)
+    parsed = validate_telegram_init_data(valid_data, token)
+    assert parsed["user"]["id"] == 987654321
+    assert parsed["user"]["first_name"] == "Anna"
+
+    tampered_data = valid_data.replace("987654321", "111111111")
+    with pytest.raises(ValueError, match="не прошла проверку подлинности"):
+        validate_telegram_init_data(tampered_data, token)
+
+    expired_date = int(time.time()) - 100000
+    expired_data = generate_valid_init_data(token, user_payload, auth_date=expired_date)
+    with pytest.raises(ValueError, match="Срок действия сессии Telegram истёк"):
+        validate_telegram_init_data(expired_data, token)
+
+
+def test_validate_telegram_init_data_preserves_signature_in_hmac():
+    """Verify initData carrying third-party signature validates HMAC including signature."""
+    token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+    user_payload = {"id": 987654321, "first_name": "Anna", "username": "anna_nail"}
+    auth_date = int(time.time())
+
+    signed_params = {
+        "auth_date": str(auth_date),
+        "query_id": "AAHdF6IQAAAAAN0XohDhrOrc",
+        "signature": "mock-ed25519-signature-token",
+        "user": json.dumps(user_payload, separators=(",", ":")),
+    }
+    check_string = "\n".join(f"{k}={v}" for k, v in sorted(signed_params.items()))
+    secret_key = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
+    calc_hash = hmac.new(secret_key, check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    valid_with_sig = urlencode({**signed_params, "hash": calc_hash})
+    parsed = validate_telegram_init_data(valid_with_sig, token)
+    assert parsed["user"]["id"] == 987654321
+    assert parsed["signature"] == "mock-ed25519-signature-token"
+
+    unsigned_params = {k: v for k, v in signed_params.items() if k != "signature"}
+    bad_check = "\n".join(f"{k}={v}" for k, v in sorted(unsigned_params.items()))
+    bad_hash = hmac.new(secret_key, bad_check.encode("utf-8"), hashlib.sha256).hexdigest()
+    forged_sig = urlencode({**signed_params, "hash": bad_hash})
+    with pytest.raises(ValueError, match="не прошла проверку подлинности"):
+        validate_telegram_init_data(forged_sig, token)
+
+
+@pytest.mark.asyncio
+async def test_security_auto_register_handles_integrity_error():
+    """Verify concurrent user registrations gracefully resolve UNIQUE constraint conflicts."""
+    db = AsyncMock()
+    db.add = MagicMock()
+    existing_user = User(id=10, telegram_id=999999, full_name="Concurrent User", role="client", is_active=True)
+
+    first_result = MagicMock()
+    first_result.scalar_one_or_none.return_value = None
+
+    second_result = MagicMock()
+    second_result.scalar_one_or_none.return_value = existing_user
+
+    db.execute.side_effect = [first_result, second_result]
+    original_error = sqlite3.IntegrityError("UNIQUE constraint failed: users.telegram_id")
+    original_error.sqlite_errorcode = sqlite3.SQLITE_CONSTRAINT_UNIQUE
+    db.commit.side_effect = [IntegrityError("statement", "params", original_error)]
+
+    with patch("core.security.validate_telegram_init_data", return_value={"user": {"id": 999999, "first_name": "Concurrent"}}):
+        with patch.object(settings, "bot_token", "real_bot_token"):
+            user = await get_current_user(x_telegram_init_data="fake_init_data", db=db)
+            assert user.id == 10
+            assert user.telegram_id == 999999
+            assert db.rollback.called
+
+
+@pytest.mark.asyncio
+async def test_auto_register_preserves_unrelated_integrity_error(db_session, monkeypatch):
+    await db_session.execute(text(
+        "CREATE TEMP TRIGGER reject_user BEFORE INSERT ON users "
+        "BEGIN SELECT RAISE(ABORT, 'registration rejected'); END"
+    ))
+    await db_session.commit()
+    monkeypatch.setattr(settings, "bot_token", "test-bot-token")
+    monkeypatch.setattr(
+        "core.security.validate_telegram_init_data", lambda *_: {"user": {"id": 999999, "first_name": "Client"}}
+    )
+
+    with pytest.raises(IntegrityError, match="registration rejected"):
+        await get_current_user(x_telegram_init_data="test_init_data", db=db_session)
+
+    assert not db_session.in_transaction()
+
+
+def test_proxy_ip_spoofing_rejected_as_external():
+    from core.security import _is_proxied_external
+
+    assert _is_proxied_external(x_forwarded_for="127.0.0.1, 198.51.100.2") is True
+    assert _is_proxied_external(x_forwarded_for="198.51.100.2, 127.0.0.1") is True
+    assert _is_proxied_external(x_real_ip="198.51.100.2") is True
+
+    assert _is_proxied_external(x_forwarded_for="127.0.0.1", x_real_ip="127.0.0.1") is False
+    assert _is_proxied_external(x_forwarded_for="localhost", x_real_ip="::1") is False
+
+
+@pytest.mark.asyncio
+async def test_proxy_ip_spoofing_prevented_against_dev_mode(db_session, monkeypatch):
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(settings, "dev_mode", True)
+    monkeypatch.setattr(settings, "bot_token", "987654321:ValidLookingBotTokenSecret")
+
+    with pytest.raises(HTTPException) as exc_info:
+        await get_current_user(
+            x_forwarded_for="127.0.0.1, 198.51.100.2",
+            x_dev_user_id="5568814893",
+            db=db_session,
+        )
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_api_me_exposes_master_details_for_owner_master(client, db_session):
+    master_tg_id = 888777666
+    master = Master(
+        full_name="Тестовый Владелец-Мастер",
+        specialization="Универсал",
+        experience_years=7,
+        is_active=True,
+        telegram_id=master_tg_id,
+    )
+    db_session.add(master)
+    await db_session.commit()
+    await db_session.refresh(master)
+
+    res = await client.get("/api/me", headers={"X-Dev-User-Id": str(master_tg_id)})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["telegram_id"] == master_tg_id
+    assert data["is_master"] is True
+    assert data["master_id"] == master.id

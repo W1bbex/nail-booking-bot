@@ -1,17 +1,18 @@
 from datetime import date, datetime, time, timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_service import (
+from core.booking_assignment_service import (
     admin_reassign_booking,
     claim_booking_by_master,
     client_accept_any_master,
-    create_booking,
     decline_booking_by_master,
-    process_expired_bookings,
 )
+from core.booking_expiration_service import process_expired_bookings
+from core.booking_service import MasterActionResult, cancel_booking, create_booking
 from core.catalog_service import bind_master_by_telegram
 from core.config import get_salon_now, settings
 from core.models import Master
@@ -32,26 +33,29 @@ async def test_master_binding_and_order_claim(db_session: AsyncSession):
     assert bound.telegram_id == 777001
 
     target_date = date.today() + timedelta(days=14)
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999888,
-        client_name="Тест Клейм",
-        client_phone="+79991112233",
-        master_id=0,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(15, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999888,
+            client_name="Тест Клейм",
+            client_phone="+79991112233",
+            master_id=0,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(15, 0),
+        )
+    ).booking
     assert booking.is_any_master is True
 
-    ok, msg, claimed = await claim_booking_by_master(db_session, booking.id, master_telegram_id=777001)
-    assert ok is True
-    assert claimed.status == "confirmed"
-    assert claimed.master_id == 1
+    claim_res = await claim_booking_by_master(db_session, booking.id, master_telegram_id=777001)
+    assert claim_res.ok is True
+    assert claim_res.booking is not None
+    assert claim_res.booking.status == "confirmed"
+    assert claim_res.booking.master_id == 1
 
-    ok2, msg2, _ = await claim_booking_by_master(db_session, booking.id, master_telegram_id=999999)
-    assert ok2 is False
-    assert "уже принят" in msg2 or "не зарегистрированы" in msg2
+    claim_res2 = await claim_booking_by_master(db_session, booking.id, master_telegram_id=999999)
+    assert claim_res2.ok is False
+    assert "уже принят" in claim_res2.message or "не зарегистрированы" in claim_res2.message
 
 
 @pytest.mark.asyncio
@@ -62,45 +66,51 @@ async def test_master_decline_and_client_reassign_flow(db_session: AsyncSession)
     await db_session.commit()
 
     target_date = date.today() + timedelta(days=5)
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=888777,
-        client_name="Клиент Персональный",
-        client_phone="+79998887766",
-        master_id=1,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(16, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=888777,
+            client_name="Клиент Персональный",
+            client_phone="+79998887766",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(16, 0),
+        )
+    ).booking
     assert booking.is_any_master is False
 
-    ok, flow_status, b_updated = await decline_booking_by_master(db_session, booking.id, master_telegram_id=777001)
-    assert ok is True
-    assert flow_status == "declined_specific"
-    assert b_updated.status == "awaiting_client_choice"
-    assert b_updated.client_reassign_deadline is not None
-    assert "1" in (b_updated.declined_master_ids or "")
+    dec_res = await decline_booking_by_master(db_session, booking.id, master_telegram_id=777001)
+    assert dec_res.ok is True
+    assert dec_res.message == "declined_specific"
+    assert dec_res.booking is not None
+    assert dec_res.booking.status == "awaiting_client_choice"
+    assert dec_res.booking.client_reassign_deadline is not None
+    assert "1" in (dec_res.booking.declined_master_ids or "")
 
-    ok_c, _, reassigned = await client_accept_any_master(db_session, booking.id, client_telegram_id=888777)
-    assert ok_c is True
-    assert reassigned.status == "pending"
-    assert reassigned.is_any_master is True
-    assert reassigned.client_reassign_deadline is None
+    acc_res = await client_accept_any_master(db_session, booking.id, client_telegram_id=888777)
+    assert acc_res.ok is True
+    assert acc_res.booking is not None
+    assert acc_res.booking.status == "pending"
+    assert acc_res.booking.is_any_master is True
+    assert acc_res.booking.client_reassign_deadline is None
 
 
 @pytest.mark.asyncio
 async def test_watchdog_auto_assigns_expired_pending_booking(db_session: AsyncSession):
     target_date = date.today() + timedelta(days=6)
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=666555,
-        client_name="Клиент Таймаут",
-        client_phone="+79995554433",
-        master_id=0,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(12, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=666555,
+            client_name="Клиент Таймаут",
+            client_phone="+79995554433",
+            master_id=0,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(12, 0),
+        )
+    ).booking
     booking.assignment_deadline = datetime.now() - timedelta(minutes=5)
     await db_session.commit()
 
@@ -126,38 +136,42 @@ async def test_cannot_claim_booking_assigned_to_specific_master(db_session: Asyn
     await db_session.commit()
 
     target_date = date.today() + timedelta(days=7)
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=111222,
-        client_name="Клиент К Мастеру 1",
-        client_phone="+79993332211",
-        master_id=1,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(14, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=111222,
+            client_name="Клиент К Мастеру 1",
+            client_phone="+79993332211",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(14, 0),
+        )
+    ).booking
     assert booking.is_any_master is False
     assert booking.master_id == 1
 
-    ok, msg, b_res = await claim_booking_by_master(db_session, booking.id, master_telegram_id=888002)
-    assert ok is False
-    assert "конкретному мастеру" in msg
-    assert b_res.master_id == 1
+    claim_res = await claim_booking_by_master(db_session, booking.id, master_telegram_id=888002)
+    assert claim_res.ok is False
+    assert "конкретному мастеру" in claim_res.message
+    assert claim_res.booking is not None and claim_res.booking.master_id == 1
 
 
 @pytest.mark.asyncio
 async def test_admin_reassign_rejects_busy_or_break_master(db_session: AsyncSession):
     target_date = date.today() + timedelta(days=9)
-    b1 = await create_booking(
-        session=db_session,
-        client_telegram_id=555111,
-        client_name="Запись 1",
-        client_phone="+79991110001",
-        master_id=1,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(12, 0),
-    )
+    b1 = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=555111,
+            client_name="Запись 1",
+            client_phone="+79991110001",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(12, 0),
+        )
+    ).booking
 
     await block_time_interval(
         session=db_session,
@@ -187,26 +201,28 @@ async def test_decline_any_master_returns_all_declined_when_no_masters_left(db_s
     await db_session.commit()
 
     target_date = date.today() + timedelta(days=4)
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999000101,
-        client_name="Клиент Отказ Всех",
-        client_phone="+79990001122",
-        master_id=0,
-        service_id=2,
-        booking_date=target_date,
-        start_time=time(15, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Клиент Отказ Всех",
+            client_phone="+79990001122",
+            master_id=0,
+            service_id=2,
+            booking_date=target_date,
+            start_time=time(15, 0),
+        )
+    ).booking
     first_master_tg = 777001 if booking.master_id == 1 else 777002
     second_master_tg = 777002 if booking.master_id == 1 else 777001
 
-    ok1, status1, _ = await decline_booking_by_master(db_session, booking.id, first_master_tg)
-    assert ok1 is True
-    assert status1 == "declined_any"
+    dec1 = await decline_booking_by_master(db_session, booking.id, first_master_tg)
+    assert dec1.ok is True
+    assert dec1.message == "declined_any"
 
-    ok2, status2, _ = await decline_booking_by_master(db_session, booking.id, second_master_tg)
-    assert ok2 is True
-    assert status2 == "all_declined"
+    dec2 = await decline_booking_by_master(db_session, booking.id, second_master_tg)
+    assert dec2.ok is True
+    assert dec2.message == "all_declined"
 
 
 @pytest.mark.asyncio
@@ -218,16 +234,18 @@ async def test_any_master_does_not_exclude_its_own_reservation(db_session: Async
 
     monkeypatch.setattr(settings, "salon", {**settings.salon, "auto_assign_on_timeout": True})
     target_date = get_salon_now().date() + timedelta(days=3)
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=441122,
-        client_name="Client",
-        client_phone="+79990000000",
-        master_id=0,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(12, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=441122,
+            client_name="Client",
+            client_phone="+79990000000",
+            master_id=0,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(12, 0),
+        )
+    ).booking
     free = await get_free_active_masters(
         db_session, booking.booking_date, booking.start_time, booking.end_time, exclude_booking_id=booking.id
     )
@@ -243,19 +261,22 @@ async def test_stale_client_button_cannot_resurrect_cancelled_booking(db_session
     from core.booking_service import cancel_booking
 
     target_date = get_salon_now().date() + timedelta(days=3)
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=441122,
-        client_name="Client",
-        client_phone="+79990000000",
-        master_id=1,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(12, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=441122,
+            client_name="Client",
+            client_phone="+79990000000",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(12, 0),
+        )
+    ).booking
     await cancel_booking(db_session, booking.id, 441122)
-    accepted, _, updated_booking = await client_accept_any_master(db_session, booking.id, 441122)
-    assert (accepted, updated_booking.status) == (False, "cancelled_by_client")
+    acc_res = await client_accept_any_master(db_session, booking.id, 441122)
+    assert acc_res.booking is not None
+    assert (acc_res.ok, acc_res.booking.status) == (False, "cancelled_by_client")
 
 
 @pytest.mark.asyncio
@@ -383,33 +404,35 @@ async def test_declined_master_cannot_reclaim_broadcast_booking(db_session: Asyn
     await db_session.commit()
 
     target_date = get_salon_now().date() + timedelta(days=3)
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999000101,
-        client_name="Ольга",
-        client_phone="+79991112233",
-        master_id=0,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(13, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Ольга",
+            client_phone="+79991112233",
+            master_id=0,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(13, 0),
+        )
+    ).booking
 
     # Assigned master m1 declines the broadcast booking
-    declined_ok, _, _ = await decline_booking_by_master(db_session, booking.id, 777101)
-    assert declined_ok is True
+    dec_res = await decline_booking_by_master(db_session, booking.id, 777101)
+    assert dec_res.ok is True
 
     # Declined master m1 cannot reclaim it via stale callback
-    reclaim_ok, reclaim_msg, reclaimed_booking = await claim_booking_by_master(db_session, booking.id, 777101)
-    assert reclaim_ok is False
-    assert "отказались" in reclaim_msg.lower()
-    assert reclaimed_booking is not None and reclaimed_booking.status == "pending"
+    reclaim_res = await claim_booking_by_master(db_session, booking.id, 777101)
+    assert reclaim_res.ok is False
+    assert "отказались" in reclaim_res.message.lower()
+    assert reclaim_res.booking is not None and reclaim_res.booking.status == "pending"
 
     # Another free active master can still claim it cleanly
-    claim_ok, _, final_booking = await claim_booking_by_master(db_session, booking.id, 777102)
-    assert claim_ok is True
-    assert final_booking is not None
-    assert final_booking.status == "confirmed"
-    assert final_booking.master_id == m2.id
+    claim_res = await claim_booking_by_master(db_session, booking.id, 777102)
+    assert claim_res.ok is True
+    assert claim_res.booking is not None
+    assert claim_res.booking.status == "confirmed"
+    assert claim_res.booking.master_id == m2.id
 
 
 @pytest.mark.asyncio
@@ -425,21 +448,23 @@ async def test_auto_assign_cancels_instead_of_confirming_after_visit_start(
         {**settings.salon, "timeout_today_minutes": 60, "auto_assign_on_timeout": True},
     )
 
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999000101,
-        client_name="Алина",
-        client_phone="+79991112233",
-        master_id=0,
-        service_id=1,
-        booking_date=booking_day,
-        start_time=time(10, 30),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Алина",
+            client_phone="+79991112233",
+            master_id=0,
+            service_id=1,
+            booking_date=booking_day,
+            start_time=time(10, 30),
+        )
+    ).booking
     assert booking.assignment_deadline == datetime.combine(booking_day, time(10, 30))
 
     # Even if watchdog wakes up after visit start (e.g. downtime), it must cancel rather than confirm
     after_start = datetime.combine(booking_day, time(10, 45))
-    monkeypatch.setattr("core.booking_service.get_salon_now", lambda: after_start)
+    monkeypatch.setattr("core.booking_expiration_service.get_salon_now", lambda: after_start)
     processed = await process_expired_bookings(db_session, None)
     assert processed == 1
 
@@ -455,26 +480,30 @@ async def test_process_expired_bookings_survives_rollback_and_processes_remainin
     from sqlalchemy.exc import SQLAlchemyError
 
     booking_day = date.today() + timedelta(days=3)
-    b1 = await create_booking(
-        session=db_session,
-        client_telegram_id=999000101,
-        client_name="Клиент 1",
-        client_phone="+79991112233",
-        master_id=0,
-        service_id=1,
-        booking_date=booking_day,
-        start_time=time(11, 0),
-    )
-    b2 = await create_booking(
-        session=db_session,
-        client_telegram_id=999000102,
-        client_name="Клиент 2",
-        client_phone="+79991112244",
-        master_id=0,
-        service_id=1,
-        booking_date=booking_day,
-        start_time=time(14, 0),
-    )
+    b1 = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Клиент 1",
+            client_phone="+79991112233",
+            master_id=0,
+            service_id=1,
+            booking_date=booking_day,
+            start_time=time(11, 0),
+        )
+    ).booking
+    b2 = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000102,
+            client_name="Клиент 2",
+            client_phone="+79991112244",
+            master_id=0,
+            service_id=1,
+            booking_date=booking_day,
+            start_time=time(14, 0),
+        )
+    ).booking
     past_deadline = datetime(2000, 1, 1)
     b1.assignment_deadline = past_deadline
     b2.assignment_deadline = past_deadline
@@ -501,3 +530,228 @@ async def test_process_expired_bookings_survives_rollback_and_processes_remainin
     await db_session.refresh(b2)
     assert b1.status == "pending"
     assert b2.status == "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_admin_claim_not_registered_does_not_edit_message():
+    """Verify unauthorized master claims do not overwrite or erase public broadcast cards."""
+    from handlers.master import cb_master_claim
+
+    call = MagicMock()
+    call.from_user.id = 12345
+    call.data = "master_claim:99"
+    call.answer = AsyncMock()
+    call.message.edit_text = AsyncMock()
+
+    with patch(
+        "core.booking_assignment_service.claim_booking_by_master",
+        new_callable=AsyncMock,
+    ) as mock_claim:
+        mock_claim.return_value = MasterActionResult(
+            ok=False,
+            message="Вы не зарегистрированы как мастер студии",
+            booking=None,
+        )
+        with patch("handlers.master.get_session") as mock_maker:
+            mock_session = AsyncMock()
+            mock_maker.return_value.__aenter__.return_value = mock_session
+
+            await cb_master_claim(call)
+
+            call.answer.assert_called_once_with("Вы не зарегистрированы как мастер студии", show_alert=True)
+            call.message.edit_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_pending_reservation_blocks_slot_in_free_masters_search(db_session):
+    """Verify that a pending any-master reservation blocks its assigned slot from other queries."""
+    target_date = get_salon_now().date() + timedelta(days=4)
+    b = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=888111,
+            client_name="Клиент 1",
+            client_phone="+79991112233",
+            master_id=0,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(14, 0),
+        )
+    ).booking
+    assert b.master_id == 1
+    assert b.status == "pending"
+
+    free = await get_free_active_masters(
+        db_session, target_date, time(14, 0), time(15, 0)
+    )
+    free_ids = [m.id for m in free]
+    assert 1 not in free_ids, "Master 1 must be occupied by pending reservation"
+
+    free_self = await get_free_active_masters(
+        db_session, target_date, time(14, 0), time(15, 0), exclude_booking_id=b.id
+    )
+    assert any(m.id == 1 for m in free_self)
+
+
+@pytest.mark.asyncio
+async def test_cannot_decline_cancelled_or_completed_booking(db_session):
+    """Verify masters cannot decline already cancelled or completed orders."""
+    target_date = get_salon_now().date() + timedelta(days=4)
+    b = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=888112,
+            client_name="Клиент 2",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(11, 0),
+        )
+    ).booking
+    await cancel_booking(db_session, b.id, actor_telegram_id=5568814893, is_admin_action=True)
+    await db_session.refresh(b)
+    assert b.status == "cancelled_by_admin"
+
+    m1 = await db_session.get(Master, 1)
+    m1.telegram_id = 777001
+    await db_session.commit()
+
+    dec_res = await decline_booking_by_master(db_session, b.id, 777001)
+    assert dec_res.ok is False
+    assert "Нельзя отклонить заказ в статусе" in dec_res.message
+    assert dec_res.booking is not None and dec_res.booking.declined_master_ids is None
+
+
+@pytest.mark.asyncio
+async def test_admin_reassign_booking_rejects_cancelled_or_completed(db_session):
+    """Verify administrator cannot reassign already cancelled or completed orders."""
+    target_date = get_salon_now().date() + timedelta(days=4)
+    b = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=888113,
+            client_name="Клиент 3",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(12, 0),
+        )
+    ).booking
+    await cancel_booking(db_session, b.id, actor_telegram_id=5568814893, is_admin_action=True)
+
+    with pytest.raises(ValueError, match="Невозможно переназначить запись в статусе"):
+        await admin_reassign_booking(db_session, b.id, new_master_id=2, admin_telegram_id=5568814893)
+
+
+@pytest.mark.asyncio
+async def test_client_accept_any_master_when_no_other_masters_free(db_session):
+    """Verify accepting any master fails gracefully without locking previous master when none are free."""
+    all_masters = (await db_session.execute(select(Master))).scalars().all()
+    for m in all_masters:
+        if m.id != 1:
+            m.is_active = False
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=4)
+    b = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=888114,
+            client_name="Клиент 4",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(13, 0),
+        )
+    ).booking
+    b.status = "awaiting_client_choice"
+    b.declined_master_ids = "1"
+    await db_session.commit()
+
+    acc_res = await client_accept_any_master(db_session, b.id, client_telegram_id=888114)
+    assert acc_res.ok is False
+    assert "нет других свободных мастеров" in acc_res.message
+    await db_session.refresh(b)
+    assert b.status == "awaiting_client_choice"
+
+
+@pytest.mark.asyncio
+async def test_all_masters_declined_releases_slot(db_session):
+    """Verify that when all masters decline an any-master booking, the order is cancelled and slot freed."""
+    all_masters = (await db_session.execute(select(Master))).scalars().all()
+    for m in all_masters:
+        if m.id != 1:
+            m.is_active = False
+    m1 = await db_session.get(Master, 1)
+    m1.telegram_id = 777005
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=4)
+    b = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=888115,
+            client_name="Клиент 5",
+            client_phone="+79991112233",
+            master_id=0,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(15, 0),
+        )
+    ).booking
+    assert b.master_id == 1
+
+    dec_res = await decline_booking_by_master(db_session, b.id, 777005)
+    assert dec_res.ok is True
+    assert dec_res.message == "all_declined"
+    assert dec_res.booking is not None
+    assert dec_res.booking.status == "cancelled_by_admin"
+    assert dec_res.booking.assignment_deadline is None
+
+    free = await get_free_active_masters(db_session, target_date, time(15, 0), time(16, 0))
+    assert any(m.id == 1 for m in free)
+
+
+@pytest.mark.asyncio
+async def test_expired_pending_booking_cancels_when_no_masters_free(db_session, monkeypatch):
+    """Verify expired bookings without auto-assignment are cancelled rather than hanging indefinitely."""
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "auto_assign_on_timeout": False})
+
+    target_date = get_salon_now().date() + timedelta(days=4)
+    b_pending = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=888116,
+            client_name="Клиент 6",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(16, 0),
+        )
+    ).booking
+    b_pending.assignment_deadline = datetime.now() - timedelta(minutes=15)
+    await db_session.commit()
+
+    processed = await process_expired_bookings(db_session, bot=None)
+    assert processed >= 1
+    await db_session.refresh(b_pending)
+    assert b_pending.status == "cancelled_by_admin"
+    assert b_pending.assignment_deadline is None
+
+
+@pytest.mark.asyncio
+async def test_bind_master_by_telegram_duplicate_protection(db_session):
+    from core.catalog_service import bind_master_by_telegram
+
+    m1 = Master(full_name="Мастер А", specialization="Маникюр", experience_years=2, telegram_username="duplicate_user", is_active=True)
+    m2 = Master(full_name="Мастер Б", specialization="Педикюр", experience_years=4, telegram_username="duplicate_user", is_active=True)
+    db_session.add_all([m1, m2])
+    await db_session.commit()
+
+    claimed = await bind_master_by_telegram(db_session, 777666555, "duplicate_user")
+    assert claimed is not None
+    assert claimed.telegram_id == 777666555

@@ -309,16 +309,18 @@ async def test_slot_offered_with_45_minute_step_can_be_booked(db_session: AsyncS
     day = get_salon_now().date() + timedelta(days=3)
     slots = await get_available_slots(db_session, 1, 1, day)
     assert "11:30" in [slot["start_time"] for slot in slots]
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=441122,
-        client_name="Client",
-        client_phone="+79990000000",
-        master_id=1,
-        service_id=1,
-        booking_date=day,
-        start_time=time(11, 30),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=441122,
+            client_name="Client",
+            client_phone="+79990000000",
+            master_id=1,
+            service_id=1,
+            booking_date=day,
+            start_time=time(11, 30),
+        )
+    ).booking
     assert booking.start_time == time(11, 30)
 
 
@@ -368,3 +370,105 @@ async def test_working_hours_update_syncs_slot_availability_and_validation(clien
         headers={"X-Dev-User-Id": "999000101"},
     )
     assert late_res.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_block_time_interval_raises_value_error_for_nonexistent_master(db_session):
+    """Verify that blocking an interval for an invalid master raises a clear ValueError instead of DB error."""
+    target_date = get_salon_now().date() + timedelta(days=4)
+    with pytest.raises(ValueError, match="не найден или деактивирован"):
+        await block_time_interval(
+            session=db_session,
+            master_id=999999,
+            block_date=target_date,
+            start_time=time(17, 0),
+            end_time=time(18, 0),
+            admin_telegram_id=5568814893,
+        )
+
+
+@pytest.mark.asyncio
+async def test_batch_block_all_masters_atomic_rollback_on_conflict(db_session):
+    """Verify salon-wide interval blocking is atomic: if any master has a conflict, no intervals are committed."""
+    from sqlalchemy import select
+
+    from core.models import BlockedInterval
+    from core.schedule_service import block_all_masters_time_interval
+
+    m1 = await db_session.get(Master, 1)
+    m2 = await db_session.get(Master, 2)
+    m1.is_active = True
+    m2.is_active = True
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=4)
+    b2 = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=888117,
+            client_name="Клиент 7",
+            client_phone="+79991112233",
+            master_id=2,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(17, 0),
+        )
+    ).booking
+    b2.status = "confirmed"
+    await db_session.commit()
+
+    with pytest.raises(ValueError, match="уже есть активная запись"):
+        await block_all_masters_time_interval(
+            session=db_session,
+            block_date=target_date,
+            start_time=time(17, 0),
+            end_time=time(18, 0),
+            reason="Санитарный час",
+            admin_telegram_id=5568814893,
+        )
+
+    res = await db_session.execute(
+        select(BlockedInterval).where(
+            BlockedInterval.booking_date == target_date,
+            BlockedInterval.start_time == time(17, 0),
+        )
+    )
+    assert len(res.scalars().all()) == 0, "No partial intervals should be persisted on conflict"
+
+
+def test_update_salon_settings_concurrent_threads_do_not_lose_updates(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time as time_mod
+    from concurrent.futures import ThreadPoolExecutor
+
+    import core.salon_settings_service as salon_svc
+
+    cfg_path = tmp_path / "salon_concurrent.json"
+    cfg_path.write_text(json.dumps({"salon": dict(salon_svc.settings.salon)}), encoding="utf-8")
+
+    orig_json_load = salon_svc.json.load
+    load_count = 0
+    count_lock = threading.Lock()
+
+    def slow_json_load(fp):
+        nonlocal load_count
+        with count_lock:
+            load_count += 1
+        time_mod.sleep(0.05)
+        return orig_json_load(fp)
+
+    monkeypatch.setattr(salon_svc.json, "load", slow_json_load)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(salon_svc.update_salon_settings, {"address": "Ул. Первая, 1"}, cfg_path)
+        f2 = pool.submit(salon_svc.update_salon_settings, {"phone": "+7 (999) 777-88-99"}, cfg_path)
+        f1.result()
+        f2.result()
+
+    persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert load_count == 2
+    assert persisted["salon"]["address"] == "Ул. Первая, 1"
+    assert persisted["salon"]["phone"] == "+7 (999) 777-88-99"
+    assert salon_svc.settings.salon["address"] == "Ул. Первая, 1"
+    assert salon_svc.settings.salon["phone"] == "+7 (999) 777-88-99"

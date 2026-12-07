@@ -83,3 +83,10 @@ def test_single_instance_lock_pid_check():
     assert SingleInstanceLock._is_pid_running(current_pid) is True
     assert SingleInstanceLock._is_pid_running(0) is False
     assert SingleInstanceLock._is_pid_running(-1) is False
+
+
+def test_single_instance_lock_windows_process_alive_check():
+    assert SingleInstanceLock._is_pid_running(os.getpid()) is True
+    assert SingleInstanceLock._is_pid_running(99999999) is False
+    assert SingleInstanceLock._is_pid_running(0) is False
+    assert SingleInstanceLock._is_pid_running(-5) is False

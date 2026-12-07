@@ -6,18 +6,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import BigInteger, insert, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-import api.routes_client as routes_client
 from api.admin_common import handle_admin_service_error as _handle_admin_service_error
 from api.app import app
 from core.booking_service import _is_active_slot_integrity_error, create_booking
-from core.config import settings
+from core.config import get_salon_now, settings
 from core.database import _run_alembic_upgrade, get_db
 from core.exceptions import BookingConflictError, EntityNotFoundError
-from core.models import Booking, Master, NotificationOutbox
+from core.models import Booking, BookingMessage, Master, NotificationOutbox, Service, User
 from notifiers.outbox_worker import process_notification_outbox
 
 
@@ -31,7 +30,7 @@ async def test_any_master_duplicate_booking_blocked_and_idempotency_key_replays(
         send_message=AsyncMock(return_value=SimpleNamespace(message_id=1001)),
         edit_message_text=AsyncMock(),
     )
-    monkeypatch.setattr(routes_client, "telegram_bot_instance", mock_bot)
+    monkeypatch.setattr(app.state, "bot", mock_bot, raising=False)
 
     target_date = (date.today() + timedelta(days=4)).strftime("%Y-%m-%d")
     payload = {
@@ -232,16 +231,18 @@ async def test_transactional_outbox_persists_and_retries_failed_notifications(
     await db_session.commit()
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
 
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999000105,
-        client_name="Ольга",
-        client_phone="+79991234567",
-        master_id=masters[0].id,
-        service_id=2,
-        booking_date=date.today() + timedelta(days=3),
-        start_time=time(12, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000105,
+            client_name="Ольга",
+            client_phone="+79991234567",
+            master_id=masters[0].id,
+            service_id=2,
+            booking_date=date.today() + timedelta(days=3),
+            start_time=time(12, 0),
+        )
+    ).booking
 
     outbox = (
         await db_session.execute(
@@ -616,3 +617,204 @@ async def test_db_session_enforces_sqlite_foreign_keys(db_session: AsyncSession)
     with pytest.raises(IntegrityError):
         await db_session.commit()
     await db_session.rollback()
+
+
+def test_models_use_biginteger_for_telegram_ids():
+    """Verify telegram_id columns use BigInteger for 64-bit Telegram IDs."""
+    assert isinstance(User.__table__.c.telegram_id.type, BigInteger)
+    assert isinstance(Master.__table__.c.telegram_id.type, BigInteger)
+    assert isinstance(BookingMessage.__table__.c.chat_id.type, BigInteger)
+
+
+def test_alembic_initial_migration_creates_full_schema_on_empty_db(tmp_path, monkeypatch):
+    """Verify initial Alembic migration upgrades a fresh empty database to head cleanly."""
+    from alembic.config import Config
+
+    from alembic import command
+
+    repo_root = Path(__file__).resolve().parent.parent
+    db_path = tmp_path / "alembic_fresh.db"
+    monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{db_path}")
+
+    cfg = Config(str(repo_root / "alembic.ini"))
+    command.upgrade(cfg, "head")
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert {"users", "masters", "services", "bookings", "blocked_intervals", "booking_messages"} <= tables
+        booking_cols = {row[1] for row in conn.execute("PRAGMA table_info(bookings)").fetchall()}
+        assert {"price", "is_any_master", "declined_master_ids"} <= booking_cols
+        indexes = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_unique_active_master_slot" in indexes
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_integrity_error_re_raised_for_non_slot_failures(db_session, monkeypatch):
+    """Verify that IntegrityError not related to slot uniqueness is re-raised and NOT masked as slot conflict."""
+    master = Master(telegram_id=9998881, full_name="Master Lena", is_active=True)
+    service = Service(name="Manicure", price=2500.0, duration_minutes=60, is_active=True)
+    db_session.add_all([master, service])
+    await db_session.commit()
+    await db_session.refresh(master)
+    await db_session.refresh(service)
+
+    async def mock_failing_commit():
+        await db_session.execute(
+            insert(User).values(telegram_id=1234567, full_name="BOOKING_MASTER_INTERVAL_OVERLAP")
+        )
+
+    monkeypatch.setattr(db_session, "commit", mock_failing_commit)
+
+    target_date = get_salon_now().date() + timedelta(days=2)
+    with pytest.raises(IntegrityError) as failure:
+        await create_booking(
+            session=db_session,
+            client_telegram_id=1234567,
+            client_name="Test Client",
+            client_phone="+79991234567",
+            master_id=master.id,
+            service_id=service.id,
+            booking_date=target_date,
+            start_time=time(12, 0),
+        )
+    assert str(failure.value.orig) == "UNIQUE constraint failed: users.telegram_id"
+    assert "BOOKING_MASTER_INTERVAL_OVERLAP" in str(failure.value)
+
+
+@pytest.mark.asyncio
+async def test_init_db_runs_alembic_and_enforces_numeric_price_and_text_declined_masters(tmp_path, monkeypatch):
+    from decimal import Decimal
+
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    import core.database as database
+    from core.catalog_service import create_service
+    from core.models import Base
+
+    db_file = tmp_path / "migrated.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    temp_engine = create_async_engine(db_url, echo=False)
+    temp_session_maker = async_sessionmaker(temp_engine, expire_on_commit=False)
+
+    monkeypatch.setattr(settings, "database_url", db_url)
+    monkeypatch.setattr(database, "engine", temp_engine)
+    monkeypatch.setattr(database, "async_session_maker", temp_session_maker)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    def fail_create_all(*args, **kwargs):
+        raise AssertionError("Base.metadata.create_all must not run during init_db()")
+
+    monkeypatch.setattr(Base.metadata, "create_all", fail_create_all)
+
+    try:
+        await database.init_db()
+
+        async with temp_session_maker() as session:
+            from alembic.config import Config as AlembicConfig
+            from alembic.script import ScriptDirectory
+
+            expected_head = ScriptDirectory.from_config(
+                AlembicConfig(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+            ).get_current_head()
+            rev = (await session.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
+            assert rev == expected_head
+
+            ddl_bookings = (
+                await session.execute(
+                    text("SELECT sql FROM sqlite_master WHERE type='table' AND name='bookings'")
+                )
+            ).scalar_one()
+            assert "NUMERIC(10, 2)" in ddl_bookings.upper()
+            assert "DECLINED_MASTER_IDS TEXT" in ddl_bookings.upper()
+
+            svc = await create_service(
+                session,
+                category="Нейл",
+                name="Точный расчёт",
+                price=Decimal("2150.75"),
+                admin_telegram_id=5568814893,
+            )
+            assert svc.price == Decimal("2150.75")
+
+            long_declined = ",".join(str(i) for i in range(100, 220))
+            assert len(long_declined) > 400
+
+            target_day = get_salon_now().date() + timedelta(days=3)
+            b1 = (
+                await create_booking(
+                    session,
+                    client_telegram_id=777001,
+                    client_name="Test Precision",
+                    client_phone="+79990001122",
+                    master_id=1,
+                    service_id=svc.id,
+                    booking_date=target_day,
+                    start_time=time(10, 0),
+                )
+            ).booking
+            b1.declined_master_ids = long_declined
+            await session.commit()
+
+            refreshed = await session.get(Booking, b1.id)
+            assert refreshed is not None
+            assert refreshed.price == Decimal("2150.75")
+            assert refreshed.declined_master_ids == long_declined
+
+            with pytest.raises(ValueError):
+                await create_booking(
+                    session,
+                    client_telegram_id=777002,
+                    client_name="Conflict User",
+                    client_phone="+79990001123",
+                    master_id=1,
+                    service_id=svc.id,
+                    booking_date=target_day,
+                    start_time=time(10, 0),
+                )
+
+            refreshed.status = "cancelled_by_client"
+            await session.commit()
+
+            b2 = (
+                await create_booking(
+                    session,
+                    client_telegram_id=777002,
+                    client_name="Replacement User",
+                    client_phone="+79990001123",
+                    master_id=1,
+                    service_id=svc.id,
+                    booking_date=target_day,
+                    start_time=time(10, 0),
+                )
+            ).booking
+            assert b2.id != refreshed.id
+    finally:
+        await temp_engine.dispose()
+
+
+def test_alembic_upgrade_preserves_app_root_logger_and_file_handler(tmp_path):
+    import logging
+    from logging.handlers import RotatingFileHandler
+
+    from core.logger import setup_logger
+
+    setup_logger("test_alembic_logging")
+    root_logger = logging.getLogger()
+    assert root_logger.level == logging.INFO
+    assert any(isinstance(h, RotatingFileHandler) for h in root_logger.handlers)
+
+    db_file = tmp_path / "logging_check.db"
+    _run_alembic_upgrade(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+
+    assert root_logger.level == logging.INFO
+    assert any(isinstance(h, RotatingFileHandler) for h in root_logger.handlers)

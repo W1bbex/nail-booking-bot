@@ -159,14 +159,14 @@ async def test_idempotent_confirm_and_live_bot_card_sync(
 ):
     from unittest.mock import AsyncMock, MagicMock
 
-    import api.routes_client as routes_client
+    from api.app import app
 
     mock_bot = MagicMock()
     sent_msg = MagicMock()
     sent_msg.message_id = 777888
     mock_bot.send_message = AsyncMock(return_value=sent_msg)
     mock_bot.edit_message_text = AsyncMock()
-    monkeypatch.setattr(routes_client, "telegram_bot_instance", mock_bot)
+    monkeypatch.setattr(app.state, "bot", mock_bot, raising=False)
 
     target_date = (date.today() + timedelta(days=10)).strftime("%Y-%m-%d")
 
@@ -476,6 +476,8 @@ def test_miniapp_toggle_service_active_preserves_admin_date_and_client_inputs():
     admin_modules_js = "\n".join(
         (miniapp_dir / name).read_text(encoding="utf-8")
         for name in (
+            "client_booking.js",
+            "client_bookings.js",
             "admin.js",
             "admin_analytics.js",
             "admin_services.js",
@@ -570,6 +572,8 @@ def test_miniapp_scripts_expose_all_html_handlers():
         for src in re.findall(r'<script\s+src="([^"]+)"', html)
         if not src.startswith("http")
     ]
+    assert "client_booking.js" in local_scripts
+    assert "client_bookings.js" in local_scripts
     assert "admin_services.js" in local_scripts
     assert "admin_masters.js" in local_scripts
     assert "admin_analytics.js" in local_scripts
@@ -707,16 +711,18 @@ async def test_deactivate_master_blocked_with_pending_booking_allowed_with_confi
     from core.config import get_salon_now
 
     target_date = get_salon_now().date() + timedelta(days=4)
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999000101,
-        client_name="Марина",
-        client_phone="+79991112233",
-        master_id=1,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(11, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Марина",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(11, 0),
+        )
+    ).booking
     assert booking.status == "pending"
 
     with pytest.raises(ValueError, match="неподтверждённая запись"):
@@ -745,8 +751,10 @@ def test_miniapp_date_strip_uses_inclusive_horizon_and_success_uses_snapshot():
     if not node_bin:
         pytest.skip("Node.js runtime not available")
 
-    app_js = (Path(__file__).resolve().parents[1] / "miniapp" / "app.js").read_text(encoding="utf-8")
-    body = app_js.split("// Start application on DOM content loaded", 1)[0]
+    miniapp_dir = Path(__file__).resolve().parents[1] / "miniapp"
+    app_js = (miniapp_dir / "app.js").read_text(encoding="utf-8")
+    client_booking_js = (miniapp_dir / "client_booking.js").read_text(encoding="utf-8")
+    body = app_js.split("// Start application on DOM content loaded", 1)[0] + "\n" + client_booking_js
 
     harness = f"""
 const elementsById = {{
@@ -809,4 +817,146 @@ pending.then(() => {{
     assert "10.12.2026 в 10:00" in parsed["successHtml"]
     assert "12.12.2026" not in parsed["successHtml"]
     assert "16:30" not in parsed["successHtml"]
+
+
+@pytest.mark.asyncio
+async def test_safe_edit_text_ignores_harmless_and_logs_unexpected_errors(caplog):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from aiogram.exceptions import TelegramBadRequest
+
+    from handlers.telegram_utils import safe_edit_text
+
+    msg_ok = MagicMock()
+    msg_ok.edit_text = AsyncMock()
+    assert await safe_edit_text(msg_ok, "<b>ok</b>") is True
+
+    msg_not_modified = MagicMock()
+    msg_not_modified.edit_text = AsyncMock(
+        side_effect=TelegramBadRequest(method=MagicMock(), message="Bad Request: message is not modified")
+    )
+    with caplog.at_level("WARNING"):
+        assert await safe_edit_text(msg_not_modified, "<b>same</b>") is False
+    assert caplog.records == []
+
+    msg_crash = MagicMock()
+    msg_crash.edit_text = AsyncMock(side_effect=RuntimeError("network glitch"))
+    with caplog.at_level("WARNING"):
+        assert await safe_edit_text(msg_crash, "<b>fail</b>") is False
+    assert any("network glitch" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_cmd_start_resolves_master_by_telegram_id_without_username(db_session, monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    from core.models import Master
+    from handlers.client import handle_start
+
+    master = Master(
+        full_name="Светлана Мастер",
+        specialization="Дизайн",
+        experience_years=4,
+        telegram_id=987654321,
+        telegram_username=None,
+        is_active=True,
+    )
+    db_session.add(master)
+    await db_session.commit()
+
+    @asynccontextmanager
+    async def mock_get_session():
+        yield db_session
+
+    monkeypatch.setattr("handlers.client.get_session", mock_get_session)
+
+    msg = MagicMock()
+    msg.from_user.id = 987654321
+    msg.from_user.username = None
+    msg.answer = AsyncMock()
+
+    await handle_start(msg)
+    msg.answer.assert_called_once()
+    assert "СВЕТЛАНА МАСТЕР" in msg.answer.call_args[0][0]
+
+
+@pytest.mark.asyncio
+async def test_client_cancellation_debounce_handles_already_cancelled_gracefully(db_session, monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    from core.booking_service import cancel_booking, create_booking
+    from core.config import get_salon_now
+    from handlers.client import cb_client_cancel_confirm
+
+    target_date = get_salon_now().date() + timedelta(days=2)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Тестовая Дарья",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(12, 0),
+        )
+    ).booking
+    await cancel_booking(db_session, booking.id, 999000101)
+
+    @asynccontextmanager
+    async def mock_get_session():
+        yield db_session
+
+    monkeypatch.setattr("handlers.client.get_session", mock_get_session)
+
+    call = MagicMock()
+    call.data = f"client_cancel:{booking.id}:confirm"
+    call.from_user.id = 999000101
+    call.message.edit_text = AsyncMock()
+    call.answer = AsyncMock()
+    call.bot = None
+
+    await cb_client_cancel_confirm(call)
+
+    call.answer.assert_called_with("Запись уже отменена")
+    call.message.edit_text.assert_called_once()
+    assert "уже была отменена ранее" in call.message.edit_text.call_args[0][0]
+
+
+@pytest.mark.asyncio
+async def test_admin_unblock_cmd_with_botname_suffix(db_session, monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    from core.config import get_salon_now
+    from core.schedule_service import block_time_interval
+    from handlers.admin_catalog import handle_unblock_id_cmd
+
+    target_date = get_salon_now().date() + timedelta(days=3)
+    block = await block_time_interval(
+        session=db_session,
+        master_id=1,
+        block_date=target_date,
+        start_time=time(10, 0),
+        end_time=time(11, 0),
+        reason="Перерыв",
+        admin_telegram_id=5568814893,
+    )
+
+    @asynccontextmanager
+    async def mock_get_session():
+        yield db_session
+
+    monkeypatch.setattr("handlers.admin_catalog.get_session", mock_get_session)
+
+    msg = MagicMock()
+    msg.text = f"/unblock_{block.id}@my_salon_bot"
+    msg.from_user.id = 5568814893
+    msg.answer = AsyncMock()
+
+    await handle_unblock_id_cmd(msg)
+    msg.answer.assert_called_once()
+    assert f"#{block.id} успешно разблокирован" in msg.answer.call_args[0][0]
 

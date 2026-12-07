@@ -55,11 +55,18 @@ async def permission_data(db_session, tmp_path, monkeypatch):
     master.user_id = master_user.id
     master.telegram_id = MASTER_ID
     await db_session.commit()
-    booking = await booking_service.create_booking(
-        session=db_session, client_telegram_id=999000101,
-        client_name="Test client", client_phone="+79990000000",
-        master_id=1, service_id=2, booking_date=date.today() + timedelta(days=2), start_time=time(11),
-    )
+    booking = (
+        await booking_service.create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Test client",
+            client_phone="+79990000000",
+            master_id=1,
+            service_id=2,
+            booking_date=date.today() + timedelta(days=2),
+            start_time=time(11),
+        )
+    ).booking
     assert booking.id == 1
     return config
 
@@ -130,3 +137,22 @@ async def test_master_keeps_identity_and_access_to_client_catalog(client, permis
     assert identity.json()["is_admin"] is False
     assert (await client.get("/api/services", headers=headers)).status_code == 200
     assert (await client.get("/api/masters", headers=headers)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_catalog_admin_permission_enforcement(db_session):
+    from core.catalog_service import create_master, create_service, update_master, update_service
+
+    non_admin_id = 123456789
+
+    with pytest.raises(PermissionError, match="Недостаточно прав администратора"):
+        await create_master(db_session, "Тест Мастер", "Маникюр", admin_telegram_id=non_admin_id)
+
+    with pytest.raises(PermissionError, match="Недостаточно прав администратора"):
+        await update_master(db_session, master_id=1, full_name="Новое имя", admin_telegram_id=non_admin_id)
+
+    with pytest.raises(PermissionError, match="Недостаточно прав администратора"):
+        await create_service(db_session, "Категория", "Услуга", admin_telegram_id=non_admin_id)
+
+    with pytest.raises(PermissionError, match="Недостаточно прав администратора"):
+        await update_service(db_session, service_id=1, name="Новая услуга", admin_telegram_id=non_admin_id)

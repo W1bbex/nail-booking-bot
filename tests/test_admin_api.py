@@ -151,3 +151,81 @@ def test_all_api_routes_declare_typed_openapi_response_schemas():
                 missing_schema.append(f"{method.upper()} {path}")
 
     assert missing_schema == [], f"API routes missing typed OpenAPI response schema: {missing_schema}"
+
+
+@pytest.mark.asyncio
+async def test_admin_bookings_pagination(client, db_session):
+    from datetime import time
+
+    from core.booking_service import create_booking
+    from core.config import get_salon_now
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    for i in range(5):
+        await create_booking(
+            session=db_session,
+            client_telegram_id=777000 + i,
+            client_name=f"Клиент {i}",
+            client_phone=f"+7999000110{i}",
+            master_id=1,
+            service_id=2,
+            booking_date=target_date,
+            start_time=time(10 + i, 0),
+        )
+
+    res1 = await client.get("/api/admin/bookings?limit=2&offset=0", headers={"X-Dev-User-Id": "5568814893"})
+    assert res1.status_code == 200
+    data1 = res1.json()
+    assert len(data1) == 2
+
+    res2 = await client.get("/api/admin/bookings?limit=2&offset=2", headers={"X-Dev-User-Id": "5568814893"})
+    assert res2.status_code == 200
+    data2 = res2.json()
+    assert len(data2) == 2
+
+    ids1 = {b["id"] for b in data1}
+    ids2 = {b["id"] for b in data2}
+    assert ids1.isdisjoint(ids2)
+
+
+@pytest.mark.asyncio
+async def test_manual_booking_phone_normalization_and_master_notification(client, db_session, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from core.config import get_salon_now
+    from core.models import Booking, Master
+
+    m1 = await db_session.get(Master, 1)
+    m1.telegram_id = 99912345
+    await db_session.commit()
+
+    mock_sent_msg = MagicMock()
+    mock_sent_msg.message_id = 12345
+    mock_bot = MagicMock()
+    mock_bot.send_message = AsyncMock(return_value=mock_sent_msg)
+    monkeypatch.setattr(app.state, "bot", mock_bot, raising=False)
+
+    target_date = (get_salon_now().date() + timedelta(days=6)).strftime("%Y-%m-%d")
+
+    res = await client.post(
+        "/api/admin/manual-booking",
+        json={
+            "master_id": 1,
+            "service_id": 1,
+            "date": target_date,
+            "start_time": "15:00",
+            "client_name": "Тестовая Дарья",
+            "client_phone": "+7 (999) 111-22-33",
+            "comment": "Запись по звонку",
+        },
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res.status_code == 200
+    b_id = res.json()["booking_id"]
+
+    b = await db_session.get(Booking, b_id)
+    assert b is not None
+    assert b.client_user_id == 1
+
+    sent_chats = [call.kwargs.get("chat_id") or (call.args[0] if call.args else None) for call in mock_bot.send_message.call_args_list]
+    assert 99912345 in sent_chats

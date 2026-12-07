@@ -187,3 +187,40 @@ def test_run_bat_checks_deps_installed_marker():
     run_bat = (Path(__file__).resolve().parents[1] / "run.bat").read_text(encoding="utf-8")
     assert ".deps_installed" in run_bat
     assert ":INSTALL_DEPS" in run_bat
+
+
+def test_launcher_and_wizard_console_input_oserror_fallback():
+    """Verify interactive menus gracefully fall back to text prompts when console mode is unavailable."""
+    from unittest.mock import patch
+
+    import wizard_ui
+
+    with patch("console_mouse.ConsoleInput.__enter__", side_effect=OSError("Console mode not supported")):
+        with patch("launcher.show_menu"), patch("builtins.input", return_value="1"):
+            choice = launcher.choose_action()
+            assert choice == "1"
+
+        with patch("builtins.input", return_value="2"):
+            res = wizard_ui.choose("Title", [("1", "First"), ("2", "Second")], ["Desc"])
+            assert res == "2"
+
+
+def test_launcher_preview_handles_missing_config_cleanly(monkeypatch, capsys):
+    import tempfile
+    from pathlib import Path
+
+    popen_called = False
+
+    def fake_popen(*args, **kwargs):
+        nonlocal popen_called
+        popen_called = True
+        raise AssertionError("Popen must not be called when config.json is missing")
+
+    with tempfile.TemporaryDirectory() as td:
+        monkeypatch.setattr(launcher, "ROOT", Path(td))
+        monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
+        launcher.preview()
+
+    out = capsys.readouterr().out
+    assert "Файл конфигурации не найден" in out
+    assert popen_called is False

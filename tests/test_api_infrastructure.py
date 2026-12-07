@@ -18,14 +18,12 @@ def test_get_bot_from_app_state():
     assert result is mock_bot
 
 
-def test_get_bot_fallback_when_app_state_empty(monkeypatch):
+def test_get_bot_returns_none_when_app_state_empty():
     mock_request = MagicMock()
     del mock_request.app.state.bot
-    mock_bot = MagicMock()
-    monkeypatch.setattr("api.routes_client.telegram_bot_instance", mock_bot)
 
     result = get_bot(mock_request)
-    assert result is mock_bot
+    assert result is None
 
 
 @pytest.mark.asyncio
@@ -78,3 +76,31 @@ def test_alembic_config_resolves():
     alembic_cfg = Config(str(alembic_ini))
     url = alembic_cfg.get_main_option("sqlalchemy.url")
     assert url is not None
+
+
+@pytest.mark.asyncio
+async def test_wait_for_db_ready_blocks_until_event_or_detects_server_exit():
+    import asyncio
+
+    from bot import wait_for_db_ready
+
+    ready_event = asyncio.Event()
+
+    async def healthy_server():
+        await asyncio.sleep(0.1)
+
+    server_task = asyncio.create_task(healthy_server())
+    wait_task = asyncio.create_task(wait_for_db_ready(server_task, ready_event))
+    await asyncio.sleep(0.01)
+    assert not wait_task.done()
+
+    ready_event.set()
+    assert await wait_task is True
+    await server_task
+
+    async def crashing_server():
+        await asyncio.sleep(0.01)
+
+    never_ready = asyncio.Event()
+    crashed_task = asyncio.create_task(crashing_server())
+    assert await wait_for_db_ready(crashed_task, never_ready) is False
