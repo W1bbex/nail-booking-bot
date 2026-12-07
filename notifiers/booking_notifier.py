@@ -1,11 +1,11 @@
 import logging
-from typing import Any, Dict, List, Optional, Set, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
+from core.booking_service import get_booking_with_relations
 from core.logger import setup_logger
 from core.models import Booking
 from notifiers.outbox_store import claim_outbox_if_needed, sync_outbox_delivery
@@ -52,6 +52,122 @@ def _init_delivery_tracking(
     return effective_skip, handled_keys
 
 
+@dataclass
+class _DeliveryContext:
+    session: AsyncSession
+    bot: Any
+    booking: Booking
+    skip_keys: Set[Any]
+    handled_keys: Set[str]
+    errors: List[str] = field(default_factory=list)
+    permanent_errors: List[str] = field(default_factory=list)
+
+    @property
+    def tracking_kwargs(self) -> Dict[str, Any]:
+        return {
+            "skip_keys": self.skip_keys,
+            "handled_keys": self.handled_keys,
+            "permanent_errors": self.permanent_errors,
+        }
+
+    async def sync_cards(self) -> None:
+        self.errors.extend(
+            await sync_booking_messages(
+                self.session,
+                self.bot,
+                self.booking.id,
+                **self.tracking_kwargs,
+            )
+        )
+
+    async def notify_admins(self, text: str, **kwargs: Any) -> None:
+        self.errors.extend(
+            await notify_admins(
+                self.bot,
+                text,
+                booking_id=self.booking.id,
+                **self.tracking_kwargs,
+                **kwargs,
+            )
+        )
+
+    async def notify_client(self, text: str, **kwargs: Any) -> None:
+        self.errors.extend(
+            await notify_client_message(
+                self.bot,
+                self.booking,
+                text,
+                **self.tracking_kwargs,
+                **kwargs,
+            )
+        )
+
+    async def notify_master(self, *, is_auto: bool = False, **kwargs: Any) -> None:
+        self.errors.extend(
+            await notify_assigned_master(
+                self.session,
+                self.bot,
+                self.booking,
+                is_auto=is_auto,
+                **self.tracking_kwargs,
+                **kwargs,
+            )
+        )
+
+    async def broadcast_masters(self, **kwargs: Any) -> None:
+        self.errors.extend(
+            await broadcast_to_free_masters(
+                self.session,
+                self.bot,
+                self.booking,
+                **self.tracking_kwargs,
+                **kwargs,
+            )
+        )
+
+
+async def _run_outbox_notification(
+    session: AsyncSession,
+    bot: Any,
+    booking: Optional[Booking],
+    event_type: str,
+    deliver: Callable[[_DeliveryContext], Awaitable[None]],
+    *,
+    outbox_id: Optional[int],
+    skip_chats: Optional[Set[int]],
+    skip_keys: Optional[Set[Any]],
+    already_claimed: bool,
+    error_label: str,
+    error_level: int = logging.WARNING,
+) -> None:
+    if not bot or not booking:
+        return
+    if not await claim_outbox_if_needed(session, outbox_id, already_claimed):
+        return
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
+    ctx = _DeliveryContext(
+        session=session,
+        bot=bot,
+        booking=booking,
+        skip_keys=effective_skip,
+        handled_keys=handled_keys,
+    )
+    try:
+        await deliver(ctx)
+    except Exception as err:
+        ctx.errors.append(f"unexpected:{err}")
+        logger.log(error_level, f"{error_label}: {err}", exc_info=(error_level >= logging.ERROR))
+    await sync_outbox_delivery(
+        session,
+        booking.id,
+        event_type,
+        ctx.errors,
+        outbox_id=outbox_id,
+        handled_keys=ctx.handled_keys,
+        permanent_errors=ctx.permanent_errors,
+    )
+
+
 async def notify_booking_created(
     session: AsyncSession,
     bot: Any,
@@ -65,85 +181,46 @@ async def notify_booking_created(
     _already_claimed: bool = False,
 ) -> None:
     """Notify admins, target/free masters, and client about a newly created booking."""
-    if not bot or not booking:
-        return
-    if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
-        return
-    errors: List[str] = []
-    permanent_errors: List[str] = []
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
-    client_user_loaded = "client_user" not in sa_inspect(booking).unloaded and booking.client_user is not None
-    effective_client_tg_id = (
-        booking.client_user.telegram_id
-        if (client_user_loaded and booking.client_user.telegram_id)
-        else client_telegram_id
-    )
-    try:
-        errors.extend(
-            await notify_admins(
-                bot,
-                notification_new_booking(booking),
-                reply_markup=admin_notification_keyboard(
-                    booking.id,
-                    client_telegram_id=effective_client_tg_id,
-                ),
-                session=session,
-                booking_id=booking.id,
-                record_kind="admin_card",
-                dedup_sent=dedup_sent,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
+
+    async def _deliver(ctx: _DeliveryContext) -> None:
+        client_user_loaded = (
+            "client_user" not in sa_inspect(booking).unloaded and booking.client_user is not None
+        )
+        effective_client_tg_id = (
+            booking.client_user.telegram_id
+            if (client_user_loaded and booking.client_user.telegram_id)
+            else client_telegram_id
+        )
+        await ctx.notify_admins(
+            notification_new_booking(booking),
+            reply_markup=admin_notification_keyboard(
+                booking.id,
+                client_telegram_id=effective_client_tg_id,
+            ),
+            session=session,
+            record_kind="admin_card",
+            dedup_sent=dedup_sent,
         )
         if booking.is_any_master:
-            errors.extend(
-                await broadcast_to_free_masters(
-                    session,
-                    bot,
-                    booking,
-                    dedup_sent=dedup_sent,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
+            await ctx.broadcast_masters(dedup_sent=dedup_sent)
         else:
-            errors.extend(
-                await notify_assigned_master(
-                    session,
-                    bot,
-                    booking,
-                    is_auto=False,
-                    dedup_sent=dedup_sent,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
-
-        errors.extend(
-            await notify_client_message(
-                bot,
-                booking,
-                notification_client_booking_created(booking),
-                client_telegram_id=client_telegram_id,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
+            await ctx.notify_master(is_auto=False, dedup_sent=dedup_sent)
+        await ctx.notify_client(
+            notification_client_booking_created(booking),
+            client_telegram_id=client_telegram_id,
         )
-    except Exception as err:
-        errors.append(f"unexpected:{err}")
-        logger.warning(f"Notification error for created booking #{booking.id}: {err}")
-    await sync_outbox_delivery(
+
+    await _run_outbox_notification(
         session,
-        booking.id,
+        bot,
+        booking,
         "booking_created",
-        errors,
+        _deliver,
         outbox_id=outbox_id,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
+        skip_chats=skip_chats,
+        skip_keys=skip_keys,
+        already_claimed=_already_claimed,
+        error_label=f"Notification error for created booking #{booking.id}" if booking else "Notification error",
     )
 
 
@@ -159,46 +236,23 @@ async def notify_booking_confirmed(
     _already_claimed: bool = False,
 ) -> None:
     """Sync tracked cards (if requested) and notify client about booking confirmation."""
-    if not bot or not booking:
-        return
-    if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
-        return
-    errors: List[str] = []
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
-    permanent_errors: List[str] = []
-    try:
+
+    async def _deliver(ctx: _DeliveryContext) -> None:
         if sync_cards:
-            errors.extend(
-                await sync_booking_messages(
-                    session,
-                    bot,
-                    booking.id,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
-        errors.extend(
-            await notify_client_message(
-                bot,
-                booking,
-                notification_booking_confirmed(booking),
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
-        )
-    except Exception as err:
-        errors.append(f"unexpected:{err}")
-        logger.warning(f"Confirmation notification error for booking #{booking.id}: {err}")
-    await sync_outbox_delivery(
+            await ctx.sync_cards()
+        await ctx.notify_client(notification_booking_confirmed(booking))
+
+    await _run_outbox_notification(
         session,
-        booking.id,
+        bot,
+        booking,
         "booking_confirmed",
-        errors,
+        _deliver,
         outbox_id=outbox_id,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
+        skip_chats=skip_chats,
+        skip_keys=skip_keys,
+        already_claimed=_already_claimed,
+        error_label=f"Confirmation notification error for booking #{booking.id}" if booking else "Confirmation notification error",
     )
 
 
@@ -217,59 +271,27 @@ async def notify_booking_cancelled(
     _already_claimed: bool = False,
 ) -> None:
     """Sync tracked cards and alert admins/client about booking cancellation."""
-    if not bot or not booking:
-        return
-    if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
-        return
-    errors: List[str] = []
-    permanent_errors: List[str] = []
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
-    try:
+
+    async def _deliver(ctx: _DeliveryContext) -> None:
         if sync_cards:
-            errors.extend(
-                await sync_booking_messages(
-                    session,
-                    bot,
-                    booking.id,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
+            await ctx.sync_cards()
         cancel_msg = notification_booking_cancelled(booking, actor_role)
         if alert_admins:
-            errors.extend(
-                await notify_admins(
-                    bot,
-                    cancel_msg,
-                    booking_id=booking.id,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
+            await ctx.notify_admins(cancel_msg)
         if alert_client:
-            errors.extend(
-                await notify_client_message(
-                    bot,
-                    booking,
-                    cancel_msg,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
-    except Exception as err:
-        errors.append(f"unexpected:{err}")
-        logger.warning(f"Cancellation notification error for booking #{booking.id}: {err}")
-    await sync_outbox_delivery(
+            await ctx.notify_client(cancel_msg)
+
+    await _run_outbox_notification(
         session,
-        booking.id,
+        bot,
+        booking,
         "booking_cancelled",
-        errors,
+        _deliver,
         outbox_id=outbox_id,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
+        skip_chats=skip_chats,
+        skip_keys=skip_keys,
+        already_claimed=_already_claimed,
+        error_label=f"Cancellation notification error for booking #{booking.id}" if booking else "Cancellation notification error",
     )
 
 
@@ -286,48 +308,25 @@ async def notify_manual_booking_created(
     _already_claimed: bool = False,
 ) -> None:
     """Notify peer admins and assigned master about an admin-created confirmed booking."""
-    if not bot or not booking:
-        return
-    if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
-        return
-    errors: List[str] = []
-    permanent_errors: List[str] = []
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
-    try:
-        errors.extend(
-            await notify_admins(
-                bot,
-                notification_booking_confirmed(booking),
-                exclude_telegram_id=actor_admin_id,
-                booking_id=booking.id,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
+
+    async def _deliver(ctx: _DeliveryContext) -> None:
+        await ctx.notify_admins(
+            notification_booking_confirmed(booking),
+            exclude_telegram_id=actor_admin_id,
         )
-        errors.extend(
-            await notify_assigned_master(
-                session,
-                bot,
-                booking,
-                is_auto=False,
-                dedup_sent=dedup_sent,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
-        )
-    except Exception as err:
-        errors.append(f"unexpected:{err}")
-        logger.warning(f"Failed to send admin/master manual booking notification: {err}")
-    await sync_outbox_delivery(
+        await ctx.notify_master(is_auto=False, dedup_sent=dedup_sent)
+
+    await _run_outbox_notification(
         session,
-        booking.id,
+        bot,
+        booking,
         "manual_booking_created",
-        errors,
+        _deliver,
         outbox_id=outbox_id,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
+        skip_chats=skip_chats,
+        skip_keys=skip_keys,
+        already_claimed=_already_claimed,
+        error_label="Failed to send admin/master manual booking notification",
     )
 
 
@@ -344,59 +343,24 @@ async def notify_booking_reassigned(
     _already_claimed: bool = False,
 ) -> None:
     """Notify newly assigned master, client, and sync existing booking cards."""
-    if not bot or not booking:
-        return
-    if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
-        return
-    errors: List[str] = []
-    permanent_errors: List[str] = []
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
-    try:
-        errors.extend(
-            await notify_assigned_master(
-                session,
-                bot,
-                booking,
-                is_auto=False,
-                dedup_sent=dedup_sent,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
-        )
-        errors.extend(
-            await notify_client_message(
-                bot,
-                booking,
-                notification_booking_confirmed(booking),
-                positional=True,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
-        )
+
+    async def _deliver(ctx: _DeliveryContext) -> None:
+        await ctx.notify_master(is_auto=False, dedup_sent=dedup_sent)
+        await ctx.notify_client(notification_booking_confirmed(booking), positional=True)
         if sync_cards:
-            errors.extend(
-                await sync_booking_messages(
-                    session,
-                    bot,
-                    booking.id,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
-    except Exception as err:
-        errors.append(f"unexpected:{err}")
-        logger.warning(f"Reassignment notification error for booking #{booking.id}: {err}")
-    await sync_outbox_delivery(
+            await ctx.sync_cards()
+
+    await _run_outbox_notification(
         session,
-        booking.id,
+        bot,
+        booking,
         "booking_reassigned",
-        errors,
+        _deliver,
         outbox_id=outbox_id,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
+        skip_chats=skip_chats,
+        skip_keys=skip_keys,
+        already_claimed=_already_claimed,
+        error_label=f"Reassignment notification error for booking #{booking.id}" if booking else "Reassignment notification error",
     )
 
 
@@ -412,36 +376,22 @@ async def notify_booking_completed(
     _already_claimed: bool = False,
 ) -> None:
     """Sync tracked booking cards when a booking is marked as completed."""
-    if not bot or not booking:
-        return
-    if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
-        return
-    errors: List[str] = []
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
-    permanent_errors: List[str] = []
-    try:
+
+    async def _deliver(ctx: _DeliveryContext) -> None:
         if sync_cards:
-            errors.extend(
-                await sync_booking_messages(
-                    session,
-                    bot,
-                    booking.id,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
-    except Exception as err:
-        errors.append(f"unexpected:{err}")
-        logger.warning(f"Completion card sync error for booking #{booking.id}: {err}")
-    await sync_outbox_delivery(
+            await ctx.sync_cards()
+
+    await _run_outbox_notification(
         session,
-        booking.id,
+        bot,
+        booking,
         "booking_completed",
-        errors,
+        _deliver,
         outbox_id=outbox_id,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
+        skip_chats=skip_chats,
+        skip_keys=skip_keys,
+        already_claimed=_already_claimed,
+        error_label=f"Completion card sync error for booking #{booking.id}" if booking else "Completion card sync error",
     )
 
 
@@ -459,49 +409,26 @@ async def notify_client_accepted_any_master(
     _already_claimed: bool = False,
 ) -> None:
     """Sync cards and broadcast open booking to remaining free masters."""
-    if not bot or not booking:
-        return
-    if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
-        return
-    errors: List[str] = []
-    permanent_errors: List[str] = []
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
-    try:
+
+    async def _deliver(ctx: _DeliveryContext) -> None:
         if sync_cards:
-            errors.extend(
-                await sync_booking_messages(
-                    session,
-                    bot,
-                    booking.id,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
-        declined_ids = _parse_declined_ids(booking, exclude_ids)
-        errors.extend(
-            await broadcast_to_free_masters(
-                session,
-                bot,
-                booking,
-                exclude_ids=declined_ids,
-                dedup_sent=dedup_sent,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
+            await ctx.sync_cards()
+        await ctx.broadcast_masters(
+            exclude_ids=_parse_declined_ids(booking, exclude_ids),
+            dedup_sent=dedup_sent,
         )
-    except Exception as err:
-        errors.append(f"unexpected:{err}")
-        logger.warning(f"Client-accept-any notification error for booking #{booking.id}: {err}")
-    await sync_outbox_delivery(
+
+    await _run_outbox_notification(
         session,
-        booking.id,
+        bot,
+        booking,
         "client_accepted_any_master",
-        errors,
+        _deliver,
         outbox_id=outbox_id,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
+        skip_chats=skip_chats,
+        skip_keys=skip_keys,
+        already_claimed=_already_claimed,
+        error_label=f"Client-accept-any notification error for booking #{booking.id}" if booking else "Client-accept-any notification error",
     )
 
 
@@ -519,60 +446,29 @@ async def notify_master_claimed(
     _already_claimed: bool = False,
 ) -> None:
     """Notify client and peer admins when a master claims a broadcast booking."""
-    if not bot or not booking:
-        return
-    if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
-        return
-    errors: List[str] = []
-    permanent_errors: List[str] = []
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
-    try:
-        errors.extend(
-            await notify_client_message(
-                bot,
-                booking,
-                notification_booking_confirmed(booking),
-                positional=True,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
-        )
-        errors.extend(
-            await notify_admins(
-                bot,
-                admin_master_claimed_message(booking),
-                exclude_telegram_id=claimer_telegram_id or None,
-                booking_id=booking.id,
-                positional=True,
-                dedup_sent=dedup_sent,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
+
+    async def _deliver(ctx: _DeliveryContext) -> None:
+        await ctx.notify_client(notification_booking_confirmed(booking), positional=True)
+        await ctx.notify_admins(
+            admin_master_claimed_message(booking),
+            exclude_telegram_id=claimer_telegram_id or None,
+            positional=True,
+            dedup_sent=dedup_sent,
         )
         if sync_cards:
-            errors.extend(
-                await sync_booking_messages(
-                    session,
-                    bot,
-                    booking.id,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
-    except Exception as err:
-        errors.append(f"unexpected:{err}")
-        logger.warning(f"Master claim notification error for booking #{booking.id}: {err}")
-    await sync_outbox_delivery(
+            await ctx.sync_cards()
+
+    await _run_outbox_notification(
         session,
-        booking.id,
+        bot,
+        booking,
         "booking_claimed",
-        errors,
+        _deliver,
         outbox_id=outbox_id,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
+        skip_chats=skip_chats,
+        skip_keys=skip_keys,
+        already_claimed=_already_claimed,
+        error_label=f"Master claim notification error for booking #{booking.id}" if booking else "Master claim notification error",
     )
 
 
@@ -591,98 +487,47 @@ async def notify_master_declined(
     _already_claimed: bool = False,
 ) -> None:
     """Dispatch notifications for declined_specific, declined_any, and all_declined flows."""
-    if not bot or not booking:
-        return
-    if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
-        return
-    errors: List[str] = []
-    permanent_errors: List[str] = []
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
-    try:
+
+    async def _deliver(ctx: _DeliveryContext) -> None:
         if flow_status == "declined_specific":
-            errors.extend(
-                await notify_client_message(
-                    bot,
-                    booking,
-                    client_master_declined_message(booking, master_name),
-                    reply_markup=client_reassign_choice_keyboard(booking.id),
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
+            await ctx.notify_client(
+                client_master_declined_message(booking, master_name),
+                reply_markup=client_reassign_choice_keyboard(booking.id),
             )
-            errors.extend(
-                await notify_admins(
-                    bot,
-                    admin_master_declined_message(booking, master_name),
-                    booking_id=booking.id,
-                    positional=True,
-                    dedup_sent=dedup_sent,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
+            await ctx.notify_admins(
+                admin_master_declined_message(booking, master_name),
+                positional=True,
+                dedup_sent=dedup_sent,
             )
         elif flow_status == "declined_any":
-            errors.extend(
-                await broadcast_to_free_masters(
-                    session,
-                    bot,
-                    booking,
-                    exclude_ids=_parse_declined_ids(booking),
-                    dedup_sent=True,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
+            await ctx.broadcast_masters(
+                exclude_ids=_parse_declined_ids(booking),
+                dedup_sent=True,
             )
         elif flow_status == "all_declined":
-            errors.extend(
-                await notify_client_message(
-                    bot,
-                    booking,
-                    notification_booking_cancelled(booking, "admin"),
-                    positional=True,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
+            await ctx.notify_client(
+                notification_booking_cancelled(booking, "admin"),
+                positional=True,
             )
-            errors.extend(
-                await notify_admins(
-                    bot,
-                    admin_all_declined_message(booking),
-                    booking_id=booking.id,
-                    positional=True,
-                    dedup_sent=dedup_sent,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
+            await ctx.notify_admins(
+                admin_all_declined_message(booking),
+                positional=True,
+                dedup_sent=dedup_sent,
             )
-
         if sync_cards:
-            errors.extend(
-                await sync_booking_messages(
-                    session,
-                    bot,
-                    booking.id,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
-    except Exception as err:
-        errors.append(f"unexpected:{err}")
-        logger.warning(f"Master decline notification error for booking #{booking.id}: {err}")
-    await sync_outbox_delivery(
+            await ctx.sync_cards()
+
+    await _run_outbox_notification(
         session,
-        booking.id,
+        bot,
+        booking,
         "booking_declined",
-        errors,
+        _deliver,
         outbox_id=outbox_id,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
+        skip_chats=skip_chats,
+        skip_keys=skip_keys,
+        already_claimed=_already_claimed,
+        error_label=f"Master decline notification error for booking #{booking.id}" if booking else "Master decline notification error",
     )
 
 
@@ -701,50 +546,29 @@ async def notify_booking_awaiting_broadcast(
     _already_claimed: bool = False,
 ) -> None:
     """Sync cards and broadcast an expired awaiting_client_choice booking to free masters."""
-    if not bot or not booking:
-        return
-    if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
-        return
-    errors: List[str] = []
-    permanent_errors: List[str] = []
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
-    try:
+
+    async def _deliver(ctx: _DeliveryContext) -> None:
         if sync_cards:
-            errors.extend(
-                await sync_booking_messages(
-                    session,
-                    bot,
-                    booking.id,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
-        errors.extend(
-            await broadcast_to_free_masters(
-                session,
-                bot,
-                booking,
-                exclude_ids=_parse_declined_ids(booking, exclude_ids),
-                free_masters=free_masters,
-                log_level=logging.ERROR,
-                dedup_sent=dedup_sent,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
+            await ctx.sync_cards()
+        await ctx.broadcast_masters(
+            exclude_ids=_parse_declined_ids(booking, exclude_ids),
+            free_masters=free_masters,
+            log_level=logging.ERROR,
+            dedup_sent=dedup_sent,
         )
-    except Exception as err:
-        errors.append(f"unexpected:{err}")
-        logger.error(f"Expired awaiting broadcast error for booking #{booking.id}: {err}", exc_info=True)
-    await sync_outbox_delivery(
+
+    await _run_outbox_notification(
         session,
-        booking.id,
+        bot,
+        booking,
         "booking_awaiting_broadcast",
-        errors,
+        _deliver,
         outbox_id=outbox_id,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
+        skip_chats=skip_chats,
+        skip_keys=skip_keys,
+        already_claimed=_already_claimed,
+        error_label=f"Expired awaiting broadcast error for booking #{booking.id}" if booking else "Expired awaiting broadcast error",
+        error_level=logging.ERROR,
     )
 
 
@@ -764,25 +588,10 @@ async def notify_booking_auto_assigned(
     _already_claimed: bool = False,
 ) -> None:
     """Notify auto-assigned master, client, and admins upon assignment timeout."""
-    if not bot or not booking:
-        return
-    if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
-        return
-    errors: List[str] = []
-    permanent_errors: List[str] = []
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
-    try:
+
+    async def _deliver(ctx: _DeliveryContext) -> None:
         if sync_cards:
-            errors.extend(
-                await sync_booking_messages(
-                    session,
-                    bot,
-                    booking.id,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
+            await ctx.sync_cards()
         if best_master is not None and booking.master is None:
             booking.master = best_master
         resolved_master = best_master or booking.master
@@ -791,56 +600,32 @@ async def notify_booking_auto_assigned(
             if resolved_master is not None
             else (master_name or "Мастер")
         )
-        errors.extend(
-            await notify_assigned_master(
-                session,
-                bot,
-                booking,
-                is_auto=True,
-                dedup_sent=dedup_sent,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-                log_level=logging.ERROR,
-            )
+        await ctx.notify_master(is_auto=True, dedup_sent=dedup_sent, log_level=logging.ERROR)
+        await ctx.notify_client(
+            notification_booking_confirmed(booking),
+            client_telegram_id=client_telegram_id,
+            positional=True,
+            log_level=logging.ERROR,
         )
-        errors.extend(
-            await notify_client_message(
-                bot,
-                booking,
-                notification_booking_confirmed(booking),
-                client_telegram_id=client_telegram_id,
-                positional=True,
-                log_level=logging.ERROR,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
+        await ctx.notify_admins(
+            admin_auto_assigned_message(booking, resolved_master_name),
+            positional=True,
+            log_level=logging.ERROR,
+            dedup_sent=dedup_sent,
         )
-        errors.extend(
-            await notify_admins(
-                bot,
-                admin_auto_assigned_message(booking, resolved_master_name),
-                booking_id=booking.id,
-                positional=True,
-                log_level=logging.ERROR,
-                dedup_sent=dedup_sent,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
-        )
-    except Exception as err:
-        errors.append(f"unexpected:{err}")
-        logger.error(f"Auto-assignment notification error for booking #{booking.id}: {err}", exc_info=True)
-    await sync_outbox_delivery(
+
+    await _run_outbox_notification(
         session,
-        booking.id,
+        bot,
+        booking,
         "booking_auto_assigned",
-        errors,
+        _deliver,
         outbox_id=outbox_id,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
+        skip_chats=skip_chats,
+        skip_keys=skip_keys,
+        already_claimed=_already_claimed,
+        error_label=f"Auto-assignment notification error for booking #{booking.id}" if booking else "Auto-assignment notification error",
+        error_level=logging.ERROR,
     )
 
 
@@ -857,61 +642,34 @@ async def notify_booking_expired_cancelled(
     _already_claimed: bool = False,
 ) -> None:
     """Notify client and admins when an expired booking is cancelled."""
-    if not bot or not booking:
-        return
-    if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
-        return
-    errors: List[str] = []
-    permanent_errors: List[str] = []
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
-    try:
+
+    async def _deliver(ctx: _DeliveryContext) -> None:
         if sync_cards:
-            errors.extend(
-                await sync_booking_messages(
-                    session,
-                    bot,
-                    booking.id,
-                    skip_keys=effective_skip,
-                    handled_keys=handled_keys,
-                    permanent_errors=permanent_errors,
-                )
-            )
-        errors.extend(
-            await notify_client_message(
-                bot,
-                booking,
-                notification_booking_cancelled(booking, "admin"),
-                positional=True,
-                log_level=logging.ERROR,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
+            await ctx.sync_cards()
+        await ctx.notify_client(
+            notification_booking_cancelled(booking, "admin"),
+            positional=True,
+            log_level=logging.ERROR,
         )
-        errors.extend(
-            await notify_admins(
-                bot,
-                admin_expired_cancelled_message(booking),
-                booking_id=booking.id,
-                positional=True,
-                log_level=logging.ERROR,
-                dedup_sent=dedup_sent,
-                skip_keys=effective_skip,
-                handled_keys=handled_keys,
-                permanent_errors=permanent_errors,
-            )
+        await ctx.notify_admins(
+            admin_expired_cancelled_message(booking),
+            positional=True,
+            log_level=logging.ERROR,
+            dedup_sent=dedup_sent,
         )
-    except Exception as err:
-        errors.append(f"unexpected:{err}")
-        logger.error(f"Expired cancellation notification error for booking #{booking.id}: {err}", exc_info=True)
-    await sync_outbox_delivery(
+
+    await _run_outbox_notification(
         session,
-        booking.id,
+        bot,
+        booking,
         "booking_expired_cancelled",
-        errors,
+        _deliver,
         outbox_id=outbox_id,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
+        skip_chats=skip_chats,
+        skip_keys=skip_keys,
+        already_claimed=_already_claimed,
+        error_label=f"Expired cancellation notification error for booking #{booking.id}" if booking else "Expired cancellation notification error",
+        error_level=logging.ERROR,
     )
 
 
@@ -927,16 +685,7 @@ async def dispatch_expired_booking_notifications(
     for action_type, payload in notifications_to_send:
         booking_id = payload["booking_id"]
         outbox_id = payload.get("outbox_id")
-        res_b = await session.execute(
-            select(Booking)
-            .options(
-                selectinload(Booking.client_user),
-                selectinload(Booking.master),
-                selectinload(Booking.service),
-            )
-            .where(Booking.id == booking_id)
-        )
-        b = res_b.scalar_one_or_none()
+        b = await get_booking_with_relations(session, booking_id)
         if not b:
             continue
 

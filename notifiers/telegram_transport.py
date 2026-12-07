@@ -1,6 +1,7 @@
 import logging
 from typing import Any, List, Optional, Set
 
+from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -413,7 +414,7 @@ async def sync_booking_messages(
         declined_res = await session.execute(
             select(Master.telegram_id).where(Master.id.in_(declined_ids), Master.telegram_id.is_not(None))
         )
-        declined_tg_ids = {int(tid) for tid in declined_res.scalars().all()}
+        declined_tg_ids = {int(tid) for tid in declined_res.scalars().all() if tid is not None}
 
     errors: List[str] = []
     for tm in tracked_msgs:
@@ -439,7 +440,9 @@ async def sync_booking_messages(
             elif tm.kind == "master_card":
                 is_assigned = booking.master is not None and booking.master.telegram_id == tm.chat_id
                 is_actionable = booking.status in ("pending", "confirmed")
-                kb = master_assigned_keyboard(booking.id) if is_assigned and is_actionable else None
+                card_kb: Optional[InlineKeyboardMarkup] = (
+                    master_assigned_keyboard(booking.id) if is_assigned and is_actionable else None
+                )
                 text = render_master_card_text(
                     booking,
                     is_assigned=is_assigned,
@@ -449,7 +452,7 @@ async def sync_booking_messages(
                     chat_id=tm.chat_id,
                     message_id=tm.message_id,
                     text=text,
-                    reply_markup=kb,
+                    reply_markup=card_kb,
                     parse_mode="HTML",
                 )
             elif tm.kind == "master_claim":

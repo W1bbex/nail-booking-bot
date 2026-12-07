@@ -1,8 +1,9 @@
 import json
 from datetime import timedelta
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, cast
 
 from sqlalchemy import and_, or_, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.models import NotificationOutbox, utc_now
@@ -44,7 +45,7 @@ async def claim_outbox_entry(
     )
     result = await session.execute(stmt)
     await session.commit()
-    return result.rowcount == 1
+    return cast(CursorResult[Any], result).rowcount == 1
 
 
 async def claim_outbox_if_needed(
