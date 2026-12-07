@@ -34,7 +34,7 @@ from core.config import settings
 from core.database import get_db
 from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.logger import setup_logger
-from core.models import User
+from core.models import User, get_booking_duration_minutes
 from core.security import get_current_user
 from core.slot_service import get_available_slots
 from notifiers.booking_notifier import (
@@ -221,7 +221,7 @@ async def list_my_bookings(
             "end_time": b.end_time.strftime("%H:%M"),
             "status": b.status,
             "service_name": b.service.name if b.service else "",
-            "service_duration": b.service.duration_minutes if b.service else 60,
+            "service_duration": get_booking_duration_minutes(b),
             "service_price": float(b.price if b.price is not None else (b.service.price if b.service else 0.0)),
             "master_name": b.master.full_name if b.master else "",
             "comment": b.comment,

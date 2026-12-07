@@ -579,14 +579,15 @@ const app = {
   },
 
   initDateStrip() {
-    const daysCount = 14;
+    const rawHorizon = Number(this.state.salonInfo?.booking_rules?.horizon_days);
+    const horizonDays = Number.isInteger(rawHorizon) && rawHorizon >= 0 ? rawHorizon : 14;
     const todayIso = getLocalDateString();
     const dates = [];
 
     const weekdays = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
     const months = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
 
-    for (let i = 0; i < daysCount; i++) {
+    for (let i = 0; i <= horizonDays; i++) {
       const info = addDaysToIsoDate(todayIso, i);
       dates.push({
         iso: info.iso,
@@ -723,6 +724,14 @@ const app = {
     const submitBtn = document.getElementById("submitBtn");
     submitBtn.disabled = true;
     submitBtn.textContent = "Бронируем время...";
+    this._bookingSubmitSeq = (this._bookingSubmitSeq || 0) + 1;
+    const submitSeq = this._bookingSubmitSeq;
+    const snapshot = {
+      serviceName: this.state.client.selectedService?.name || "",
+      masterName: this.state.client.selectedMaster?.full_name || "",
+      date: this.state.client.selectedDate || "",
+      startTime: this.state.client.selectedSlot?.startTime || "",
+    };
 
     try {
       if (!this._bookingIdempotencyKey) {
@@ -734,8 +743,8 @@ const app = {
       const payload = {
         master_id: this.state.client.selectedMaster.id,
         service_id: this.state.client.selectedService.id,
-        date: this.state.client.selectedDate,
-        start_time: this.state.client.selectedSlot.startTime,
+        date: snapshot.date,
+        start_time: snapshot.startTime,
         client_name: name,
         client_phone: phone,
         comment: comment || null,
@@ -751,10 +760,13 @@ const app = {
 
       this._bookingIdempotencyKey = null;
       if (result.master) {
-        this.state.client.selectedMaster = result.master;
+        snapshot.masterName = result.master.full_name || snapshot.masterName;
+        if (this._bookingSubmitSeq === submitSeq) {
+          this.state.client.selectedMaster = result.master;
+        }
       }
 
-      this.renderSuccess(result.booking_id);
+      this.renderSuccess(result.booking_id, snapshot);
       this.setStep(5);
     } catch (err) {
       this.showToast("Не удалось записаться: " + err.message);
@@ -763,12 +775,15 @@ const app = {
     }
   },
 
-  renderSuccess(bookingId) {
-    const s = this.state.client.selectedService;
-    const m = this.state.client.selectedMaster;
-    const slot = this.state.client.selectedSlot;
-    const parts = this.state.client.selectedDate.split("-");
-    const dFormatted = `${parts[2]}.${parts[1]}.${parts[0]}`;
+  renderSuccess(bookingId, snapshot = null) {
+    const view = snapshot || {
+      serviceName: this.state.client.selectedService?.name || "",
+      masterName: this.state.client.selectedMaster?.full_name || "",
+      date: this.state.client.selectedDate || "",
+      startTime: this.state.client.selectedSlot?.startTime || "",
+    };
+    const parts = (view.date || "").split("-");
+    const dFormatted = parts.length === 3 ? `${parts[2]}.${parts[1]}.${parts[0]}` : view.date;
 
     document.getElementById("successDetails").innerHTML = `
       <div class="booking-receipt card" style="text-align:left; margin-bottom:16px;">
@@ -778,15 +793,15 @@ const app = {
         </div>
         <div class="receipt-row">
           <span class="receipt-label">Услуга:</span>
-          <span class="receipt-value">${escapeHtml(s.name)}</span>
+          <span class="receipt-value">${escapeHtml(view.serviceName)}</span>
         </div>
         <div class="receipt-row">
           <span class="receipt-label">Мастер:</span>
-          <span class="receipt-value">${escapeHtml(m.full_name)}</span>
+          <span class="receipt-value">${escapeHtml(view.masterName)}</span>
         </div>
         <div class="receipt-row">
           <span class="receipt-label">Дата и время:</span>
-          <span class="receipt-value">${dFormatted} в ${slot.startTime}</span>
+          <span class="receipt-value">${dFormatted} в ${view.startTime}</span>
         </div>
       </div>
     `;

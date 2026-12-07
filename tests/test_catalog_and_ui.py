@@ -665,3 +665,148 @@ async def test_bind_master_by_telegram_refuses_hijack_of_already_bound_master(db
     user_res = await db_session.execute(select(User).where(User.telegram_id == 999000111))
     assert user_res.scalar_one_or_none() is None
 
+
+def test_admin_schedule_dashboard_counts_only_active_visits():
+    from types import SimpleNamespace
+
+    from ui.dashboards import admin_schedule_dashboard
+
+    target_date = date.today() + timedelta(days=1)
+
+    def _fake_booking(idx: int, status: str, start_h: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=idx,
+            status=status,
+            start_time=time(start_h, 0),
+            end_time=time(start_h + 1, 0),
+            price=2000.0,
+            client_name=f"Клиент {idx}",
+            client_phone="+79991112233",
+            comment=None,
+            master=SimpleNamespace(full_name="Анна Смирнова"),
+            service=SimpleNamespace(name="Маникюр", price=2000.0),
+        )
+
+    bookings = [
+        _fake_booking(1, "pending", 10),
+        _fake_booking(2, "confirmed", 12),
+        _fake_booking(3, "completed", 14),
+        _fake_booking(4, "cancelled_by_client", 16),
+    ]
+    rendered = admin_schedule_dashboard(bookings, target_date)
+    assert "Активных визитов: 2" in rendered
+    assert "Завершено и оплачено: 1" in rendered
+
+
+@pytest.mark.asyncio
+async def test_deactivate_master_blocked_with_pending_booking_allowed_with_confirmed(
+    db_session: AsyncSession,
+):
+    from core.booking_service import confirm_booking, create_booking
+    from core.catalog_service import toggle_master_active, update_master
+    from core.config import get_salon_now
+
+    target_date = get_salon_now().date() + timedelta(days=4)
+    booking = await create_booking(
+        session=db_session,
+        client_telegram_id=999000101,
+        client_name="Марина",
+        client_phone="+79991112233",
+        master_id=1,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(11, 0),
+    )
+    assert booking.status == "pending"
+
+    with pytest.raises(ValueError, match="неподтверждённая запись"):
+        await toggle_master_active(db_session, 1, admin_telegram_id=5568814893)
+
+    with pytest.raises(ValueError, match="неподтверждённая запись"):
+        await update_master(db_session, 1, is_active=False, admin_telegram_id=5568814893)
+
+    # Once confirmed, deactivating master for new online bookings is allowed
+    await confirm_booking(db_session, booking.id, 5568814893)
+    deactivated = await toggle_master_active(db_session, 1, admin_telegram_id=5568814893)
+    assert deactivated.is_active is False
+
+    # Re-activating works too
+    reactivated = await update_master(db_session, 1, is_active=True, admin_telegram_id=5568814893)
+    assert reactivated.is_active is True
+
+
+def test_miniapp_date_strip_uses_inclusive_horizon_and_success_uses_snapshot():
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("Node.js runtime not available")
+
+    app_js = (Path(__file__).resolve().parents[1] / "miniapp" / "app.js").read_text(encoding="utf-8")
+    body = app_js.split("// Start application on DOM content loaded", 1)[0]
+
+    harness = f"""
+const elementsById = {{
+  clientNameInput: {{ value: "Ольга" }},
+  clientPhoneInput: {{ value: "+79991112233" }},
+  clientCommentInput: {{ value: "" }},
+  submitBtn: {{ disabled: false, textContent: "" }},
+  successDetails: {{ innerHTML: "" }},
+}};
+globalThis.window = {{
+  location: {{ pathname: "/miniapp/", search: "", hash: "" }},
+  addEventListener() {{}},
+  scrollTo() {{}},
+  Telegram: {{ WebApp: {{ ready() {{}}, expand() {{}}, initData: "" }} }},
+}};
+globalThis.document = {{
+  getElementById(id) {{ return elementsById[id] || {{ classList: {{ add() {{}}, remove() {{}} }} }}; }},
+  querySelectorAll() {{ return []; }},
+  addEventListener() {{}},
+}};
+{body}
+app.elements.datesStrip = {{ innerHTML: "" }};
+app.state.salonInfo = {{ booking_rules: {{ horizon_days: 7 }} }};
+app.initDateStrip();
+const renderedDatesCount = (app.elements.datesStrip.innerHTML.match(/data-date="/g) || []).length;
+
+app.state.client.selectedService = {{ id: 1, name: "Маникюр 60" }};
+app.state.client.selectedMaster = {{ id: 1, full_name: "Анна" }};
+app.state.client.selectedDate = "2026-12-10";
+app.state.client.selectedSlot = {{ startTime: "10:00" }};
+
+let resolveApi;
+app.apiRequest = () => new Promise((resolve) => {{ resolveApi = resolve; }});
+app.showToast = () => {{}};
+app.setStep = () => {{}};
+
+const pending = app.submitBooking();
+// Simulate user going back and changing selection while POST is in flight
+app.state.client.selectedDate = "2026-12-12";
+app.state.client.selectedSlot = {{ startTime: "16:30" }};
+resolveApi({{ booking_id: 42, master: {{ id: 1, full_name: "Анна" }} }});
+
+pending.then(() => {{
+  console.log(JSON.stringify({{
+    renderedDatesCount,
+    successHtml: elementsById.successDetails.innerHTML,
+  }}));
+}});
+"""
+    res = subprocess.run(
+        [node_bin, "-"],
+        input=harness,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert res.returncode == 0, res.stderr
+    parsed = json.loads(res.stdout.strip())
+    assert parsed["renderedDatesCount"] == 8
+    assert "10.12.2026 в 10:00" in parsed["successHtml"]
+    assert "12.12.2026" not in parsed["successHtml"]
+    assert "16:30" not in parsed["successHtml"]
+

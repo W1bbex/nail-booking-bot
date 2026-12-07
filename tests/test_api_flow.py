@@ -143,3 +143,54 @@ async def test_client_create_booking_api_returns_master_without_missing_greenlet
     assert data["master"] is not None
     assert data["master"]["id"] == 1
     assert data["master"]["full_name"] != ""
+
+
+@pytest.mark.asyncio
+async def test_existing_booking_duration_stays_frozen_after_service_duration_change(
+    client: AsyncClient, db_session
+):
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from core.catalog_service import update_service
+    from core.models import Booking
+    from ui.dashboards import admin_booking_card, master_order_broadcast_card
+    from ui.notifications import master_claim_summary
+
+    target_date = (date.today() + timedelta(days=5)).strftime("%Y-%m-%d")
+    res_book = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": 1,
+            "service_id": 3,  # Классический маникюр: 60 min (10:00 -> 11:00)
+            "date": target_date,
+            "start_time": "10:00",
+            "client_name": "Светлана",
+            "client_phone": "+79991112233",
+        },
+        headers={"X-Dev-User-Id": "999000101"},
+    )
+    assert res_book.status_code == 200
+    booking_id = res_book.json()["booking_id"]
+
+    # Admin updates service duration from 60 to 90 min later
+    await update_service(db_session, service_id=3, duration_minutes=90, admin_telegram_id=5568814893)
+
+    res_list = await client.get("/api/bookings", headers={"X-Dev-User-Id": "999000101"})
+    assert res_list.status_code == 200
+    items = [item for item in res_list.json() if item["id"] == booking_id]
+    assert len(items) == 1
+    assert items[0]["start_time"] == "10:00"
+    assert items[0]["end_time"] == "11:00"
+    assert items[0]["service_duration"] == 60
+
+    loaded = (
+        await db_session.execute(
+            select(Booking)
+            .options(selectinload(Booking.client_user), selectinload(Booking.master), selectinload(Booking.service))
+            .where(Booking.id == booking_id)
+        )
+    ).scalar_one()
+    assert "(60 мин)" in admin_booking_card(loaded)
+    assert "(60 мин)" in master_order_broadcast_card(loaded)
+    assert "(60 мин)" in master_claim_summary(loaded)

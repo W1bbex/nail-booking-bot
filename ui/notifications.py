@@ -1,7 +1,7 @@
 import html
 from typing import Optional, Tuple
 
-from core.models import Booking
+from core.models import Booking, get_booking_duration_minutes
 from ui.dashboards import admin_booking_card, get_booking_price
 from ui.formatters import escape, format_date, format_money, format_time
 
@@ -9,7 +9,7 @@ from ui.formatters import escape, format_date, format_money, format_time
 def master_claim_summary(booking: Booking) -> str:
     """Format compact booking summary used in master claim broadcast cards."""
     srv_name = escape(booking.service.name if booking.service else "Услуга")
-    dur = booking.service.duration_minutes if booking.service else 60
+    dur = get_booking_duration_minutes(booking)
     comment = escape(booking.comment) if booking.comment else "Без комментария"
     return (
         f" ├ Дата: {format_date(booking.booking_date)}\n"

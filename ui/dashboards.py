@@ -2,7 +2,7 @@ from datetime import date
 from typing import Any, List, Optional
 
 from core.config import settings
-from core.models import Booking, Service
+from core.models import ACTIVE_BOOKING_STATUSES, Booking, Service, get_booking_duration_minutes
 from ui.formatters import escape, format_date, format_money, format_status, format_time
 from ui.icons import tg_icon
 
@@ -176,13 +176,14 @@ def contact_dashboard() -> str:
 
 
 def admin_schedule_dashboard(bookings: List[Booking], target_date: date, blocks: Optional[List[Any]] = None) -> str:
+    active_count = sum(1 for b in bookings if b.status in ACTIVE_BOOKING_STATUSES)
     total_rev = sum(get_booking_price(b) for b in bookings if b.status in ("confirmed", "completed"))
     done_rev = sum(get_booking_price(b) for b in bookings if b.status == "completed")
     done_count = sum(1 for b in bookings if b.status == "completed")
 
     lines = [
         f"<b>{tg_icon('clock')} РАСПИСАНИЕ СТУДИИ НА {format_date(target_date)}</b>",
-        f" ├ Активных визитов: {len(bookings)} · Ожидаемая касса: {format_money(total_rev)}",
+        f" ├ Активных визитов: {active_count} · Ожидаемая касса: {format_money(total_rev)}",
         f" └ Завершено и оплачено: {done_count} ({format_money(done_rev)})",
         "",
     ]
@@ -236,7 +237,7 @@ def admin_booking_card(b: Booking) -> str:
         "",
         "<b>Параметры визита:</b>",
         f" ├ Дата: {format_date(b.booking_date)}",
-        f" ├ Время: {format_time(b.start_time)} — {format_time(b.end_time)} ({b.service.duration_minutes if b.service else 60} мин)",
+        f" ├ Время: {format_time(b.start_time)} — {format_time(b.end_time)} ({get_booking_duration_minutes(b)} мин)",
         f" ├ Мастер: {escape(b.master.full_name if b.master else 'Мастер')}",
         f" └ Услуга: {escape(b.service.name if b.service else 'Услуга')}",
         "",
@@ -332,7 +333,7 @@ def master_order_broadcast_card(b: Booking) -> str:
         "",
         "<b>Параметры визита:</b>",
         f" ├ Дата: {format_date(b.booking_date)}",
-        f" ├ Время: {format_time(b.start_time)} — {format_time(b.end_time)} ({b.service.duration_minutes if b.service else 60} мин)",
+        f" ├ Время: {format_time(b.start_time)} — {format_time(b.end_time)} ({get_booking_duration_minutes(b)} мин)",
         f" ├ Услуга: {escape(b.service.name if b.service else 'Услуга')}",
         f" └ Стоимость: {format_money(get_booking_price(b))}",
         "",

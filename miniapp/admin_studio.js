@@ -28,10 +28,15 @@
       const timeoutTodayInput = document.getElementById("studioTimeoutTodayInput");
       const timeoutFutureInput = document.getElementById("studioTimeoutFutureInput");
       const autoAssignInput = document.getElementById("studioAutoAssignInput");
+      const workStartInput = document.getElementById("studioWorkStartInput");
+      const workEndInput = document.getElementById("studioWorkEndInput");
+      const rules = this.state.salonInfo?.booking_rules || {};
 
       if (timeoutTodayInput) timeoutTodayInput.value = salon.timeout_today_minutes ?? 10;
       if (timeoutFutureInput) timeoutFutureInput.value = salon.timeout_future_minutes ?? 30;
       if (autoAssignInput) autoAssignInput.checked = (salon.auto_assign_on_timeout !== false);
+      if (workStartInput) workStartInput.value = rules.work_start_hour ?? 10;
+      if (workEndInput) workEndInput.value = rules.work_end_hour ?? 21;
     },
 
     async submitStudioSettings() {
@@ -39,6 +44,10 @@
       const tagline = document.getElementById("studioTaglineInput")?.value?.trim();
       const address = document.getElementById("studioAddressInput")?.value?.trim();
       const workingHours = document.getElementById("studioHoursInput")?.value?.trim();
+      const workStartRaw = document.getElementById("studioWorkStartInput")?.value;
+      const workEndRaw = document.getElementById("studioWorkEndInput")?.value;
+      const workStartHour = workStartRaw !== undefined && workStartRaw !== "" ? parseInt(workStartRaw, 10) : null;
+      const workEndHour = workEndRaw !== undefined && workEndRaw !== "" ? parseInt(workEndRaw, 10) : null;
       const timezone = document.getElementById("studioTimezoneInput")?.value || "Europe/Moscow";
       const phone = document.getElementById("studioPhoneInput")?.value?.trim();
       const contactTelegram = document.getElementById("studioContactInput")?.value?.trim();
@@ -57,22 +66,26 @@
       if (btn) btn.disabled = true;
 
       try {
+        const bodyPayload = {
+          name,
+          tagline: tagline || "",
+          address,
+          working_hours: workingHours,
+          timezone,
+          phone,
+          contact_telegram: contactTelegram || "",
+          landmark: landmark || "",
+          description: description || "",
+          timeout_today_minutes: timeoutToday,
+          timeout_future_minutes: timeoutFuture,
+          auto_assign_on_timeout: autoAssign,
+        };
+        if (Number.isInteger(workStartHour)) bodyPayload.work_start_hour = workStartHour;
+        if (Number.isInteger(workEndHour)) bodyPayload.work_end_hour = workEndHour;
+
         const res = await this.apiRequest("/api/admin/salon", {
           method: "PUT",
-          body: JSON.stringify({
-            name,
-            tagline: tagline || "",
-            address,
-            working_hours: workingHours,
-            timezone,
-            phone,
-            contact_telegram: contactTelegram || "",
-            landmark: landmark || "",
-            description: description || "",
-            timeout_today_minutes: timeoutToday,
-            timeout_future_minutes: timeoutFuture,
-            auto_assign_on_timeout: autoAssign,
-          }),
+          body: JSON.stringify(bodyPayload),
         });
 
         tg?.HapticFeedback?.notificationOccurred("success");
@@ -81,6 +94,9 @@
         if (res.salon) {
           if (!this.state.salonInfo) this.state.salonInfo = {};
           this.state.salonInfo.salon = res.salon;
+          if (res.booking_rules) {
+            this.state.salonInfo.booking_rules = res.booking_rules;
+          }
 
           const brandTitleEl = document.getElementById("brandTitle");
           if (brandTitleEl && res.salon.tagline) brandTitleEl.textContent = res.salon.tagline;
