@@ -23,7 +23,7 @@ async def cb_master_claim(call: CallbackQuery) -> None:
             ok, msg, booking = await booking_service.claim_booking_by_master(session, booking_id, call.from_user.id)
             if not ok or not booking:
                 await call.answer(msg, show_alert=True)
-                if "уже" in msg.lower() or "отменена" in msg.lower():
+                if "уже" in msg.lower() or "отменена" in msg.lower() or "отказались" in msg.lower():
                     try:
                         await call.message.edit_text(
                             f"<b>Заявка #{booking_id}</b>\n\n{html.escape(msg)}",

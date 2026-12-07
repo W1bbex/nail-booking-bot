@@ -20,6 +20,7 @@ from core.config import get_salon_now, settings
 from core.database import get_session
 from core.logger import setup_logger
 from core.models import Booking, Master, Service
+from core.security import normalize_phone
 from core.slot_service import get_available_slots
 from notifiers.booking_notifier import notify_manual_booking_created
 from ui.dashboards import admin_booking_card
@@ -308,13 +309,14 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
 
     async with get_session() as session:
         try:
-            target_tg_id = await resolve_manual_client_telegram_id(session, clean_phone)
+            effective_phone = normalize_phone(clean_phone) or clean_phone
+            target_tg_id = await resolve_manual_client_telegram_id(session, effective_phone)
 
             booking = await create_booking(
                 session=session,
                 client_telegram_id=target_tg_id,
                 client_name=name,
-                client_phone=clean_phone,
+                client_phone=effective_phone,
                 master_id=master_id,
                 service_id=service_id,
                 booking_date=b_date,

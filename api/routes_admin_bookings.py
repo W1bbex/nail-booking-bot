@@ -161,13 +161,14 @@ async def api_admin_manual_booking(
     clean_name = payload.client_name
 
     try:
-        target_tg_id = await resolve_manual_client_telegram_id(db, norm_phone or clean_phone)
+        effective_phone = norm_phone or clean_phone
+        target_tg_id = await resolve_manual_client_telegram_id(db, effective_phone)
 
         booking = await create_booking(
             session=db,
             client_telegram_id=target_tg_id,
             client_name=clean_name,
-            client_phone=clean_phone,
+            client_phone=effective_phone,
             master_id=payload.master_id,
             service_id=payload.service_id,
             booking_date=payload.date,

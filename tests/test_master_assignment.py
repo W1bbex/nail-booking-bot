@@ -256,3 +256,248 @@ async def test_stale_client_button_cannot_resurrect_cancelled_booking(db_session
     await cancel_booking(db_session, booking.id, 441122)
     accepted, _, updated_booking = await client_accept_any_master(db_session, booking.id, 441122)
     assert (accepted, updated_booking.status) == (False, "cancelled_by_client")
+
+
+@pytest.mark.asyncio
+async def test_bind_master_by_telegram_prevents_duplicate_telegram_id_across_masters(
+    db_session: AsyncSession,
+):
+    from sqlalchemy.exc import IntegrityError
+
+    from core.catalog_service import delete_master
+
+    m1 = Master(
+        full_name="Первый Мастер",
+        specialization="Маникюр",
+        experience_years=3,
+        telegram_username="@first_m",
+        is_active=True,
+    )
+    m2 = Master(
+        full_name="Второй Мастер",
+        specialization="Педикюр",
+        experience_years=4,
+        telegram_username="@second_m",
+        is_active=True,
+    )
+    db_session.add_all([m1, m2])
+    await db_session.commit()
+    m1_id = m1.id
+    m2_id = m2.id
+
+    bound_first = await bind_master_by_telegram(db_session, telegram_id=555111222, username="first_m")
+    assert bound_first is not None and bound_first.id == m1_id
+
+    # Second active master cannot steal or share the same telegram_id
+    duplicate_bind = await bind_master_by_telegram(db_session, telegram_id=555111222, username="second_m")
+    assert duplicate_bind is None
+    await db_session.refresh(m2)
+    assert m2.telegram_id is None
+
+    # DB partial unique index also rejects direct duplicate active insert
+    m3 = Master(
+        full_name="Прямая Вставка",
+        specialization="Маникюр",
+        experience_years=2,
+        is_active=True,
+        telegram_id=555111222,
+    )
+    db_session.add(m3)
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    # After archiving m1, the telegram_id may bind to another active master
+    await delete_master(db_session, m1_id)
+    rebound = await bind_master_by_telegram(db_session, telegram_id=555111222, username="second_m")
+    assert rebound is not None and rebound.id == m2_id
+
+
+def test_master_telegram_id_migration_deduplicates_and_downgrades(tmp_path):
+    import sqlite3
+    from pathlib import Path
+
+    from alembic.config import Config
+
+    from alembic import command
+    from core.database import _run_alembic_upgrade
+
+    db_file = tmp_path / "master_tg_unique.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    root_dir = Path(__file__).resolve().parents[1]
+    alembic_cfg = Config(str(root_dir / "alembic.ini"))
+    alembic_cfg.attributes["database_url"] = db_url
+    command.upgrade(alembic_cfg, "c4e2d9a71b03")
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute(
+            "INSERT INTO masters(full_name, specialization, experience_years, is_active, telegram_id) "
+            "VALUES('Legacy 1', 'S', 1, 1, 888999111)"
+        )
+        conn.execute(
+            "INSERT INTO masters(full_name, specialization, experience_years, is_active, telegram_id) "
+            "VALUES('Legacy 2', 'S', 2, 1, 888999111)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _run_alembic_upgrade(db_url)
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        rows = conn.execute("SELECT id, telegram_id FROM masters ORDER BY id").fetchall()
+        assert rows == [(1, None), (2, 888999111)]
+        idx_names = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='masters'"
+            ).fetchall()
+        }
+        assert "uq_masters_active_telegram_id" in idx_names
+    finally:
+        conn.close()
+
+    command.downgrade(alembic_cfg, "c4e2d9a71b03")
+    conn = sqlite3.connect(str(db_file))
+    try:
+        idx_after = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='masters'"
+            ).fetchall()
+        }
+        assert "uq_masters_active_telegram_id" not in idx_after
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_declined_master_cannot_reclaim_broadcast_booking(db_session: AsyncSession):
+    m1 = await db_session.get(Master, 1)
+    m2 = await db_session.get(Master, 2)
+    assert m1 is not None and m2 is not None
+    m1.telegram_id = 777101
+    m2.telegram_id = 777102
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=3)
+    booking = await create_booking(
+        session=db_session,
+        client_telegram_id=999000101,
+        client_name="Ольга",
+        client_phone="+79991112233",
+        master_id=0,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(13, 0),
+    )
+
+    # Assigned master m1 declines the broadcast booking
+    declined_ok, _, _ = await decline_booking_by_master(db_session, booking.id, 777101)
+    assert declined_ok is True
+
+    # Declined master m1 cannot reclaim it via stale callback
+    reclaim_ok, reclaim_msg, reclaimed_booking = await claim_booking_by_master(db_session, booking.id, 777101)
+    assert reclaim_ok is False
+    assert "отказались" in reclaim_msg.lower()
+    assert reclaimed_booking is not None and reclaimed_booking.status == "pending"
+
+    # Another free active master can still claim it cleanly
+    claim_ok, _, final_booking = await claim_booking_by_master(db_session, booking.id, 777102)
+    assert claim_ok is True
+    assert final_booking is not None
+    assert final_booking.status == "confirmed"
+    assert final_booking.master_id == m2.id
+
+
+@pytest.mark.asyncio
+async def test_auto_assign_cancels_instead_of_confirming_after_visit_start(
+    db_session: AsyncSession, monkeypatch
+):
+    booking_day = date.today() + timedelta(days=1)
+    created_now = datetime.combine(booking_day, time(10, 0))
+    monkeypatch.setattr("core.booking_service.get_salon_now", lambda: created_now)
+    monkeypatch.setattr(
+        settings,
+        "salon",
+        {**settings.salon, "timeout_today_minutes": 60, "auto_assign_on_timeout": True},
+    )
+
+    booking = await create_booking(
+        session=db_session,
+        client_telegram_id=999000101,
+        client_name="Алина",
+        client_phone="+79991112233",
+        master_id=0,
+        service_id=1,
+        booking_date=booking_day,
+        start_time=time(10, 30),
+    )
+    assert booking.assignment_deadline == datetime.combine(booking_day, time(10, 30))
+
+    # Even if watchdog wakes up after visit start (e.g. downtime), it must cancel rather than confirm
+    after_start = datetime.combine(booking_day, time(10, 45))
+    monkeypatch.setattr("core.booking_service.get_salon_now", lambda: after_start)
+    processed = await process_expired_bookings(db_session, None)
+    assert processed == 1
+
+    await db_session.refresh(booking)
+    assert booking.status == "cancelled_by_admin"
+    assert booking.assignment_deadline is None
+
+
+@pytest.mark.asyncio
+async def test_process_expired_bookings_survives_rollback_and_processes_remaining(
+    db_session: AsyncSession, monkeypatch
+):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    booking_day = date.today() + timedelta(days=3)
+    b1 = await create_booking(
+        session=db_session,
+        client_telegram_id=999000101,
+        client_name="Клиент 1",
+        client_phone="+79991112233",
+        master_id=0,
+        service_id=1,
+        booking_date=booking_day,
+        start_time=time(11, 0),
+    )
+    b2 = await create_booking(
+        session=db_session,
+        client_telegram_id=999000102,
+        client_name="Клиент 2",
+        client_phone="+79991112244",
+        master_id=0,
+        service_id=1,
+        booking_date=booking_day,
+        start_time=time(14, 0),
+    )
+    past_deadline = datetime(2000, 1, 1)
+    b1.assignment_deadline = past_deadline
+    b2.assignment_deadline = past_deadline
+    await db_session.commit()
+
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "auto_assign_on_timeout": True})
+
+    orig_commit = db_session.commit
+    fail_once = True
+
+    async def flaky_commit():
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise SQLAlchemyError("Simulated commit failure on first booking")
+        return await orig_commit()
+
+    monkeypatch.setattr(db_session, "commit", flaky_commit)
+
+    processed = await process_expired_bookings(db_session, None)
+    assert processed == 1
+
+    await db_session.refresh(b1)
+    await db_session.refresh(b2)
+    assert b1.status == "pending"
+    assert b2.status == "confirmed"

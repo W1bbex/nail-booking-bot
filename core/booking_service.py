@@ -84,10 +84,26 @@ async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -
 
     if phone_candidates:
         existing_client = (
-            await session.execute(select(User).where(User.phone.in_(phone_candidates)))
+            await session.execute(
+                select(User)
+                .where(User.phone.in_(phone_candidates))
+                .order_by((User.telegram_id > 0).desc(), User.id.asc())
+            )
         ).scalars().first()
         if existing_client is not None:
             return existing_client.telegram_id
+
+    if target_digits:
+        users_with_phone = (
+            await session.execute(
+                select(User)
+                .where(User.phone.is_not(None))
+                .order_by((User.telegram_id > 0).desc(), User.id.asc())
+            )
+        ).scalars().all()
+        for existing_user in users_with_phone:
+            if canonical_phone_digits(existing_user.phone or "") == target_digits:
+                return existing_user.telegram_id
 
     seed_phone = norm_phone or clean_phone
     for attempt in range(1000):
@@ -153,13 +169,17 @@ async def list_client_bookings(session: AsyncSession, client_user_id: int) -> Li
     return list(res.scalars().all())
 
 
-def calculate_assignment_deadline(booking_date: date) -> datetime:
+def calculate_assignment_deadline(booking_date: date, start_time: Optional[time] = None) -> datetime:
     now_m = get_salon_now()
     if booking_date == now_m.date():
         timeout_mins = int(settings.salon.get("timeout_today_minutes", 10))
     else:
         timeout_mins = int(settings.salon.get("timeout_future_minutes", 30))
-    return now_m + timedelta(minutes=timeout_mins)
+    deadline = now_m + timedelta(minutes=timeout_mins)
+    if start_time is not None:
+        visit_start = datetime.combine(booking_date, start_time)
+        return min(deadline, visit_start)
+    return deadline
 
 
 async def _find_idempotent_replay(
@@ -439,7 +459,8 @@ async def create_booking(
         await _ensure_master_interval_free(session, master, booking_date, start_time, end_time)
 
         clean_name = client_name.strip() or "Гость"
-        clean_phone = client_phone.strip()
+        raw_phone = client_phone.strip()
+        clean_phone = normalize_phone(raw_phone) or raw_phone
         user = await _get_or_update_client_user(
             session, user, client_telegram_id, clean_name, clean_phone
         )
@@ -456,7 +477,7 @@ async def create_booking(
             price=to_money(service.price),
             status="confirmed" if auto_confirm else "pending",
             is_any_master=is_any_master,
-            assignment_deadline=None if auto_confirm else (calculate_assignment_deadline(booking_date) if is_any_master else None),
+            assignment_deadline=None if auto_confirm else (calculate_assignment_deadline(booking_date, start_time) if is_any_master else None),
             client_name=clean_name,
             client_phone=clean_phone,
             comment=clean_comment or None,
@@ -694,6 +715,9 @@ async def claim_booking_by_master(
         if not booking.is_any_master and booking.master_id != master.id:
             return False, "Заказ оформлен к конкретному мастеру", booking
 
+        if master.id in _parse_declined_master_ids(booking.declined_master_ids):
+            return False, "Вы ранее отказались от этой заявки", booking
+
         # Check master conflict
         conflict = (await session.execute(
             select(Booking).where(
@@ -823,7 +847,9 @@ async def decline_booking_by_master(
             )
             if other_free:
                 booking.status = "pending"
-                booking.assignment_deadline = calculate_assignment_deadline(booking.booking_date)
+                booking.assignment_deadline = calculate_assignment_deadline(
+                    booking.booking_date, booking.start_time
+                )
                 booking.master_id = other_free[0].id
                 booking.master = other_free[0]
                 outbox_entry = (
@@ -921,7 +947,7 @@ async def client_accept_any_master(
         booking.is_any_master = True
         booking.status = "pending"
         booking.client_reassign_deadline = None
-        booking.assignment_deadline = calculate_assignment_deadline(booking.booking_date)
+        booking.assignment_deadline = calculate_assignment_deadline(booking.booking_date, booking.start_time)
         booking.master_id = other_free[0].id
         booking.master = other_free[0]
 
@@ -1036,23 +1062,32 @@ async def _process_expired_awaiting_booking(
     session: AsyncSession,
     booking: Booking,
     *,
+    now_m: datetime,
     has_bot: bool,
-) -> Optional[Tuple[str, Dict[str, Any]]]:
+) -> Tuple[bool, Optional[Tuple[str, Dict[str, Any]]]]:
+    booking_id = booking.id
     try:
+        visit_started = datetime.combine(booking.booking_date, booking.start_time) <= now_m
         cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
-        other_free = await get_free_active_masters(
-            session,
-            booking.booking_date,
-            booking.start_time,
-            booking.end_time,
-            exclude_ids=cur_declined,
-            exclude_booking_id=booking.id,
+        other_free = (
+            []
+            if visit_started
+            else await get_free_active_masters(
+                session,
+                booking.booking_date,
+                booking.start_time,
+                booking.end_time,
+                exclude_ids=cur_declined,
+                exclude_booking_id=booking.id,
+            )
         )
         if other_free:
             booking.is_any_master = True
             booking.status = "pending"
             booking.client_reassign_deadline = None
-            booking.assignment_deadline = calculate_assignment_deadline(booking.booking_date)
+            booking.assignment_deadline = calculate_assignment_deadline(
+                booking.booking_date, booking.start_time
+            )
             booking.master_id = other_free[0].id
             booking.master = other_free[0]
             outbox_entry = _add_outbox_event(
@@ -1066,15 +1101,18 @@ async def _process_expired_awaiting_booking(
             logger.info(f"Booking #{booking.id} client reassign deadline expired -> switched to pending broadcast")
             if has_bot:
                 return (
-                    "booking_awaiting_broadcast",
-                    {
-                        "booking_id": booking.id,
-                        "outbox_id": outbox_entry.id,
-                        "other_free": list(other_free),
-                        "exclude_ids": cur_declined,
-                    },
+                    True,
+                    (
+                        "booking_awaiting_broadcast",
+                        {
+                            "booking_id": booking.id,
+                            "outbox_id": outbox_entry.id,
+                            "other_free": list(other_free),
+                            "exclude_ids": cur_declined,
+                        },
+                    ),
                 )
-            return None
+            return True, None
 
         booking.status = "cancelled_by_admin"
         booking.client_reassign_deadline = None
@@ -1087,41 +1125,54 @@ async def _process_expired_awaiting_booking(
         )
         await session.commit()
         await session.refresh(booking)
-        logger.warning(f"Booking #{booking.id} client reassign deadline expired with no free masters. Status: cancelled_by_admin.")
+        logger.warning(
+            f"Booking #{booking.id} client reassign deadline expired "
+            f"({'visit already started' if visit_started else 'with no free masters'}). Status: cancelled_by_admin."
+        )
         if has_bot:
             return (
-                "booking_expired_cancelled",
-                {
-                    "booking_id": booking.id,
-                    "outbox_id": outbox_entry.id,
-                },
+                True,
+                (
+                    "booking_expired_cancelled",
+                    {
+                        "booking_id": booking.id,
+                        "outbox_id": outbox_entry.id,
+                    },
+                ),
             )
-        return None
+        return True, None
     except SQLAlchemyError as db_err:
         await session.rollback()
-        logger.error(f"Failed to process expired awaiting_client_choice booking #{booking.id}: {db_err}", exc_info=True)
-        return None
+        logger.error(f"Failed to process expired awaiting_client_choice booking #{booking_id}: {db_err}", exc_info=True)
+        return False, None
 
 
 async def _process_expired_pending_booking(
     session: AsyncSession,
     booking: Booking,
     *,
+    now_m: datetime,
     auto_assign_enabled: bool,
     has_bot: bool,
-) -> Optional[Tuple[str, Dict[str, Any]]]:
+) -> Tuple[bool, Optional[Tuple[str, Dict[str, Any]]]]:
+    booking_id = booking.id
     try:
+        visit_started = datetime.combine(booking.booking_date, booking.start_time) <= now_m
         cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
-        other_free = await get_free_active_masters(
-            session,
-            booking.booking_date,
-            booking.start_time,
-            booking.end_time,
-            exclude_ids=cur_declined,
-            exclude_booking_id=booking.id,
+        other_free = (
+            []
+            if (visit_started or not auto_assign_enabled)
+            else await get_free_active_masters(
+                session,
+                booking.booking_date,
+                booking.start_time,
+                booking.end_time,
+                exclude_ids=cur_declined,
+                exclude_booking_id=booking.id,
+            )
         )
 
-        if auto_assign_enabled and other_free:
+        if not visit_started and auto_assign_enabled and other_free:
             best_master = other_free[0]
             booking.master_id = best_master.id
             booking.master = best_master
@@ -1145,15 +1196,18 @@ async def _process_expired_pending_booking(
             logger.info(f"Booking #{booking.id} auto-assigned to master {best_master.full_name} upon timeout")
             if has_bot:
                 return (
-                    "booking_auto_assigned",
-                    {
-                        "booking_id": booking.id,
-                        "outbox_id": outbox_entry.id,
-                        "best_master": best_master,
-                        "client_telegram_id": client_tg_id,
-                    },
+                    True,
+                    (
+                        "booking_auto_assigned",
+                        {
+                            "booking_id": booking.id,
+                            "outbox_id": outbox_entry.id,
+                            "best_master": best_master,
+                            "client_telegram_id": client_tg_id,
+                        },
+                    ),
                 )
-            return None
+            return True, None
 
         booking.status = "cancelled_by_admin"
         booking.assignment_deadline = None
@@ -1165,20 +1219,26 @@ async def _process_expired_pending_booking(
         )
         await session.commit()
         await session.refresh(booking, attribute_names=["status", "assignment_deadline"])
-        logger.warning(f"Booking #{booking.id} expired without auto-assignment. Cancelled and alerting owners.")
+        logger.warning(
+            f"Booking #{booking.id} expired "
+            f"({'after visit start' if visit_started else 'without auto-assignment'}). Cancelled and alerting owners."
+        )
         if has_bot:
             return (
-                "booking_expired_cancelled",
-                {
-                    "booking_id": booking.id,
-                    "outbox_id": outbox_entry.id,
-                },
+                True,
+                (
+                    "booking_expired_cancelled",
+                    {
+                        "booking_id": booking.id,
+                        "outbox_id": outbox_entry.id,
+                    },
+                ),
             )
-        return None
+        return True, None
     except SQLAlchemyError as db_err:
         await session.rollback()
-        logger.error(f"Failed to process expired pending booking #{booking.id}: {db_err}", exc_info=True)
-        return None
+        logger.error(f"Failed to process expired pending booking #{booking_id}: {db_err}", exc_info=True)
+        return False, None
 
 
 async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
@@ -1189,51 +1249,54 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
 
     async with booking_lock:
         # 1. Process awaiting_client_choice where deadline expired -> broadcast to other free masters
-        res_awaiting = await session.execute(
-            select(Booking)
-            .options(
-                selectinload(Booking.client_user),
-                selectinload(Booking.master),
-                selectinload(Booking.service),
-            )
-            .where(
-                Booking.status == "awaiting_client_choice",
-                Booking.client_reassign_deadline.is_not(None),
-                Booking.client_reassign_deadline <= now_m,
-            )
+        awaiting_ids = list(
+            (
+                await session.execute(
+                    select(Booking.id).where(
+                        Booking.status == "awaiting_client_choice",
+                        Booking.client_reassign_deadline.is_not(None),
+                        Booking.client_reassign_deadline <= now_m,
+                    )
+                )
+            ).scalars().all()
         )
-        for b in res_awaiting.scalars().all():
-            prev_status = b.status
-            notif = await _process_expired_awaiting_booking(session, b, has_bot=has_bot)
-            if b.status != prev_status:
+        for booking_id in awaiting_ids:
+            b = await get_booking_with_relations(session, booking_id)
+            if b is None or b.status != "awaiting_client_choice":
+                continue
+            changed, notif = await _process_expired_awaiting_booking(
+                session, b, now_m=now_m, has_bot=has_bot
+            )
+            if changed:
                 processed_count += 1
             if notif is not None:
                 notifications_to_send.append(notif)
 
         # 2. Process pending bookings where assignment_deadline expired
-        res_pending = await session.execute(
-            select(Booking)
-            .options(
-                selectinload(Booking.client_user),
-                selectinload(Booking.master),
-                selectinload(Booking.service),
-            )
-            .where(
-                Booking.status == "pending",
-                Booking.assignment_deadline.is_not(None),
-                Booking.assignment_deadline <= now_m,
-            )
+        pending_ids = list(
+            (
+                await session.execute(
+                    select(Booking.id).where(
+                        Booking.status == "pending",
+                        Booking.assignment_deadline.is_not(None),
+                        Booking.assignment_deadline <= now_m,
+                    )
+                )
+            ).scalars().all()
         )
         auto_assign_enabled = bool(settings.salon.get("auto_assign_on_timeout", True))
-        for b in res_pending.scalars().all():
-            prev_status = b.status
-            notif = await _process_expired_pending_booking(
+        for booking_id in pending_ids:
+            b = await get_booking_with_relations(session, booking_id)
+            if b is None or b.status != "pending":
+                continue
+            changed, notif = await _process_expired_pending_booking(
                 session,
                 b,
+                now_m=now_m,
                 auto_assign_enabled=auto_assign_enabled,
                 has_bot=has_bot,
             )
-            if b.status != prev_status:
+            if changed:
                 processed_count += 1
             if notif is not None:
                 notifications_to_send.append(notif)
