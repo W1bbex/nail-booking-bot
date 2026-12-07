@@ -1,5 +1,5 @@
 import json
-from typing import Any
+from typing import Any, Dict, Set
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +21,41 @@ from notifiers.booking_notifier import (
     notify_master_declined,
 )
 from notifiers.outbox_store import claim_outbox_entry, fetch_due_outbox_entries
+
+
+def _is_outbox_event_stale(
+    event_type: str,
+    payload: Dict[str, Any],
+    booking_status: str,
+) -> bool:
+    """Return True when a queued transitional notification has been superseded by a newer booking status."""
+    expected_by_event = {
+        "booking_created": {"pending", "confirmed", "awaiting_client_choice"},
+        "manual_booking_created": {"confirmed"},
+        "booking_confirmed": {"confirmed"},
+        "booking_claimed": {"confirmed"},
+        "booking_auto_assigned": {"confirmed"},
+        "booking_reassigned": {"confirmed"},
+        "client_accepted_any_master": {"pending"},
+        "booking_awaiting_broadcast": {"pending"},
+        "booking_completed": {"completed"},
+        "booking_cancelled": {"cancelled_by_client", "cancelled_by_admin"},
+        "booking_expired_cancelled": {"cancelled_by_client", "cancelled_by_admin"},
+    }
+    if event_type == "booking_declined":
+        flow_status = str(payload.get("flow_status") or "")
+        if flow_status == "declined_specific":
+            return booking_status != "awaiting_client_choice"
+        if flow_status in ("declined_any", "declined_broadcast"):
+            return booking_status != "pending"
+        if flow_status == "all_declined":
+            return booking_status != "cancelled_by_admin"
+        return False
+
+    allowed = expected_by_event.get(event_type)
+    if allowed is None:
+        return False
+    return booking_status not in allowed
 
 
 async def process_notification_outbox(
@@ -63,7 +98,19 @@ async def process_notification_outbox(
         except ValueError:
             payload = {}
 
-        skip_chats = {int(x) for x in payload.get("handled_chats", []) if isinstance(x, int)}
+        if _is_outbox_event_stale(entry.event_type, payload, booking.status):
+            entry.status = "skipped"
+            entry.next_attempt_at = None
+            entry.last_error = f"Superseded: booking status is '{booking.status}'"
+            await session.commit()
+            processed += 1
+            continue
+
+        skip_keys: Set[Any] = {
+            str(x) for x in payload.get("handled_keys", []) if isinstance(x, str)
+        } | {
+            int(x) for x in payload.get("handled_chats", []) if isinstance(x, int)
+        }
 
         if entry.event_type == "booking_created":
             await notify_booking_created(
@@ -73,7 +120,7 @@ async def process_notification_outbox(
                 client_telegram_id=payload.get("client_telegram_id"),
                 dedup_sent=True,
                 outbox_id=entry.id,
-                skip_chats=skip_chats,
+                skip_keys=skip_keys,
                 _already_claimed=True,
             )
         elif entry.event_type == "manual_booking_created":
@@ -84,7 +131,7 @@ async def process_notification_outbox(
                 actor_admin_id=payload.get("actor_admin_id"),
                 dedup_sent=True,
                 outbox_id=entry.id,
-                skip_chats=skip_chats,
+                skip_keys=skip_keys,
                 _already_claimed=True,
             )
         elif entry.event_type == "booking_confirmed":
@@ -94,7 +141,7 @@ async def process_notification_outbox(
                 booking,
                 sync_cards=bool(payload.get("sync_cards", False)),
                 outbox_id=entry.id,
-                skip_chats=skip_chats,
+                skip_keys=skip_keys,
                 _already_claimed=True,
             )
         elif entry.event_type == "booking_cancelled":
@@ -107,7 +154,7 @@ async def process_notification_outbox(
                 alert_client=bool(payload.get("alert_client", True)),
                 sync_cards=bool(payload.get("sync_cards", False)),
                 outbox_id=entry.id,
-                skip_chats=skip_chats,
+                skip_keys=skip_keys,
                 _already_claimed=True,
             )
         elif entry.event_type == "booking_reassigned":
@@ -118,7 +165,7 @@ async def process_notification_outbox(
                 sync_cards=bool(payload.get("sync_cards", True)),
                 dedup_sent=True,
                 outbox_id=entry.id,
-                skip_chats=skip_chats,
+                skip_keys=skip_keys,
                 _already_claimed=True,
             )
         elif entry.event_type == "booking_completed":
@@ -128,7 +175,7 @@ async def process_notification_outbox(
                 booking,
                 sync_cards=bool(payload.get("sync_cards", True)),
                 outbox_id=entry.id,
-                skip_chats=skip_chats,
+                skip_keys=skip_keys,
                 _already_claimed=True,
             )
         elif entry.event_type == "booking_claimed":
@@ -140,7 +187,7 @@ async def process_notification_outbox(
                 sync_cards=bool(payload.get("sync_cards", True)),
                 dedup_sent=True,
                 outbox_id=entry.id,
-                skip_chats=skip_chats,
+                skip_keys=skip_keys,
                 _already_claimed=True,
             )
         elif entry.event_type == "booking_declined":
@@ -153,7 +200,7 @@ async def process_notification_outbox(
                 sync_cards=bool(payload.get("sync_cards", True)),
                 dedup_sent=True,
                 outbox_id=entry.id,
-                skip_chats=skip_chats,
+                skip_keys=skip_keys,
                 _already_claimed=True,
             )
         elif entry.event_type == "client_accepted_any_master":
@@ -165,7 +212,7 @@ async def process_notification_outbox(
                 sync_cards=bool(payload.get("sync_cards", True)),
                 dedup_sent=True,
                 outbox_id=entry.id,
-                skip_chats=skip_chats,
+                skip_keys=skip_keys,
                 _already_claimed=True,
             )
         elif entry.event_type == "booking_awaiting_broadcast":
@@ -177,7 +224,7 @@ async def process_notification_outbox(
                 sync_cards=bool(payload.get("sync_cards", True)),
                 dedup_sent=True,
                 outbox_id=entry.id,
-                skip_chats=skip_chats,
+                skip_keys=skip_keys,
                 _already_claimed=True,
             )
         elif entry.event_type == "booking_auto_assigned":
@@ -190,7 +237,7 @@ async def process_notification_outbox(
                 sync_cards=bool(payload.get("sync_cards", True)),
                 dedup_sent=True,
                 outbox_id=entry.id,
-                skip_chats=skip_chats,
+                skip_keys=skip_keys,
                 _already_claimed=True,
             )
         elif entry.event_type == "booking_expired_cancelled":
@@ -201,7 +248,7 @@ async def process_notification_outbox(
                 sync_cards=bool(payload.get("sync_cards", True)),
                 dedup_sent=True,
                 outbox_id=entry.id,
-                skip_chats=skip_chats,
+                skip_keys=skip_keys,
                 _already_claimed=True,
             )
         else:

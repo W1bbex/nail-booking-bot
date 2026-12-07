@@ -41,6 +41,17 @@ def _parse_declined_ids(booking: Booking, exclude_ids: Optional[List[int]] = Non
     return [int(x) for x in (booking.declined_master_ids or "").split(",") if x.strip().isdigit()]
 
 
+def _init_delivery_tracking(
+    skip_chats: Optional[Set[int]],
+    skip_keys: Optional[Set[Any]],
+) -> Tuple[Set[Any], Set[str]]:
+    effective_skip: Set[Any] = set(skip_chats or ())
+    if skip_keys:
+        effective_skip |= skip_keys
+    handled_keys: Set[str] = {k for k in effective_skip if isinstance(k, str)}
+    return effective_skip, handled_keys
+
+
 async def notify_booking_created(
     session: AsyncSession,
     bot: Any,
@@ -50,6 +61,7 @@ async def notify_booking_created(
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
 ) -> None:
     """Notify admins, target/free masters, and client about a newly created booking."""
@@ -59,7 +71,7 @@ async def notify_booking_created(
         return
     errors: List[str] = []
     permanent_errors: List[str] = []
-    handled_chats: Set[int] = set(skip_chats or ())
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     client_user_loaded = "client_user" not in sa_inspect(booking).unloaded and booking.client_user is not None
     effective_client_tg_id = (
         booking.client_user.telegram_id
@@ -79,8 +91,8 @@ async def notify_booking_created(
                 booking_id=booking.id,
                 record_kind="admin_card",
                 dedup_sent=dedup_sent,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -91,8 +103,8 @@ async def notify_booking_created(
                     bot,
                     booking,
                     dedup_sent=dedup_sent,
-                    skip_chats=skip_chats,
-                    handled_chats=handled_chats,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
                     permanent_errors=permanent_errors,
                 )
             )
@@ -104,8 +116,8 @@ async def notify_booking_created(
                     booking,
                     is_auto=False,
                     dedup_sent=dedup_sent,
-                    skip_chats=skip_chats,
-                    handled_chats=handled_chats,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
                     permanent_errors=permanent_errors,
                 )
             )
@@ -116,8 +128,8 @@ async def notify_booking_created(
                 booking,
                 notification_client_booking_created(booking),
                 client_telegram_id=client_telegram_id,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -130,7 +142,7 @@ async def notify_booking_created(
         "booking_created",
         errors,
         outbox_id=outbox_id,
-        handled_chats=handled_chats,
+        handled_keys=handled_keys,
         permanent_errors=permanent_errors,
     )
 
@@ -143,6 +155,7 @@ async def notify_booking_confirmed(
     sync_cards: bool = True,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
 ) -> None:
     """Sync tracked cards (if requested) and notify client about booking confirmation."""
@@ -151,18 +164,27 @@ async def notify_booking_confirmed(
     if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
         return
     errors: List[str] = []
-    handled_chats: Set[int] = set(skip_chats or ())
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     permanent_errors: List[str] = []
     try:
         if sync_cards:
-            await sync_booking_messages(session, bot, booking.id)
+            errors.extend(
+                await sync_booking_messages(
+                    session,
+                    bot,
+                    booking.id,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
+                    permanent_errors=permanent_errors,
+                )
+            )
         errors.extend(
             await notify_client_message(
                 bot,
                 booking,
                 notification_booking_confirmed(booking),
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -175,7 +197,7 @@ async def notify_booking_confirmed(
         "booking_confirmed",
         errors,
         outbox_id=outbox_id,
-        handled_chats=handled_chats,
+        handled_keys=handled_keys,
         permanent_errors=permanent_errors,
     )
 
@@ -191,6 +213,7 @@ async def notify_booking_cancelled(
     sync_cards: bool = True,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
 ) -> None:
     """Sync tracked cards and alert admins/client about booking cancellation."""
@@ -198,12 +221,21 @@ async def notify_booking_cancelled(
         return
     if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
         return
-    if sync_cards:
-        await sync_booking_messages(session, bot, booking.id)
     errors: List[str] = []
     permanent_errors: List[str] = []
-    handled_chats: Set[int] = set(skip_chats or ())
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     try:
+        if sync_cards:
+            errors.extend(
+                await sync_booking_messages(
+                    session,
+                    bot,
+                    booking.id,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
+                    permanent_errors=permanent_errors,
+                )
+            )
         cancel_msg = notification_booking_cancelled(booking, actor_role)
         if alert_admins:
             errors.extend(
@@ -211,8 +243,8 @@ async def notify_booking_cancelled(
                     bot,
                     cancel_msg,
                     booking_id=booking.id,
-                    skip_chats=skip_chats,
-                    handled_chats=handled_chats,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
                     permanent_errors=permanent_errors,
                 )
             )
@@ -222,8 +254,8 @@ async def notify_booking_cancelled(
                     bot,
                     booking,
                     cancel_msg,
-                    skip_chats=skip_chats,
-                    handled_chats=handled_chats,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
                     permanent_errors=permanent_errors,
                 )
             )
@@ -236,7 +268,7 @@ async def notify_booking_cancelled(
         "booking_cancelled",
         errors,
         outbox_id=outbox_id,
-        handled_chats=handled_chats,
+        handled_keys=handled_keys,
         permanent_errors=permanent_errors,
     )
 
@@ -250,6 +282,7 @@ async def notify_manual_booking_created(
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
 ) -> None:
     """Notify peer admins and assigned master about an admin-created confirmed booking."""
@@ -259,7 +292,7 @@ async def notify_manual_booking_created(
         return
     errors: List[str] = []
     permanent_errors: List[str] = []
-    handled_chats: Set[int] = set(skip_chats or ())
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     try:
         errors.extend(
             await notify_admins(
@@ -267,8 +300,8 @@ async def notify_manual_booking_created(
                 notification_booking_confirmed(booking),
                 exclude_telegram_id=actor_admin_id,
                 booking_id=booking.id,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -279,8 +312,8 @@ async def notify_manual_booking_created(
                 booking,
                 is_auto=False,
                 dedup_sent=dedup_sent,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -293,7 +326,7 @@ async def notify_manual_booking_created(
         "manual_booking_created",
         errors,
         outbox_id=outbox_id,
-        handled_chats=handled_chats,
+        handled_keys=handled_keys,
         permanent_errors=permanent_errors,
     )
 
@@ -307,6 +340,7 @@ async def notify_booking_reassigned(
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
 ) -> None:
     """Notify newly assigned master, client, and sync existing booking cards."""
@@ -316,7 +350,7 @@ async def notify_booking_reassigned(
         return
     errors: List[str] = []
     permanent_errors: List[str] = []
-    handled_chats: Set[int] = set(skip_chats or ())
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     try:
         errors.extend(
             await notify_assigned_master(
@@ -325,8 +359,8 @@ async def notify_booking_reassigned(
                 booking,
                 is_auto=False,
                 dedup_sent=dedup_sent,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -336,13 +370,22 @@ async def notify_booking_reassigned(
                 booking,
                 notification_booking_confirmed(booking),
                 positional=True,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
         if sync_cards:
-            await sync_booking_messages(session, bot, booking.id)
+            errors.extend(
+                await sync_booking_messages(
+                    session,
+                    bot,
+                    booking.id,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
+                    permanent_errors=permanent_errors,
+                )
+            )
     except Exception as err:
         errors.append(f"unexpected:{err}")
         logger.warning(f"Reassignment notification error for booking #{booking.id}: {err}")
@@ -352,7 +395,7 @@ async def notify_booking_reassigned(
         "booking_reassigned",
         errors,
         outbox_id=outbox_id,
-        handled_chats=handled_chats,
+        handled_keys=handled_keys,
         permanent_errors=permanent_errors,
     )
 
@@ -365,6 +408,7 @@ async def notify_booking_completed(
     sync_cards: bool = True,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
 ) -> None:
     """Sync tracked booking cards when a booking is marked as completed."""
@@ -373,11 +417,20 @@ async def notify_booking_completed(
     if not await claim_outbox_if_needed(session, outbox_id, _already_claimed):
         return
     errors: List[str] = []
-    handled_chats: Set[int] = set(skip_chats or ())
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     permanent_errors: List[str] = []
     try:
         if sync_cards:
-            await sync_booking_messages(session, bot, booking.id)
+            errors.extend(
+                await sync_booking_messages(
+                    session,
+                    bot,
+                    booking.id,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
+                    permanent_errors=permanent_errors,
+                )
+            )
     except Exception as err:
         errors.append(f"unexpected:{err}")
         logger.warning(f"Completion card sync error for booking #{booking.id}: {err}")
@@ -387,7 +440,7 @@ async def notify_booking_completed(
         "booking_completed",
         errors,
         outbox_id=outbox_id,
-        handled_chats=handled_chats,
+        handled_keys=handled_keys,
         permanent_errors=permanent_errors,
     )
 
@@ -402,6 +455,7 @@ async def notify_client_accepted_any_master(
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
 ) -> None:
     """Sync cards and broadcast open booking to remaining free masters."""
@@ -411,10 +465,19 @@ async def notify_client_accepted_any_master(
         return
     errors: List[str] = []
     permanent_errors: List[str] = []
-    handled_chats: Set[int] = set(skip_chats or ())
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     try:
         if sync_cards:
-            await sync_booking_messages(session, bot, booking.id)
+            errors.extend(
+                await sync_booking_messages(
+                    session,
+                    bot,
+                    booking.id,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
+                    permanent_errors=permanent_errors,
+                )
+            )
         declined_ids = _parse_declined_ids(booking, exclude_ids)
         errors.extend(
             await broadcast_to_free_masters(
@@ -423,8 +486,8 @@ async def notify_client_accepted_any_master(
                 booking,
                 exclude_ids=declined_ids,
                 dedup_sent=dedup_sent,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -437,7 +500,7 @@ async def notify_client_accepted_any_master(
         "client_accepted_any_master",
         errors,
         outbox_id=outbox_id,
-        handled_chats=handled_chats,
+        handled_keys=handled_keys,
         permanent_errors=permanent_errors,
     )
 
@@ -452,6 +515,7 @@ async def notify_master_claimed(
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
 ) -> None:
     """Notify client and peer admins when a master claims a broadcast booking."""
@@ -461,7 +525,7 @@ async def notify_master_claimed(
         return
     errors: List[str] = []
     permanent_errors: List[str] = []
-    handled_chats: Set[int] = set(skip_chats or ())
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     try:
         errors.extend(
             await notify_client_message(
@@ -469,8 +533,8 @@ async def notify_master_claimed(
                 booking,
                 notification_booking_confirmed(booking),
                 positional=True,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -482,13 +546,22 @@ async def notify_master_claimed(
                 booking_id=booking.id,
                 positional=True,
                 dedup_sent=dedup_sent,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
         if sync_cards:
-            await sync_booking_messages(session, bot, booking.id)
+            errors.extend(
+                await sync_booking_messages(
+                    session,
+                    bot,
+                    booking.id,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
+                    permanent_errors=permanent_errors,
+                )
+            )
     except Exception as err:
         errors.append(f"unexpected:{err}")
         logger.warning(f"Master claim notification error for booking #{booking.id}: {err}")
@@ -498,7 +571,7 @@ async def notify_master_claimed(
         "booking_claimed",
         errors,
         outbox_id=outbox_id,
-        handled_chats=handled_chats,
+        handled_keys=handled_keys,
         permanent_errors=permanent_errors,
     )
 
@@ -514,6 +587,7 @@ async def notify_master_declined(
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
 ) -> None:
     """Dispatch notifications for declined_specific, declined_any, and all_declined flows."""
@@ -523,7 +597,7 @@ async def notify_master_declined(
         return
     errors: List[str] = []
     permanent_errors: List[str] = []
-    handled_chats: Set[int] = set(skip_chats or ())
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     try:
         if flow_status == "declined_specific":
             errors.extend(
@@ -532,8 +606,8 @@ async def notify_master_declined(
                     booking,
                     client_master_declined_message(booking, master_name),
                     reply_markup=client_reassign_choice_keyboard(booking.id),
-                    skip_chats=skip_chats,
-                    handled_chats=handled_chats,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
                     permanent_errors=permanent_errors,
                 )
             )
@@ -544,8 +618,8 @@ async def notify_master_declined(
                     booking_id=booking.id,
                     positional=True,
                     dedup_sent=dedup_sent,
-                    skip_chats=skip_chats,
-                    handled_chats=handled_chats,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
                     permanent_errors=permanent_errors,
                 )
             )
@@ -557,8 +631,8 @@ async def notify_master_declined(
                     booking,
                     exclude_ids=_parse_declined_ids(booking),
                     dedup_sent=True,
-                    skip_chats=skip_chats,
-                    handled_chats=handled_chats,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
                     permanent_errors=permanent_errors,
                 )
             )
@@ -569,8 +643,8 @@ async def notify_master_declined(
                     booking,
                     notification_booking_cancelled(booking, "admin"),
                     positional=True,
-                    skip_chats=skip_chats,
-                    handled_chats=handled_chats,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
                     permanent_errors=permanent_errors,
                 )
             )
@@ -581,14 +655,23 @@ async def notify_master_declined(
                     booking_id=booking.id,
                     positional=True,
                     dedup_sent=dedup_sent,
-                    skip_chats=skip_chats,
-                    handled_chats=handled_chats,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
                     permanent_errors=permanent_errors,
                 )
             )
 
         if sync_cards:
-            await sync_booking_messages(session, bot, booking.id)
+            errors.extend(
+                await sync_booking_messages(
+                    session,
+                    bot,
+                    booking.id,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
+                    permanent_errors=permanent_errors,
+                )
+            )
     except Exception as err:
         errors.append(f"unexpected:{err}")
         logger.warning(f"Master decline notification error for booking #{booking.id}: {err}")
@@ -598,7 +681,7 @@ async def notify_master_declined(
         "booking_declined",
         errors,
         outbox_id=outbox_id,
-        handled_chats=handled_chats,
+        handled_keys=handled_keys,
         permanent_errors=permanent_errors,
     )
 
@@ -614,6 +697,7 @@ async def notify_booking_awaiting_broadcast(
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
 ) -> None:
     """Sync cards and broadcast an expired awaiting_client_choice booking to free masters."""
@@ -623,13 +707,19 @@ async def notify_booking_awaiting_broadcast(
         return
     errors: List[str] = []
     permanent_errors: List[str] = []
-    handled_chats: Set[int] = set(skip_chats or ())
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     try:
         if sync_cards:
-            try:
-                await sync_booking_messages(session, bot, booking.id)
-            except Exception as e:
-                logger.error(f"Failed to sync booking messages for #{booking.id}: {e}", exc_info=True)
+            errors.extend(
+                await sync_booking_messages(
+                    session,
+                    bot,
+                    booking.id,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
+                    permanent_errors=permanent_errors,
+                )
+            )
         errors.extend(
             await broadcast_to_free_masters(
                 session,
@@ -639,8 +729,8 @@ async def notify_booking_awaiting_broadcast(
                 free_masters=free_masters,
                 log_level=logging.ERROR,
                 dedup_sent=dedup_sent,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -653,7 +743,7 @@ async def notify_booking_awaiting_broadcast(
         "booking_awaiting_broadcast",
         errors,
         outbox_id=outbox_id,
-        handled_chats=handled_chats,
+        handled_keys=handled_keys,
         permanent_errors=permanent_errors,
     )
 
@@ -670,6 +760,7 @@ async def notify_booking_auto_assigned(
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
 ) -> None:
     """Notify auto-assigned master, client, and admins upon assignment timeout."""
@@ -679,13 +770,19 @@ async def notify_booking_auto_assigned(
         return
     errors: List[str] = []
     permanent_errors: List[str] = []
-    handled_chats: Set[int] = set(skip_chats or ())
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     try:
         if sync_cards:
-            try:
-                await sync_booking_messages(session, bot, booking.id)
-            except Exception as e:
-                logger.error(f"Failed to sync booking messages for #{booking.id}: {e}", exc_info=True)
+            errors.extend(
+                await sync_booking_messages(
+                    session,
+                    bot,
+                    booking.id,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
+                    permanent_errors=permanent_errors,
+                )
+            )
         if best_master is not None and booking.master is None:
             booking.master = best_master
         resolved_master = best_master or booking.master
@@ -701,8 +798,8 @@ async def notify_booking_auto_assigned(
                 booking,
                 is_auto=True,
                 dedup_sent=dedup_sent,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
                 log_level=logging.ERROR,
             )
@@ -715,8 +812,8 @@ async def notify_booking_auto_assigned(
                 client_telegram_id=client_telegram_id,
                 positional=True,
                 log_level=logging.ERROR,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -728,8 +825,8 @@ async def notify_booking_auto_assigned(
                 positional=True,
                 log_level=logging.ERROR,
                 dedup_sent=dedup_sent,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -742,7 +839,7 @@ async def notify_booking_auto_assigned(
         "booking_auto_assigned",
         errors,
         outbox_id=outbox_id,
-        handled_chats=handled_chats,
+        handled_keys=handled_keys,
         permanent_errors=permanent_errors,
     )
 
@@ -756,6 +853,7 @@ async def notify_booking_expired_cancelled(
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_chats: Optional[Set[int]] = None,
+    skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
 ) -> None:
     """Notify client and admins when an expired booking is cancelled."""
@@ -765,13 +863,19 @@ async def notify_booking_expired_cancelled(
         return
     errors: List[str] = []
     permanent_errors: List[str] = []
-    handled_chats: Set[int] = set(skip_chats or ())
+    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     try:
         if sync_cards:
-            try:
-                await sync_booking_messages(session, bot, booking.id)
-            except Exception as e:
-                logger.error(f"Failed to sync booking messages for #{booking.id}: {e}", exc_info=True)
+            errors.extend(
+                await sync_booking_messages(
+                    session,
+                    bot,
+                    booking.id,
+                    skip_keys=effective_skip,
+                    handled_keys=handled_keys,
+                    permanent_errors=permanent_errors,
+                )
+            )
         errors.extend(
             await notify_client_message(
                 bot,
@@ -779,8 +883,8 @@ async def notify_booking_expired_cancelled(
                 notification_booking_cancelled(booking, "admin"),
                 positional=True,
                 log_level=logging.ERROR,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -792,8 +896,8 @@ async def notify_booking_expired_cancelled(
                 positional=True,
                 log_level=logging.ERROR,
                 dedup_sent=dedup_sent,
-                skip_chats=skip_chats,
-                handled_chats=handled_chats,
+                skip_keys=effective_skip,
+                handled_keys=handled_keys,
                 permanent_errors=permanent_errors,
             )
         )
@@ -806,7 +910,7 @@ async def notify_booking_expired_cancelled(
         "booking_expired_cancelled",
         errors,
         outbox_id=outbox_id,
-        handled_chats=handled_chats,
+        handled_keys=handled_keys,
         permanent_errors=permanent_errors,
     )
 
