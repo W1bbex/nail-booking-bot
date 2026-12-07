@@ -1,13 +1,14 @@
 import asyncio
 import signal
 import sys
+from typing import Any
 
 import uvicorn
 from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 
 import api.routes_client as api_client
-from api.app import app
+from api.app import app, db_ready_event
 from core.backup import database_backup_loop
 from core.config import init_config, settings
 from core.database import close_db
@@ -76,6 +77,29 @@ async def booking_watchdog_loop(bot: Bot | None, stop_event: asyncio.Event) -> N
             pass
 
 
+async def wait_for_db_ready(
+    server_task: asyncio.Task[Any],
+    ready_event: asyncio.Event,
+) -> bool:
+    """Wait until lifespan initializes the DB or fail fast if the web server exits early."""
+    if ready_event.is_set():
+        return True
+    ready_waiter = asyncio.create_task(ready_event.wait())
+    try:
+        await asyncio.wait(
+            [server_task, ready_waiter],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        if not ready_waiter.done():
+            ready_waiter.cancel()
+            try:
+                await ready_waiter
+            except asyncio.CancelledError:
+                pass
+    return ready_event.is_set() and not server_task.done()
+
+
 async def main() -> None:
     init_config()
 
@@ -85,6 +109,7 @@ async def main() -> None:
         sys.exit(0)
 
     # 2. Setup Uvicorn Server config (DB initialized in app lifespan)
+    db_ready_event.clear()
     config = uvicorn.Config(
         app=app,
         host=settings.host,
@@ -94,6 +119,17 @@ async def main() -> None:
     )
     server = uvicorn.Server(config)
     server_task = asyncio.create_task(run_server(server))
+
+    if not await wait_for_db_ready(server_task, db_ready_event):
+        if server_task.done() and not server_task.cancelled() and server_task.exception():
+            logger.critical(
+                "Web server stopped before database initialization completed",
+                exc_info=server_task.exception(),
+            )
+        else:
+            logger.critical("Web server stopped before database initialization completed.")
+        lock.release()
+        sys.exit(1)
 
     # 4. Check Bot Token & Start Polling
     bot_task = None

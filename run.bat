@@ -7,7 +7,12 @@ set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8
 chcp 65001 >nul 2>nul
 
-if exist "%~dp0.venv\Scripts\python.exe" goto :RUN
+set "VENV_DIR=%~dp0.venv"
+set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
+set "DEPS_STAMP=%VENV_DIR%\.deps_installed"
+
+if exist "%VENV_PY%" if exist "%DEPS_STAMP%" goto :RUN
+if exist "%VENV_PY%" goto :INSTALL_DEPS
 
 echo Preparing Python environment, please wait...
 
@@ -32,23 +37,25 @@ exit /b 1
 
 :VENV
 echo Creating virtual environment (.venv)...
-%PY_CMD% -m venv "%~dp0.venv"
+%PY_CMD% -m venv "%VENV_DIR%"
 if errorlevel 1 (
     echo [ERROR] Could not create virtual environment.
     pause
     exit /b 1
 )
 
+:INSTALL_DEPS
 echo Installing dependencies from requirements.txt...
-"%~dp0.venv\Scripts\python.exe" -m pip install -r "%~dp0requirements.txt"
+"%VENV_PY%" -m pip install -r "%~dp0requirements.txt"
 if errorlevel 1 (
     echo [ERROR] Could not install dependencies. Check your internet connection.
     pause
     exit /b 1
 )
+>"%DEPS_STAMP%" echo ok
 
 :RUN
-"%~dp0.venv\Scripts\python.exe" -u "%~dp0launcher.py"
+"%VENV_PY%" -u "%~dp0launcher.py"
 if errorlevel 1 (
     pause
     exit /b 1

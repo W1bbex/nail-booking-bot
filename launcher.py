@@ -1,9 +1,11 @@
 """Interactive launcher for the local Windows installation."""
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -168,8 +170,12 @@ def preview() -> None:
         return
 
     address = f"http://127.0.0.1:{port}"
+    preview_dir = tempfile.mkdtemp(prefix="nail_preview_")
+    shutil.copy2(config_path, Path(preview_dir) / "config.json")
     env = os.environ.copy()
     env["NAIL_LOCAL_PREVIEW"] = "1"
+    env["NAIL_BASE_DIR"] = preview_dir
+    env.pop("NAIL_CONFIG_PATH", None)
     print("\n  Открываем пример. Подождите несколько секунд.\n"
           "  Чтобы закончить просмотр, вернитесь сюда и нажмите Enter.\n")
     process = subprocess.Popen(
@@ -200,6 +206,7 @@ def preview() -> None:
         pass
     finally:
         _stop_process(process)
+        shutil.rmtree(preview_dir, ignore_errors=True)
 
 
 def main() -> None:

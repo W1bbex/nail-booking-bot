@@ -134,3 +134,56 @@ def test_preview_stops_process_on_enter(tmp_path, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda: "")
     launcher.preview()
     assert events == ["stop", "wait"]
+
+
+def test_preview_isolates_base_dir_and_cleans_up_temp_dir(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    (tmp_path / "config.json").write_text(json.dumps({"server": {"port": 8080}}), encoding="utf-8")
+    captured: dict = {}
+
+    class Process:
+        def poll(self):
+            return 0
+
+        def send_signal(self, value):
+            pass
+
+        def wait(self, timeout=None):
+            pass
+
+    class Thread:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    def fake_popen(_cmd, *, cwd=None, env=None, creationflags=0):
+        captured["base_dir"] = Path(env["NAIL_BASE_DIR"])
+        captured["local_preview"] = env.get("NAIL_LOCAL_PREVIEW")
+        captured["has_config_override"] = "NAIL_CONFIG_PATH" in env
+        captured["config_exists_during_run"] = (captured["base_dir"] / "config.json").is_file()
+        return Process()
+
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    monkeypatch.setenv("NAIL_CONFIG_PATH", str(tmp_path / "custom_config.json"))
+    monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(launcher.threading, "Thread", Thread)
+    monkeypatch.setattr("builtins.input", lambda: "")
+
+    launcher.preview()
+
+    assert captured["local_preview"] == "1"
+    assert captured["base_dir"] != tmp_path
+    assert captured["config_exists_during_run"] is True
+    assert captured["has_config_override"] is False
+    assert not captured["base_dir"].exists()
+
+
+def test_run_bat_checks_deps_installed_marker():
+    from pathlib import Path
+
+    run_bat = (Path(__file__).resolve().parents[1] / "run.bat").read_text(encoding="utf-8")
+    assert ".deps_installed" in run_bat
+    assert ":INSTALL_DEPS" in run_bat

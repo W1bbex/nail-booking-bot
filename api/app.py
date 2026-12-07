@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -23,6 +24,7 @@ logger = setup_logger("api.app")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 MINIAPP_DIR = BASE_DIR / "miniapp"
+db_ready_event = asyncio.Event()
 
 
 @asynccontextmanager
@@ -30,9 +32,11 @@ async def lifespan(app: FastAPI):
     init_config()
     logger.info("FastAPI application starting up...")
     await init_db()
+    db_ready_event.set()
     try:
         yield
     finally:
+        db_ready_event.clear()
         await close_db()
 
 

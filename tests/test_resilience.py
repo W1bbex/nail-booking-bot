@@ -948,9 +948,77 @@ def test_alembic_upgrade_preserves_app_root_logger_and_file_handler(tmp_path):
     root_logger = logging.getLogger()
     assert root_logger.level == logging.INFO
     assert any(isinstance(h, RotatingFileHandler) for h in root_logger.handlers)
+    assert any(isinstance(h, RotatingFileHandler) for h in root_logger.handlers)
 
     db_file = tmp_path / "logging_check.db"
     _run_alembic_upgrade(f"sqlite+aiosqlite:///{db_file.as_posix()}")
 
     assert root_logger.level == logging.INFO
     assert any(isinstance(h, RotatingFileHandler) for h in root_logger.handlers)
+
+
+def test_update_salon_settings_concurrent_threads_do_not_lose_updates(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time as time_mod
+    from concurrent.futures import ThreadPoolExecutor
+
+    import core.salon_settings_service as salon_svc
+
+    cfg_path = tmp_path / "salon_concurrent.json"
+    cfg_path.write_text(json.dumps({"salon": dict(salon_svc.settings.salon)}), encoding="utf-8")
+
+    orig_json_load = salon_svc.json.load
+    load_count = 0
+    count_lock = threading.Lock()
+
+    def slow_json_load(fp):
+        nonlocal load_count
+        with count_lock:
+            load_count += 1
+        time_mod.sleep(0.05)
+        return orig_json_load(fp)
+
+    monkeypatch.setattr(salon_svc.json, "load", slow_json_load)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(salon_svc.update_salon_settings, {"address": "Ул. Первая, 1"}, cfg_path)
+        f2 = pool.submit(salon_svc.update_salon_settings, {"phone": "+7 (999) 777-88-99"}, cfg_path)
+        f1.result()
+        f2.result()
+
+    persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert load_count == 2
+    assert persisted["salon"]["address"] == "Ул. Первая, 1"
+    assert persisted["salon"]["phone"] == "+7 (999) 777-88-99"
+    assert salon_svc.settings.salon["address"] == "Ул. Первая, 1"
+    assert salon_svc.settings.salon["phone"] == "+7 (999) 777-88-99"
+
+
+@pytest.mark.asyncio
+async def test_wait_for_db_ready_blocks_until_event_or_detects_server_exit():
+    import asyncio
+
+    from bot import wait_for_db_ready
+
+    ready_event = asyncio.Event()
+
+    async def healthy_server():
+        await asyncio.sleep(0.1)
+
+    server_task = asyncio.create_task(healthy_server())
+    wait_task = asyncio.create_task(wait_for_db_ready(server_task, ready_event))
+    await asyncio.sleep(0.01)
+    assert not wait_task.done()
+
+    ready_event.set()
+    assert await wait_task is True
+    await server_task
+
+    # If the server exits before ready_event is set, wait_for_db_ready returns False immediately
+    async def crashing_server():
+        await asyncio.sleep(0.01)
+
+    never_ready = asyncio.Event()
+    crashed_task = asyncio.create_task(crashing_server())
+    assert await wait_for_db_ready(crashed_task, never_ready) is False
