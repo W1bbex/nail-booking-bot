@@ -27,16 +27,18 @@ async def test_concurrent_double_booking_prevention(db_session: AsyncSession):
     async def attempt_booking(client_id: int, client_name: str):
         try:
             async with session_factory() as session:
-                b = await create_booking(
-                    session=session,
-                    client_telegram_id=client_id,
-                    client_name=client_name,
-                    client_phone=f"+7999000{client_id}",
-                    master_id=master_id,
-                    service_id=service_id,
-                    booking_date=target_date,
-                    start_time=booking_time,
-                )
+                b = (
+                    await create_booking(
+                        session=session,
+                        client_telegram_id=client_id,
+                        client_name=client_name,
+                        client_phone=f"+7999000{client_id}",
+                        master_id=master_id,
+                        service_id=service_id,
+                        booking_date=target_date,
+                        start_time=booking_time,
+                    )
+                ).booking
                 results.append(b)
         except ValueError as e:
             errors.append(str(e))
@@ -148,8 +150,8 @@ async def test_expired_bookings_releases_lock_before_network_io(db_session: Asyn
     from datetime import datetime, timezone
     from unittest.mock import AsyncMock, MagicMock
 
+    from core.booking_expiration_service import process_expired_bookings
     from core.booking_lock import booking_lock
-    from core.booking_service import process_expired_bookings
 
     target_date = date.today() + timedelta(days=2)
     b = Booking(
@@ -191,7 +193,7 @@ async def test_expired_bookings_logs_notification_errors(db_session: AsyncSessio
     from datetime import datetime, timezone
     from unittest.mock import AsyncMock, MagicMock
 
-    from core.booking_service import process_expired_bookings
+    from core.booking_expiration_service import process_expired_bookings
 
     target_date = date.today() + timedelta(days=3)
     b = Booking(
@@ -238,33 +240,37 @@ async def test_resolve_manual_client_telegram_id_isolates_hash_collisions(db_ses
 
     target_date = date.today() + timedelta(days=4)
     tg1 = await resolve_manual_client_telegram_id(db_session, "+79001112233")
-    b1 = await create_booking(
-        session=db_session,
-        client_telegram_id=tg1,
-        client_name="Client One",
-        client_phone="+79001112233",
-        master_id=1,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(10, 0),
-        ignore_lead_time=True,
-    )
+    b1 = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=tg1,
+            client_name="Client One",
+            client_phone="+79001112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(10, 0),
+            ignore_lead_time=True,
+        )
+    ).booking
 
     tg2 = await resolve_manual_client_telegram_id(db_session, "+79004445566")
     assert tg2 != tg1
     assert tg2 < 0
 
-    b2 = await create_booking(
-        session=db_session,
-        client_telegram_id=tg2,
-        client_name="Client Two",
-        client_phone="+79004445566",
-        master_id=1,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(12, 0),
-        ignore_lead_time=True,
-    )
+    b2 = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=tg2,
+            client_name="Client Two",
+            client_phone="+79004445566",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(12, 0),
+            ignore_lead_time=True,
+        )
+    ).booking
 
     assert b1.client_user_id != b2.client_user_id
     u1 = (await db_session.execute(select(User).where(User.id == b1.client_user_id))).scalar_one()
@@ -291,7 +297,7 @@ async def test_resolve_manual_client_telegram_id_isolates_hash_collisions(db_ses
 @pytest.mark.asyncio
 async def test_claim_and_reassign_handle_slot_integrity_error_cleanly(db_session: AsyncSession, monkeypatch):
     """claim_booking_by_master and admin_reassign_booking must rollback and report slot conflict on IntegrityError."""
-    from core.booking_service import admin_reassign_booking, claim_booking_by_master
+    from core.booking_assignment_service import admin_reassign_booking, claim_booking_by_master
     from core.models import Master
 
     target_date = date.today() + timedelta(days=7)
@@ -299,17 +305,19 @@ async def test_claim_and_reassign_handle_slot_integrity_error_cleanly(db_session
     m2.telegram_id = 888999
     await db_session.commit()
 
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999123456,
-        client_name="Клиент",
-        client_phone="+79001234567",
-        master_id=0,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(15, 0),
-        ignore_lead_time=True,
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999123456,
+            client_name="Клиент",
+            client_phone="+79001234567",
+            master_id=0,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(15, 0),
+            ignore_lead_time=True,
+        )
+    ).booking
 
     original_error = sqlite3.IntegrityError("BOOKING_MASTER_INTERVAL_OVERLAP")
     original_error.sqlite_errorcode = sqlite3.SQLITE_CONSTRAINT_TRIGGER
@@ -321,10 +329,10 @@ async def test_claim_and_reassign_handle_slot_integrity_error_cleanly(db_session
     monkeypatch.setattr(db_session, "commit", fail_commit)
     booking_id = booking.id
 
-    ok, msg, claimed = await claim_booking_by_master(db_session, booking_id, master_telegram_id=888999)
-    assert ok is False
-    assert claimed is None
-    assert "другая запись" in msg
+    claim_res = await claim_booking_by_master(db_session, booking_id, master_telegram_id=888999)
+    assert claim_res.ok is False
+    assert claim_res.booking is None
+    assert "другая запись" in claim_res.message
 
     with pytest.raises(ValueError, match="уже занят"):
         await admin_reassign_booking(db_session, booking_id, new_master_id=2, admin_telegram_id=5568814893)

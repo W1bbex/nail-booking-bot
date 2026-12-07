@@ -3,26 +3,27 @@ import re
 from datetime import date, datetime, time, timedelta
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
-from sqlalchemy import select
 
 from core.catalog_service import (
+    get_all_masters,
+    get_all_services,
+    get_service_by_id,
     toggle_service_active,
     update_service_price,
 )
 from core.config import get_salon_now, settings
 from core.database import get_session
 from core.logger import setup_logger
-from core.models import Master, Service
 from core.schedule_service import (
     block_time_interval,
     get_blocked_intervals,
     unblock_time_interval,
 )
+from handlers.telegram_utils import safe_edit_text
 from ui.formatters import escape, format_date, format_money, format_short_weekday_date
 from ui.keyboards import (
     admin_main_keyboard,
@@ -56,8 +57,7 @@ async def cb_block_prompt(call: CallbackQuery, state: FSMContext) -> None:
     await call.answer()
 
     async with get_session() as session:
-        res = await session.execute(select(Master).where(Master.is_active.is_(True)).order_by(Master.id))
-        masters = res.scalars().all()
+        masters = await get_all_masters(session, include_inactive=False)
 
     rows = []
     for m in masters:
@@ -82,16 +82,15 @@ async def cb_block_prompt(call: CallbackQuery, state: FSMContext) -> None:
         "<i>Или отправьте быструю команду:</i>\n"
         "<code>/block &lt;id_мастера&gt; &lt;ГГГГ-ММ-ДД&gt; &lt;ЧЧ:ММ&gt; &lt;ЧЧ:ММ&gt; [причина]</code>"
     )
-    try:
-        await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
-    except Exception:
-        pass
+    await safe_edit_text(call.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @admin_catalog_router.callback_query(F.data.startswith("admin_blk_m:"))
 async def cb_block_choose_master(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
+        return
+    if not call.data:
         return
     await call.answer()
     master_id = int(call.data.split(":")[1])
@@ -103,16 +102,15 @@ async def cb_block_choose_master(call: CallbackQuery) -> None:
         f"<b>БЛОКИРОВКА ВРЕМЕНИ (Мастер #{master_id})</b>\n\n"
         "Выберите день для блокировки:"
     )
-    try:
-        await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
-    except Exception:
-        pass
+    await safe_edit_text(call.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @admin_catalog_router.callback_query(F.data.startswith("admin_blk_d:"))
 async def cb_block_choose_date(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
+        return
+    if not call.data:
         return
     await call.answer()
     parts = call.data.split(":")
@@ -144,16 +142,15 @@ async def cb_block_choose_date(call: CallbackQuery) -> None:
         f"<b>БЛОКИРОВКА ВРЕМЕНИ (Мастер #{master_id}, {target_date_str})</b>\n\n"
         "Выберите готовый интервал для закрытия записи:"
     )
-    try:
-        await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
-    except Exception:
-        pass
+    await safe_edit_text(call.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @admin_catalog_router.callback_query(F.data.startswith("admin_blk_set:"))
 async def cb_block_apply(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
+        return
+    if not call.data:
         return
 
     parts = call.data.split(":")
@@ -189,10 +186,7 @@ async def cb_block_apply(call: CallbackQuery) -> None:
                 [InlineKeyboardButton(text="Снять блокировку", callback_data="admin:unblock_list", style="danger")],
                 [InlineKeyboardButton(text="Панель администратора", callback_data="admin:menu", style="primary")],
             ])
-            try:
-                await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-            except TelegramBadRequest:
-                pass
+            await safe_edit_text(call.message, text, reply_markup=kb)
         except (ValueError, LookupError) as e:
             await call.answer(str(e)[:180], show_alert=True)
         except Exception as e:
@@ -202,8 +196,10 @@ async def cb_block_apply(call: CallbackQuery) -> None:
 
 @admin_catalog_router.message(Command("block"))
 async def handle_cmd_block(message: Message, state: FSMContext | None = None) -> None:
-    if not check_admin(message.from_user.id):
+    if not message.from_user or not check_admin(message.from_user.id):
         await message.answer("Доступ ограничен.")
+        return
+    if not message.text:
         return
     if state is not None:
         await state.clear()
@@ -261,6 +257,8 @@ async def handle_cmd_block(message: Message, state: FSMContext | None = None) ->
 @admin_catalog_router.message(Command("unblock"))
 @admin_catalog_router.callback_query(F.data == "admin:unblock_list")
 async def handle_unblock_list(event: Message | CallbackQuery, state: FSMContext | None = None) -> None:
+    if not event.from_user:
+        return
     user_id = event.from_user.id
     if not check_admin(user_id):
         if isinstance(event, CallbackQuery):
@@ -293,10 +291,7 @@ async def handle_unblock_list(event: Message | CallbackQuery, state: FSMContext 
         kb = admin_unblock_list_keyboard(active_blocks)
 
     if isinstance(event, CallbackQuery):
-        try:
-            await event.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-        except Exception:
-            pass
+        await safe_edit_text(event.message, text, reply_markup=kb)
     else:
         await event.answer(text, reply_markup=kb, parse_mode="HTML")
 
@@ -305,6 +300,8 @@ async def handle_unblock_list(event: Message | CallbackQuery, state: FSMContext 
 async def cb_admin_unblock_item(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
+        return
+    if not call.data:
         return
 
     block_id = int(call.data.split(":")[1])
@@ -321,10 +318,7 @@ async def cb_admin_unblock_item(call: CallbackQuery) -> None:
             else:
                 text = "<b>АКТИВНЫЕ БЛОКИРОВКИ ВРЕМЕНИ</b>\n\nВыберите интервал для снятия:"
                 kb = admin_unblock_list_keyboard(active_blocks)
-            try:
-                await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-            except TelegramBadRequest:
-                pass
+            await safe_edit_text(call.message, text, reply_markup=kb)
         except (ValueError, LookupError) as e:
             await call.answer(str(e)[:180], show_alert=True)
         except Exception as e:
@@ -334,8 +328,10 @@ async def cb_admin_unblock_item(call: CallbackQuery) -> None:
 
 @admin_catalog_router.message(F.text.regexp(r"^/unblock_(\d+)(?:@\w+)?$"))
 async def handle_unblock_id_cmd(message: Message, state: FSMContext | None = None) -> None:
-    if not check_admin(message.from_user.id):
+    if not message.from_user or not check_admin(message.from_user.id):
         await message.answer("Доступ ограничен.")
+        return
+    if not message.text:
         return
     if state is not None:
         await state.clear()
@@ -367,6 +363,8 @@ async def handle_unblock_id_cmd(message: Message, state: FSMContext | None = Non
 @admin_catalog_router.message(Command("services_admin"))
 @admin_catalog_router.callback_query(F.data == "admin:services")
 async def handle_services_admin(event: Message | CallbackQuery, state: FSMContext) -> None:
+    if not event.from_user:
+        return
     user_id = event.from_user.id
     if not check_admin(user_id):
         if isinstance(event, CallbackQuery):
@@ -380,10 +378,7 @@ async def handle_services_admin(event: Message | CallbackQuery, state: FSMContex
         await event.answer()
 
     async with get_session() as session:
-        res = await session.execute(
-            select(Service).where(Service.archived_at.is_(None)).order_by(Service.category, Service.price)
-        )
-        services = res.scalars().all()
+        services = await get_all_services(session, include_inactive=True, order_by_price=True)
 
     text = (
         "<b>УПРАВЛЕНИЕ УСЛУГАМИ И ЦЕНАМИ</b>\n\n"
@@ -394,10 +389,7 @@ async def handle_services_admin(event: Message | CallbackQuery, state: FSMContex
     kb = admin_services_keyboard(services)
 
     if isinstance(event, CallbackQuery):
-        try:
-            await event.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-        except Exception:
-            pass
+        await safe_edit_text(event.message, text, reply_markup=kb)
     else:
         await event.answer(text, reply_markup=kb, parse_mode="HTML")
 
@@ -407,12 +399,13 @@ async def cb_service_card(call: CallbackQuery, state: FSMContext) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
         return
+    if not call.data:
+        return
     await state.clear()
     service_id = int(call.data.split(":")[1])
 
     async with get_session() as session:
-        res = await session.execute(select(Service).where(Service.id == service_id))
-        s = res.scalar_one_or_none()
+        s = await get_service_by_id(session, service_id)
 
     if not s:
         await call.answer("Услуга не найдена", show_alert=True)
@@ -431,16 +424,15 @@ async def cb_service_card(call: CallbackQuery, state: FSMContext) -> None:
         "Выберите действие:"
     )
     kb = admin_service_item_keyboard(s.id, s.is_active)
-    try:
-        await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    except Exception:
-        pass
+    await safe_edit_text(call.message, text, reply_markup=kb)
 
 
 @admin_catalog_router.callback_query(F.data.startswith("admin_srv_toggle:"))
 async def cb_service_toggle(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
+        return
+    if not call.data:
         return
 
     service_id = int(call.data.split(":")[1])
@@ -461,10 +453,7 @@ async def cb_service_toggle(call: CallbackQuery) -> None:
                 "Выберите действие:"
             )
             kb = admin_service_item_keyboard(s.id, s.is_active)
-            try:
-                await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-            except TelegramBadRequest:
-                pass
+            await safe_edit_text(call.message, text, reply_markup=kb)
         except (ValueError, LookupError) as e:
             await call.answer(str(e)[:180], show_alert=True)
         except Exception as e:
@@ -477,11 +466,12 @@ async def cb_service_price_prompt(call: CallbackQuery, state: FSMContext) -> Non
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
         return
+    if not call.data:
+        return
 
     service_id = int(call.data.split(":")[1])
     async with get_session() as session:
-        res = await session.execute(select(Service).where(Service.id == service_id))
-        s = res.scalar_one_or_none()
+        s = await get_service_by_id(session, service_id)
 
     if not s:
         await call.answer("Услуга не найдена", show_alert=True)
@@ -501,16 +491,15 @@ async def cb_service_price_prompt(call: CallbackQuery, state: FSMContext) -> Non
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Отмена", callback_data=f"admin_srv:{s.id}", style="primary")]
     ])
-    try:
-        await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    except Exception:
-        pass
+    await safe_edit_text(call.message, text, reply_markup=kb)
 
 
 @admin_catalog_router.message(StateFilter(CatalogAdminStates.waiting_service_price), F.text)
 async def handle_input_service_price(message: Message, state: FSMContext) -> None:
-    if not check_admin(message.from_user.id):
+    if not message.from_user or not check_admin(message.from_user.id):
         await state.clear()
+        return
+    if not message.text:
         return
 
     data = await state.get_data()
@@ -521,7 +510,7 @@ async def handle_input_service_price(message: Message, state: FSMContext) -> Non
         new_price = float(val)
         if math.isnan(new_price) or math.isinf(new_price) or new_price <= 0:
             raise ValueError()
-    except Exception:
+    except ValueError:
         cancel_cb = f"admin_srv:{service_id}" if service_id else "admin:services"
         cancel_kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Отмена", callback_data=cancel_cb, style="primary")]

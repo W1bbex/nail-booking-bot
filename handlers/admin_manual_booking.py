@@ -7,21 +7,28 @@ import re
 from datetime import date, time, timedelta
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
-from sqlalchemy import select
-from sqlalchemy.orm import selectinload
 
-from core.booking_service import create_booking, resolve_manual_client_telegram_id
+from core.booking_service import (
+    create_booking,
+    get_booking_with_relations,
+    resolve_manual_client_telegram_id,
+)
+from core.catalog_service import (
+    get_all_masters,
+    get_all_services,
+    get_master_by_id,
+    get_service_by_id,
+)
 from core.config import get_salon_now, settings
 from core.database import get_session
 from core.logger import setup_logger
-from core.models import Booking, Master, Service
 from core.security import normalize_phone
 from core.slot_service import get_available_slots
+from handlers.telegram_utils import safe_edit_text
 from notifiers.booking_notifier import notify_manual_booking_created
 from ui.dashboards import admin_booking_card
 from ui.formatters import escape, format_date, format_short_weekday_date
@@ -46,6 +53,8 @@ def check_admin(user_id: int) -> bool:
 @admin_manual_booking_router.message(Command("manual_book"))
 @admin_manual_booking_router.callback_query(F.data == "admin:manual_book")
 async def handle_manual_book_start(event: Message | CallbackQuery, state: FSMContext) -> None:
+    if not event.from_user:
+        return
     user_id = event.from_user.id
     if not check_admin(user_id):
         if isinstance(event, CallbackQuery):
@@ -59,10 +68,7 @@ async def handle_manual_book_start(event: Message | CallbackQuery, state: FSMCon
         await event.answer()
 
     async with get_session() as session:
-        res = await session.execute(
-            select(Master).where(Master.is_active.is_(True), Master.archived_at.is_(None)).order_by(Master.id)
-        )
-        masters = res.scalars().all()
+        masters = await get_all_masters(session, include_inactive=False)
 
     rows = [
         [InlineKeyboardButton(text="✦ Любой свободный мастер", callback_data="admin_mb_m:0", style="primary")]
@@ -79,10 +85,7 @@ async def handle_manual_book_start(event: Message | CallbackQuery, state: FSMCon
     )
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
     if isinstance(event, CallbackQuery):
-        try:
-            await event.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-        except Exception:
-            pass
+        await safe_edit_text(event.message, text, reply_markup=kb)
     else:
         await event.answer(text, reply_markup=kb, parse_mode="HTML")
 
@@ -92,16 +95,13 @@ async def cb_manual_book_master(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
         return
+    if not call.data:
+        return
     await call.answer()
     master_id = int(call.data.split(":")[1])
 
     async with get_session() as session:
-        res = await session.execute(
-            select(Service)
-            .where(Service.is_active.is_(True), Service.archived_at.is_(None))
-            .order_by(Service.category, Service.price)
-        )
-        services = res.scalars().all()
+        services = await get_all_services(session, include_inactive=False, order_by_price=True)
 
     rows = []
     for s in services:
@@ -114,16 +114,15 @@ async def cb_manual_book_master(call: CallbackQuery) -> None:
         "<b>РУЧНАЯ ЗАПИСЬ КЛИЕНТА (Шаг 2 из 5)</b>\n\n"
         "Выберите услугу из каталога:"
     )
-    try:
-        await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
-    except Exception:
-        pass
+    await safe_edit_text(call.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @admin_manual_booking_router.callback_query(F.data.startswith("admin_mb_s:"))
 async def cb_manual_book_service(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
+        return
+    if not call.data:
         return
     await call.answer()
     parts = call.data.split(":")
@@ -138,16 +137,15 @@ async def cb_manual_book_service(call: CallbackQuery) -> None:
         "<b>РУЧНАЯ ЗАПИСЬ КЛИЕНТА (Шаг 3 из 5)</b>\n\n"
         "Выберите дату визита:"
     )
-    try:
-        await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
-    except Exception:
-        pass
+    await safe_edit_text(call.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @admin_manual_booking_router.callback_query(F.data.startswith("admin_mb_d:"))
 async def cb_manual_book_date(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
+        return
+    if not call.data:
         return
     await call.answer()
     parts = call.data.split(":")
@@ -173,10 +171,7 @@ async def cb_manual_book_date(call: CallbackQuery) -> None:
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Выбрать другую дату", callback_data=f"admin_mb_s:{master_id}:{service_id}", style="primary")]
         ])
-        try:
-            await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-        except TelegramBadRequest:
-            pass
+        await safe_edit_text(call.message, text, reply_markup=kb)
         return
 
     # Build slot buttons grid (3 per row to prevent text clipping on mobile)
@@ -200,16 +195,15 @@ async def cb_manual_book_date(call: CallbackQuery) -> None:
         f"Дата: <b>{format_date(target_date)}</b>\n"
         "Выберите удобное время визита:"
     )
-    try:
-        await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
-    except Exception:
-        pass
+    await safe_edit_text(call.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @admin_manual_booking_router.callback_query(F.data.startswith("admin_mb_t:"))
 async def cb_manual_book_time(call: CallbackQuery, state: FSMContext) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
+        return
+    if not call.data:
         return
     parts = call.data.split(":")
     master_id = int(parts[1])
@@ -218,13 +212,13 @@ async def cb_manual_book_time(call: CallbackQuery, state: FSMContext) -> None:
     slot_time = f"{parts[4][:2]}:{parts[4][2:]}"
 
     async with get_session() as session:
-        srv = (await session.execute(select(Service).where(Service.id == service_id))).scalar_one_or_none()
+        srv = await get_service_by_id(session, service_id)
         if not srv:
             await call.answer("Услуга не найдена", show_alert=True)
             return
         m_name = "Любой свободный"
         if master_id:
-            m = (await session.execute(select(Master).where(Master.id == master_id))).scalar_one_or_none()
+            m = await get_master_by_id(session, master_id)
             if m:
                 m_name = m.full_name
 
@@ -248,16 +242,15 @@ async def cb_manual_book_time(call: CallbackQuery, state: FSMContext) -> None:
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Отмена", callback_data="admin:menu", style="primary")]
     ])
-    try:
-        await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    except Exception:
-        pass
+    await safe_edit_text(call.message, text, reply_markup=kb)
 
 
 @admin_manual_booking_router.message(StateFilter(AdminManualBookingStates.waiting_manual_client_info), F.text)
 async def handle_input_manual_client_info(message: Message, state: FSMContext) -> None:
-    if not check_admin(message.from_user.id):
+    if not message.from_user or not check_admin(message.from_user.id):
         await state.clear()
+        return
+    if not message.text:
         return
 
     text = message.text.strip()
@@ -296,7 +289,7 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
     service_id = data.get("service_id")
     raw_date = data.get("date")
     raw_time = data.get("time")
-    if service_id is None or not raw_date or not raw_time:
+    if master_id is None or service_id is None or not raw_date or not raw_time:
         await state.clear()
         await message.answer(
             "Сессия ручной записи истекла. Пожалуйста, начните оформление заново.",
@@ -312,7 +305,7 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
             effective_phone = normalize_phone(clean_phone) or clean_phone
             target_tg_id = await resolve_manual_client_telegram_id(session, effective_phone)
 
-            booking = await create_booking(
+            result = await create_booking(
                 session=session,
                 client_telegram_id=target_tg_id,
                 client_name=name,
@@ -327,20 +320,11 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
                 auto_confirm=True,
                 actor_admin_id=message.from_user.id,
             )
-            outbox_id = getattr(booking, "_outbox_id", None)
+            booking = result.booking
+            outbox_id = result.outbox_id
             await state.clear()
 
-            full_booking = (
-                await session.execute(
-                    select(Booking)
-                    .options(
-                        selectinload(Booking.client_user),
-                        selectinload(Booking.master),
-                        selectinload(Booking.service),
-                    )
-                    .where(Booking.id == booking.id)
-                )
-            ).scalar_one_or_none() or booking
+            full_booking = await get_booking_with_relations(session, booking.id) or booking
 
             if message.bot:
                 await notify_manual_booking_created(

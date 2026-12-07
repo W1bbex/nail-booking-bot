@@ -1,10 +1,11 @@
 import json
 import sqlite3
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import desc, select
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -23,12 +24,29 @@ from core.models import (
     User,
     to_money,
 )
-from core.schedule_service import get_free_active_masters, get_masters_sorted_by_daily_load
+from core.schedule_service import get_masters_sorted_by_daily_load
 from core.security import canonical_phone_digits, deterministic_virtual_telegram_id, normalize_phone
 from core.slot_service import add_minutes, get_available_slots
 from core.sqlite_errors import matches_sqlite_constraint
 
 logger = setup_logger("booking_service")
+
+
+@dataclass(frozen=True, slots=True)
+class BookingMutationResult:
+    booking: Booking
+    outbox_id: Optional[int] = None
+    changed: bool = True
+    idempotent_replay: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class MasterActionResult:
+    ok: bool
+    message: str
+    booking: Optional[Booking] = None
+    outbox_id: Optional[int] = None
+    changed: bool = False
 
 
 def _is_active_slot_integrity_error(exc: IntegrityError) -> bool:
@@ -159,6 +177,16 @@ async def list_bookings(
     return list(res.scalars().all())
 
 
+async def list_bookings_for_date(session: AsyncSession, target_date: date) -> List[Booking]:
+    res = await session.execute(
+        select(Booking)
+        .options(selectinload(Booking.master), selectinload(Booking.service))
+        .where(Booking.booking_date == target_date)
+        .order_by(Booking.start_time)
+    )
+    return list(res.scalars().all())
+
+
 async def list_client_bookings(session: AsyncSession, client_user_id: int) -> List[Booking]:
     res = await session.execute(
         select(Booking)
@@ -167,6 +195,15 @@ async def list_client_bookings(session: AsyncSession, client_user_id: int) -> Li
         .order_by(desc(Booking.booking_date), desc(Booking.start_time))
     )
     return list(res.scalars().all())
+
+
+async def list_client_bookings_by_telegram_id(session: AsyncSession, telegram_id: int) -> List[Booking]:
+    user = (
+        await session.execute(select(User).where(User.telegram_id == telegram_id))
+    ).scalar_one_or_none()
+    if user is None:
+        return []
+    return await list_client_bookings(session, user.id)
 
 
 def calculate_assignment_deadline(booking_date: date, start_time: Optional[time] = None) -> datetime:
@@ -208,7 +245,6 @@ async def _find_idempotent_replay(
     if existing_idem.booking_id is not None:
         existing_booking = await get_booking_with_relations(session, existing_idem.booking_id)
         if existing_booking is not None:
-            setattr(existing_booking, "_idempotent_replay", True)
             return existing_idem, existing_booking
     return existing_idem, None
 
@@ -423,13 +459,18 @@ async def create_booking(
     idempotency_hash: Optional[str] = None,
     auto_confirm: bool = False,
     actor_admin_id: Optional[int] = None,
-) -> Booking:
+) -> BookingMutationResult:
     async with booking_lock:
         existing_idem, existing_booking = await _find_idempotent_replay(
             session, client_telegram_id, idempotency_key, idempotency_hash
         )
         if existing_booking is not None:
-            return existing_booking
+            return BookingMutationResult(
+                booking=existing_booking,
+                outbox_id=None,
+                changed=False,
+                idempotent_replay=True,
+            )
 
         service = (await session.execute(
             select(Service).where(
@@ -520,14 +561,16 @@ async def create_booking(
             logger.error(f"Неожиданная ошибка целостности базы данных при создании брони: {e}")
             raise
         await session.refresh(booking)
-        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
 
         logger.info(
             f"Booking created #{booking.id}: user_id={user.id} (phone={_mask_phone(clean_phone)}) -> "
             f"master_id={master.id}, service_id={service.id}, "
             f"date={booking_date}, {start_time:%H:%M}-{end_time:%H:%M}"
         )
-        return booking
+        return BookingMutationResult(
+            booking=booking,
+            outbox_id=outbox_entry.id if outbox_entry is not None else None,
+        )
 
 
 async def cancel_booking(
@@ -537,7 +580,7 @@ async def cancel_booking(
     is_admin_action: bool = False,
     outbox_payload: Optional[Dict[str, Any]] = None,
     enqueue_outbox: bool = True,
-) -> Booking:
+) -> BookingMutationResult:
     async with booking_lock:
         res = await session.execute(
             select(Booking)
@@ -590,9 +633,11 @@ async def cancel_booking(
 
         await session.commit()
         await session.refresh(booking, attribute_names=["status"])
-        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
         logger.info(f"Booking #{booking.id} cancelled. New status: {booking.status}")
-        return booking
+        return BookingMutationResult(
+            booking=booking,
+            outbox_id=outbox_entry.id if outbox_entry is not None else None,
+        )
 
 
 async def confirm_booking(
@@ -602,7 +647,7 @@ async def confirm_booking(
     *,
     enqueue_outbox: bool = True,
     sync_cards: bool = True,
-) -> Booking:
+) -> BookingMutationResult:
     if not settings.is_admin(admin_telegram_id):
         raise DomainPermissionError("Действие разрешено только администратору или мастеру")
 
@@ -617,8 +662,7 @@ async def confirm_booking(
             raise EntityNotFoundError("Запись не найдена")
 
         if booking.status == "confirmed":
-            setattr(booking, "_just_confirmed", False)
-            return booking
+            return BookingMutationResult(booking=booking, outbox_id=None, changed=False)
 
         if booking.status != "pending":
             raise ValueError(f"Невозможно подтвердить запись в статусе '{booking.status}'")
@@ -632,10 +676,12 @@ async def confirm_booking(
             outbox_entry = _add_outbox_event(session, "booking_confirmed", booking.id, {"sync_cards": sync_cards})
         await session.commit()
         await session.refresh(booking, attribute_names=["status", "confirmed_at", "assignment_deadline", "client_reassign_deadline"])
-        setattr(booking, "_just_confirmed", True)
-        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
         logger.info(f"Booking #{booking.id} confirmed by admin {admin_telegram_id}")
-        return booking
+        return BookingMutationResult(
+            booking=booking,
+            outbox_id=outbox_entry.id if outbox_entry is not None else None,
+            changed=True,
+        )
 
 
 async def complete_booking(
@@ -644,7 +690,7 @@ async def complete_booking(
     admin_telegram_id: int,
     *,
     enqueue_outbox: bool = True,
-) -> Booking:
+) -> BookingMutationResult:
     if not settings.is_admin(admin_telegram_id):
         raise DomainPermissionError("Действие разрешено только администратору или мастеру")
 
@@ -667,644 +713,8 @@ async def complete_booking(
             outbox_entry = _add_outbox_event(session, "booking_completed", booking.id, {"sync_cards": True})
         await session.commit()
         await session.refresh(booking, attribute_names=["status"])
-        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
         logger.info(f"Booking #{booking.id} marked as completed by admin {admin_telegram_id}")
-        return booking
-
-
-async def claim_booking_by_master(
-    session: AsyncSession,
-    booking_id: int,
-    master_telegram_id: int,
-    *,
-    enqueue_outbox: bool = True,
-) -> tuple[bool, str, Optional[Booking]]:
-    async with booking_lock:
-        master = (await session.execute(
-            select(Master).where(
-                Master.telegram_id == master_telegram_id,
-                Master.is_active.is_(True),
-                Master.archived_at.is_(None),
-            )
-        )).scalar_one_or_none()
-        if not master:
-            return False, "Вы не зарегистрированы как мастер студии", None
-
-        booking = (await session.execute(
-            select(Booking)
-            .options(
-                selectinload(Booking.client_user),
-                selectinload(Booking.master),
-                selectinload(Booking.service),
-            )
-            .where(Booking.id == booking_id)
-        )).scalar_one_or_none()
-        if not booking:
-            return False, "Запись не найдена", None
-
-        if booking.status == "confirmed":
-            if booking.master_id == master.id:
-                setattr(booking, "_just_claimed", False)
-                return True, "Вы уже приняли эту запись", booking
-            other_name = booking.master.full_name if booking.master else "другим мастером"
-            return False, f"Заказ уже принят мастером {other_name}", booking
-
-        if booking.status != "pending":
-            return False, f"Невозможно принять заказ в статусе '{booking.status}'", booking
-
-        if not booking.is_any_master and booking.master_id != master.id:
-            return False, "Заказ оформлен к конкретному мастеру", booking
-
-        if master.id in _parse_declined_master_ids(booking.declined_master_ids):
-            return False, "Вы ранее отказались от этой заявки", booking
-
-        # Check master conflict
-        conflict = (await session.execute(
-            select(Booking).where(
-                Booking.id != booking.id,
-                Booking.master_id == master.id,
-                Booking.booking_date == booking.booking_date,
-                Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-                Booking.start_time < booking.end_time,
-                Booking.end_time > booking.start_time,
-            )
-        )).scalars().first()
-        if conflict:
-            return False, "У вас уже есть другая запись в это время", booking
-
-        blocked = (await session.execute(
-            select(BlockedInterval).where(
-                BlockedInterval.master_id == master.id,
-                BlockedInterval.booking_date == booking.booking_date,
-                BlockedInterval.start_time < booking.end_time,
-                BlockedInterval.end_time > booking.start_time,
-            )
-        )).scalars().first()
-        if blocked:
-            return False, f"На это время у вас установлен перерыв ({blocked.reason or 'перерыв'})", booking
-
-        booking.master_id = master.id
-        booking.master = master
-        booking.status = "confirmed"
-        booking.confirmed_at = datetime.now(timezone.utc)
-        booking.assignment_deadline = None
-        booking.client_reassign_deadline = None
-        outbox_entry: Optional[NotificationOutbox] = None
-        if enqueue_outbox:
-            outbox_entry = _add_outbox_event(
-                session,
-                "booking_claimed",
-                booking.id,
-                {"claimer_telegram_id": master_telegram_id, "sync_cards": True},
-            )
-        try:
-            await session.commit()
-        except IntegrityError as e:
-            await session.rollback()
-            if _is_active_slot_integrity_error(e):
-                return False, "У вас уже есть другая запись в это время", None
-            logger.error(f"Неожиданная ошибка целостности базы данных при принятии записи #{booking_id}: {e}")
-            raise
-        await session.refresh(booking)
-        setattr(booking, "_just_claimed", True)
-        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
-        logger.info(f"Booking #{booking.id} claimed by master {master.full_name} (tg: {master_telegram_id})")
-        return True, f"Вы успешно приняли заказ #{booking.id}!", booking
-
-
-async def decline_booking_by_master(
-    session: AsyncSession,
-    booking_id: int,
-    master_telegram_id: int,
-    *,
-    enqueue_outbox: bool = True,
-) -> tuple[bool, str, Optional[Booking]]:
-    async with booking_lock:
-        master = (await session.execute(
-            select(Master).where(
-                Master.telegram_id == master_telegram_id,
-                Master.archived_at.is_(None),
-            )
-        )).scalar_one_or_none()
-        if not master:
-            return False, "Вы не зарегистрированы как мастер студии", None
-
-        booking = (await session.execute(
-            select(Booking)
-            .options(
-                selectinload(Booking.client_user),
-                selectinload(Booking.master),
-                selectinload(Booking.service),
-            )
-            .where(Booking.id == booking_id)
-        )).scalar_one_or_none()
-        if not booking:
-            return False, "Запись не найдена", None
-
-        if booking.status not in ("pending", "confirmed"):
-            return False, f"Нельзя отклонить заказ в статусе '{booking.status}'", booking
-
-        master_name = master.full_name
-        if booking.master_id != master.id:
-            if booking.is_any_master:
-                # Мастер не назначен персонально, но получил броадкаст и отказывается от заявки
-                cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
-                if master.id not in cur_declined:
-                    cur_declined.append(master.id)
-                booking.declined_master_ids = ",".join(str(x) for x in cur_declined)
-                outbox_entry = (
-                    _add_outbox_event(
-                        session,
-                        "booking_declined",
-                        booking.id,
-                        {"flow_status": "declined_broadcast", "master_name": master_name, "sync_cards": True},
-                    )
-                    if enqueue_outbox
-                    else None
-                )
-                await session.commit()
-                await session.refresh(booking)
-                setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
-                return True, "declined_broadcast", booking
-            return False, "Вы не являетесь назначенным мастером этой записи", booking
-
-        # Append master.id to declined list
-        cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
-        if master.id not in cur_declined:
-            cur_declined.append(master.id)
-        booking.declined_master_ids = ",".join(str(x) for x in cur_declined)
-        booking.confirmed_at = None
-
-        if booking.is_any_master:
-            # "Любой мастер": return back to search among other free masters
-            other_free = await get_free_active_masters(
-                session,
-                booking.booking_date,
-                booking.start_time,
-                booking.end_time,
-                exclude_ids=cur_declined,
-                exclude_booking_id=booking.id,
-            )
-            if other_free:
-                booking.status = "pending"
-                booking.assignment_deadline = calculate_assignment_deadline(
-                    booking.booking_date, booking.start_time
-                )
-                booking.master_id = other_free[0].id
-                booking.master = other_free[0]
-                outbox_entry = (
-                    _add_outbox_event(
-                        session,
-                        "booking_declined",
-                        booking.id,
-                        {"flow_status": "declined_any", "master_name": master_name, "sync_cards": True},
-                    )
-                    if enqueue_outbox
-                    else None
-                )
-                await session.commit()
-                await session.refresh(booking)
-                setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
-                logger.info(f"Master {master_name} declined booking #{booking.id} (any_master). Status: pending.")
-                return True, "declined_any", booking
-            else:
-                booking.status = "cancelled_by_admin"
-                booking.assignment_deadline = None
-                outbox_entry = (
-                    _add_outbox_event(
-                        session,
-                        "booking_declined",
-                        booking.id,
-                        {"flow_status": "all_declined", "master_name": master_name, "sync_cards": True},
-                    )
-                    if enqueue_outbox
-                    else None
-                )
-                await session.commit()
-                await session.refresh(booking)
-                setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
-                logger.info(f"Master {master_name} declined booking #{booking.id} (any_master). No other free masters left. Status: cancelled_by_admin.")
-                return True, "all_declined", booking
-        else:
-            # Specific master chosen by client: give client 10 minutes to choose another or auto-reassign
-            booking.status = "awaiting_client_choice"
-            booking.client_reassign_deadline = get_salon_now() + timedelta(minutes=10)
-            outbox_entry = (
-                _add_outbox_event(
-                    session,
-                    "booking_declined",
-                    booking.id,
-                    {"flow_status": "declined_specific", "master_name": master_name, "sync_cards": True},
-                )
-                if enqueue_outbox
-                else None
-            )
-            await session.commit()
-            await session.refresh(booking)
-            setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
-            logger.info(f"Master {master_name} declined specific booking #{booking.id}. Status: awaiting_client_choice.")
-            return True, "declined_specific", booking
-
-
-async def client_accept_any_master(
-    session: AsyncSession,
-    booking_id: int,
-    client_telegram_id: int,
-    *,
-    enqueue_outbox: bool = True,
-) -> tuple[bool, str, Optional[Booking]]:
-    async with booking_lock:
-        booking = (await session.execute(
-            select(Booking)
-            .options(
-                selectinload(Booking.client_user),
-                selectinload(Booking.master),
-                selectinload(Booking.service),
-            )
-            .where(Booking.id == booking_id)
-        )).scalar_one_or_none()
-        if not booking:
-            return False, "Запись не найдена", None
-
-        if not booking.client_user or booking.client_user.telegram_id != client_telegram_id:
-            return False, "Действие доступно только клиенту данной записи", None
-
-        if booking.status != "awaiting_client_choice":
-            return False, f"Нельзя перевести запись в поиск мастера из статуса '{booking.status}'", booking
-
-        cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
-        other_free = await get_free_active_masters(
-            session,
-            booking.booking_date,
-            booking.start_time,
-            booking.end_time,
-            exclude_ids=cur_declined,
-            exclude_booking_id=booking.id,
+        return BookingMutationResult(
+            booking=booking,
+            outbox_id=outbox_entry.id if outbox_entry is not None else None,
         )
-        if not other_free:
-            return False, "На выбранное время нет других свободных мастеров. Пожалуйста, выберите другое время или отмените запись.", booking
-
-        booking.is_any_master = True
-        booking.status = "pending"
-        booking.client_reassign_deadline = None
-        booking.assignment_deadline = calculate_assignment_deadline(booking.booking_date, booking.start_time)
-        booking.master_id = other_free[0].id
-        booking.master = other_free[0]
-
-        outbox_entry = (
-            _add_outbox_event(
-                session,
-                "client_accepted_any_master",
-                booking.id,
-                {"exclude_ids": cur_declined, "sync_cards": True},
-            )
-            if enqueue_outbox
-            else None
-        )
-        await session.commit()
-        await session.refresh(booking)
-        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
-        logger.info(f"Client {client_telegram_id} accepted any master for booking #{booking.id}. Status: pending.")
-        return True, "Поиск свободного мастера запущен!", booking
-
-
-async def admin_reassign_booking(
-    session: AsyncSession,
-    booking_id: int,
-    new_master_id: int,
-    admin_telegram_id: int,
-    *,
-    enqueue_outbox: bool = True,
-) -> Booking:
-    if not settings.is_admin(admin_telegram_id):
-        raise DomainPermissionError("Действие разрешено только администраторам")
-
-    async with booking_lock:
-        booking = (await session.execute(
-            select(Booking)
-            .options(
-                selectinload(Booking.client_user),
-                selectinload(Booking.master),
-                selectinload(Booking.service),
-            )
-            .where(Booking.id == booking_id)
-        )).scalar_one_or_none()
-        if not booking:
-            raise EntityNotFoundError("Запись не найдена")
-
-        if booking.status not in ("pending", "confirmed", "awaiting_client_choice"):
-            raise ValueError(f"Невозможно переназначить запись в статусе '{booking.status}'")
-
-        master = (await session.execute(
-            select(Master).where(
-                Master.id == new_master_id,
-                Master.is_active.is_(True),
-                Master.archived_at.is_(None),
-            )
-        )).scalar_one_or_none()
-        if not master:
-            raise EntityNotFoundError("Мастер не найден")
-
-        # Check if new master has conflicting active bookings
-        conflict_stmt = select(Booking).where(
-            Booking.id != booking.id,
-            Booking.master_id == master.id,
-            Booking.booking_date == booking.booking_date,
-            Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-            Booking.start_time < booking.end_time,
-            Booking.end_time > booking.start_time,
-        )
-        existing_conflict = (await session.execute(conflict_stmt)).scalars().first()
-        if existing_conflict is not None:
-            raise BookingConflictError(
-                f"Мастер {master.full_name} уже занят в это время (запись #{existing_conflict.id})"
-            )
-
-        # Check if new master has conflicting blocked intervals
-        block_stmt = select(BlockedInterval).where(
-            BlockedInterval.master_id == master.id,
-            BlockedInterval.booking_date == booking.booking_date,
-            BlockedInterval.start_time < booking.end_time,
-            BlockedInterval.end_time > booking.start_time,
-        )
-        existing_block = (await session.execute(block_stmt)).scalars().first()
-        if existing_block is not None:
-            raise BookingConflictError(
-                f"Мастер {master.full_name} имеет перерыв в это время ({existing_block.reason or 'перерыв'})"
-            )
-
-        master_name = master.full_name
-        booking.master_id = master.id
-        booking.master = master
-        booking.status = "confirmed"
-        booking.confirmed_at = datetime.now(timezone.utc)
-        booking.client_reassign_deadline = None
-        booking.assignment_deadline = None
-
-        outbox_entry: Optional[NotificationOutbox] = None
-        try:
-            if enqueue_outbox:
-                outbox_entry = _add_outbox_event(session, "booking_reassigned", booking.id, {"sync_cards": True})
-            await session.commit()
-        except IntegrityError as e:
-            await session.rollback()
-            if _is_active_slot_integrity_error(e):
-                raise BookingConflictError(f"Мастер {master_name} уже занят в это время") from e
-            logger.error(f"Неожиданная ошибка целостности базы данных при переназначении записи #{booking_id}: {e}")
-            raise
-        await session.refresh(booking)
-        setattr(booking, "_outbox_id", outbox_entry.id if outbox_entry is not None else None)
-        logger.info(f"Booking #{booking.id} manually reassigned to master {master.full_name} by admin {admin_telegram_id}")
-        return booking
-
-
-async def _process_expired_awaiting_booking(
-    session: AsyncSession,
-    booking: Booking,
-    *,
-    now_m: datetime,
-    has_bot: bool,
-) -> Tuple[bool, Optional[Tuple[str, Dict[str, Any]]]]:
-    booking_id = booking.id
-    try:
-        visit_started = datetime.combine(booking.booking_date, booking.start_time) <= now_m
-        cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
-        other_free = (
-            []
-            if visit_started
-            else await get_free_active_masters(
-                session,
-                booking.booking_date,
-                booking.start_time,
-                booking.end_time,
-                exclude_ids=cur_declined,
-                exclude_booking_id=booking.id,
-            )
-        )
-        if other_free:
-            booking.is_any_master = True
-            booking.status = "pending"
-            booking.client_reassign_deadline = None
-            booking.assignment_deadline = calculate_assignment_deadline(
-                booking.booking_date, booking.start_time
-            )
-            booking.master_id = other_free[0].id
-            booking.master = other_free[0]
-            outbox_entry = _add_outbox_event(
-                session,
-                "booking_awaiting_broadcast",
-                booking.id,
-                {"exclude_ids": cur_declined, "sync_cards": True},
-            )
-            await session.commit()
-            await session.refresh(booking)
-            logger.info(f"Booking #{booking.id} client reassign deadline expired -> switched to pending broadcast")
-            if has_bot:
-                return (
-                    True,
-                    (
-                        "booking_awaiting_broadcast",
-                        {
-                            "booking_id": booking.id,
-                            "outbox_id": outbox_entry.id,
-                            "other_free": list(other_free),
-                            "exclude_ids": cur_declined,
-                        },
-                    ),
-                )
-            return True, None
-
-        booking.status = "cancelled_by_admin"
-        booking.client_reassign_deadline = None
-        booking.assignment_deadline = None
-        outbox_entry = _add_outbox_event(
-            session,
-            "booking_expired_cancelled",
-            booking.id,
-            {"sync_cards": True},
-        )
-        await session.commit()
-        await session.refresh(booking)
-        logger.warning(
-            f"Booking #{booking.id} client reassign deadline expired "
-            f"({'visit already started' if visit_started else 'with no free masters'}). Status: cancelled_by_admin."
-        )
-        if has_bot:
-            return (
-                True,
-                (
-                    "booking_expired_cancelled",
-                    {
-                        "booking_id": booking.id,
-                        "outbox_id": outbox_entry.id,
-                    },
-                ),
-            )
-        return True, None
-    except SQLAlchemyError as db_err:
-        await session.rollback()
-        logger.error(f"Failed to process expired awaiting_client_choice booking #{booking_id}: {db_err}", exc_info=True)
-        return False, None
-
-
-async def _process_expired_pending_booking(
-    session: AsyncSession,
-    booking: Booking,
-    *,
-    now_m: datetime,
-    auto_assign_enabled: bool,
-    has_bot: bool,
-) -> Tuple[bool, Optional[Tuple[str, Dict[str, Any]]]]:
-    booking_id = booking.id
-    try:
-        visit_started = datetime.combine(booking.booking_date, booking.start_time) <= now_m
-        cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
-        other_free = (
-            []
-            if (visit_started or not auto_assign_enabled)
-            else await get_free_active_masters(
-                session,
-                booking.booking_date,
-                booking.start_time,
-                booking.end_time,
-                exclude_ids=cur_declined,
-                exclude_booking_id=booking.id,
-            )
-        )
-
-        if not visit_started and auto_assign_enabled and other_free:
-            best_master = other_free[0]
-            booking.master_id = best_master.id
-            booking.master = best_master
-            booking.status = "confirmed"
-            booking.confirmed_at = datetime.now(timezone.utc)
-            booking.assignment_deadline = None
-            client_tg_id = booking.client_user.telegram_id if booking.client_user else None
-            outbox_entry = _add_outbox_event(
-                session,
-                "booking_auto_assigned",
-                booking.id,
-                {
-                    "client_telegram_id": client_tg_id,
-                    "master_id": best_master.id,
-                    "master_name": best_master.full_name,
-                    "sync_cards": True,
-                },
-            )
-            await session.commit()
-            await session.refresh(booking, attribute_names=["master_id", "status", "confirmed_at", "assignment_deadline"])
-            logger.info(f"Booking #{booking.id} auto-assigned to master {best_master.full_name} upon timeout")
-            if has_bot:
-                return (
-                    True,
-                    (
-                        "booking_auto_assigned",
-                        {
-                            "booking_id": booking.id,
-                            "outbox_id": outbox_entry.id,
-                            "best_master": best_master,
-                            "client_telegram_id": client_tg_id,
-                        },
-                    ),
-                )
-            return True, None
-
-        booking.status = "cancelled_by_admin"
-        booking.assignment_deadline = None
-        outbox_entry = _add_outbox_event(
-            session,
-            "booking_expired_cancelled",
-            booking.id,
-            {"sync_cards": True},
-        )
-        await session.commit()
-        await session.refresh(booking, attribute_names=["status", "assignment_deadline"])
-        logger.warning(
-            f"Booking #{booking.id} expired "
-            f"({'after visit start' if visit_started else 'without auto-assignment'}). Cancelled and alerting owners."
-        )
-        if has_bot:
-            return (
-                True,
-                (
-                    "booking_expired_cancelled",
-                    {
-                        "booking_id": booking.id,
-                        "outbox_id": outbox_entry.id,
-                    },
-                ),
-            )
-        return True, None
-    except SQLAlchemyError as db_err:
-        await session.rollback()
-        logger.error(f"Failed to process expired pending booking #{booking_id}: {db_err}", exc_info=True)
-        return False, None
-
-
-async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
-    now_m = get_salon_now()
-    processed_count = 0
-    notifications_to_send: List[Tuple[str, Dict[str, Any]]] = []
-    has_bot = bool(bot)
-
-    async with booking_lock:
-        # 1. Process awaiting_client_choice where deadline expired -> broadcast to other free masters
-        awaiting_ids = list(
-            (
-                await session.execute(
-                    select(Booking.id).where(
-                        Booking.status == "awaiting_client_choice",
-                        Booking.client_reassign_deadline.is_not(None),
-                        Booking.client_reassign_deadline <= now_m,
-                    )
-                )
-            ).scalars().all()
-        )
-        for booking_id in awaiting_ids:
-            b = await get_booking_with_relations(session, booking_id)
-            if b is None or b.status != "awaiting_client_choice":
-                continue
-            changed, notif = await _process_expired_awaiting_booking(
-                session, b, now_m=now_m, has_bot=has_bot
-            )
-            if changed:
-                processed_count += 1
-            if notif is not None:
-                notifications_to_send.append(notif)
-
-        # 2. Process pending bookings where assignment_deadline expired
-        pending_ids = list(
-            (
-                await session.execute(
-                    select(Booking.id).where(
-                        Booking.status == "pending",
-                        Booking.assignment_deadline.is_not(None),
-                        Booking.assignment_deadline <= now_m,
-                    )
-                )
-            ).scalars().all()
-        )
-        auto_assign_enabled = bool(settings.salon.get("auto_assign_on_timeout", True))
-        for booking_id in pending_ids:
-            b = await get_booking_with_relations(session, booking_id)
-            if b is None or b.status != "pending":
-                continue
-            changed, notif = await _process_expired_pending_booking(
-                session,
-                b,
-                now_m=now_m,
-                auto_assign_enabled=auto_assign_enabled,
-                has_bot=has_bot,
-            )
-            if changed:
-                processed_count += 1
-            if notif is not None:
-                notifications_to_send.append(notif)
-
-    # Network I/O is performed completely outside booking_lock to prevent blocking concurrent bookings
-    if bot and notifications_to_send:
-        from notifiers.booking_notifier import dispatch_expired_booking_notifications
-        await dispatch_expired_booking_notifications(session, bot, notifications_to_send)
-
-    return processed_count
-

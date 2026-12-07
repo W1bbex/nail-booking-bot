@@ -75,14 +75,15 @@ async def api_admin_confirm(
     bot: Optional[Bot] = Depends(get_bot),
 ) -> dict:
     try:
-        booking = await confirm_booking(db, booking_id, admin_user.telegram_id, sync_cards=True)
-        if getattr(booking, "_just_confirmed", True) and bot:
+        result = await confirm_booking(db, booking_id, admin_user.telegram_id, sync_cards=True)
+        booking = result.booking
+        if result.changed and bot:
             await notify_booking_confirmed(
                 db,
                 bot,
                 booking,
                 sync_cards=True,
-                outbox_id=getattr(booking, "_outbox_id", None),
+                outbox_id=result.outbox_id,
             )
 
         return {"success": True, "booking_id": booking.id, "status": booking.status}
@@ -98,7 +99,7 @@ async def api_admin_cancel(
     bot: Optional[Bot] = Depends(get_bot),
 ) -> dict:
     try:
-        booking = await cancel_booking(
+        result = await cancel_booking(
             db,
             booking_id,
             admin_user.telegram_id,
@@ -110,6 +111,7 @@ async def api_admin_cancel(
                 "sync_cards": True,
             },
         )
+        booking = result.booking
         if bot:
             await notify_booking_cancelled(
                 db,
@@ -119,7 +121,7 @@ async def api_admin_cancel(
                 alert_admins=False,
                 alert_client=True,
                 sync_cards=True,
-                outbox_id=getattr(booking, "_outbox_id", None),
+                outbox_id=result.outbox_id,
             )
 
         return {"success": True, "booking_id": booking.id, "status": booking.status}
@@ -135,14 +137,15 @@ async def api_admin_complete(
     bot: Optional[Bot] = Depends(get_bot),
 ) -> dict:
     try:
-        booking = await complete_booking(db, booking_id, admin_user.telegram_id)
+        result = await complete_booking(db, booking_id, admin_user.telegram_id)
+        booking = result.booking
         if bot:
             await notify_booking_completed(
                 db,
                 bot,
                 booking,
                 sync_cards=True,
-                outbox_id=getattr(booking, "_outbox_id", None),
+                outbox_id=result.outbox_id,
             )
         return {"success": True, "booking_id": booking.id, "status": booking.status}
     except (DomainError, PermissionError, LookupError, ValueError) as e:
@@ -164,7 +167,7 @@ async def api_admin_manual_booking(
         effective_phone = norm_phone or clean_phone
         target_tg_id = await resolve_manual_client_telegram_id(db, effective_phone)
 
-        booking = await create_booking(
+        result = await create_booking(
             session=db,
             client_telegram_id=target_tg_id,
             client_name=clean_name,
@@ -179,7 +182,8 @@ async def api_admin_manual_booking(
             auto_confirm=True,
             actor_admin_id=admin_user.telegram_id,
         )
-        outbox_id = getattr(booking, "_outbox_id", None)
+        booking = result.booking
+        outbox_id = result.outbox_id
         booking_result_id = booking.id
         booking_result_status = booking.status
 

@@ -45,9 +45,6 @@ from notifiers.booking_notifier import (
 logger = setup_logger("api.client")
 router = APIRouter(prefix="/api", tags=["client"])
 
-# Reference to global bot instance set on startup for live notifications
-telegram_bot_instance = None
-
 
 @router.get("/salon", response_model=SalonInfoResponse)
 async def get_salon_info() -> dict:
@@ -155,7 +152,7 @@ async def api_create_booking(
         ).hexdigest()
 
     try:
-        booking = await create_booking(
+        result = await create_booking(
             session=db,
             client_telegram_id=current_user.telegram_id,
             client_name=payload.client_name,
@@ -168,18 +165,19 @@ async def api_create_booking(
             idempotency_key=clean_idem_key,
             idempotency_hash=idem_hash,
         )
+        booking = result.booking
 
         # Reload booking with relations for notifications and safe response serialization
         full_booking = await get_booking_with_relations(db, booking.id) or booking
 
         # Notify salon admins, masters, and client via Telegram Bot if running
-        if bot and full_booking and not getattr(booking, "_idempotent_replay", False):
+        if bot and full_booking and not result.idempotent_replay:
             await notify_booking_created(
                 db,
                 bot,
                 full_booking,
                 client_telegram_id=current_user.telegram_id,
-                outbox_id=getattr(booking, "_outbox_id", None),
+                outbox_id=result.outbox_id,
             )
 
         master_info = None
@@ -239,13 +237,14 @@ async def api_cancel_booking(
 ) -> dict:
     try:
         actor_role = "admin" if settings.is_admin(current_user.telegram_id) else "client"
-        booking = await cancel_booking(
+        result = await cancel_booking(
             session=db,
             booking_id=booking_id,
             actor_telegram_id=current_user.telegram_id,
             is_admin_action=settings.is_admin(current_user.telegram_id),
             outbox_payload={"actor_role": actor_role, "alert_admins": True, "alert_client": True, "sync_cards": True},
         )
+        booking = result.booking
         if bot:
             await notify_booking_cancelled(
                 db,
@@ -253,7 +252,7 @@ async def api_cancel_booking(
                 booking,
                 actor_role=actor_role,
                 alert_admins=True,
-                outbox_id=getattr(booking, "_outbox_id", None),
+                outbox_id=result.outbox_id,
             )
 
         return {

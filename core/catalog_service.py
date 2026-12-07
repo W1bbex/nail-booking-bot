@@ -32,6 +32,16 @@ async def get_all_masters(session: AsyncSession, include_inactive: bool = True) 
     return list(res.scalars().all())
 
 
+async def get_master_by_id(session: AsyncSession, master_id: int) -> Optional[Master]:
+    res = await session.execute(select(Master).where(Master.id == master_id))
+    return res.scalar_one_or_none()
+
+
+async def get_service_by_id(session: AsyncSession, service_id: int) -> Optional[Service]:
+    res = await session.execute(select(Service).where(Service.id == service_id))
+    return res.scalar_one_or_none()
+
+
 async def get_master_by_telegram_id(session: AsyncSession, telegram_id: int) -> Optional[Master]:
     res = await session.execute(
         select(Master)

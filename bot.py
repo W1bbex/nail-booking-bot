@@ -7,7 +7,6 @@ import uvicorn
 from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 
-import api.routes_client as api_client
 from api.app import app, db_ready_event
 from core.backup import database_backup_loop
 from core.config import init_config, settings
@@ -60,7 +59,7 @@ async def run_server(server: uvicorn.Server) -> None:
 
 async def booking_watchdog_loop(bot: Bot | None, stop_event: asyncio.Event) -> None:
     logger.info("Starting booking watchdog background task (interval=30s)...")
-    from core.booking_service import process_expired_bookings
+    from core.booking_expiration_service import process_expired_bookings
     from core.database import get_session
     from notifiers.outbox_worker import process_notification_outbox
     while not stop_event.is_set():
@@ -153,7 +152,6 @@ async def main() -> None:
         try:
             bot = Bot(token=settings.bot_token)
             app.state.bot = bot
-            api_client.telegram_bot_instance = bot
             dp = Dispatcher()
             dp.include_router(client_router)
             dp.include_router(admin_router)

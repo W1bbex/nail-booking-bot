@@ -45,16 +45,18 @@ async def test_booking_slot_step_validation(db_session: AsyncSession):
         )
 
     # 3. Aligned slot (e.g. 14:30) must succeed
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=111222,
-        client_name="Тест Слот Успех",
-        client_phone="+79991112233",
-        master_id=1,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(14, 30),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=111222,
+            client_name="Тест Слот Успех",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(14, 30),
+        )
+    ).booking
     assert booking.id is not None
     assert booking.start_time == time(14, 30)
 
@@ -92,16 +94,18 @@ async def test_booking_price_snapshot_immutability(db_session: AsyncSession):
     initial_price = service.price
     assert initial_price > 0
 
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=555666,
-        client_name="Тест Снапшот Цены",
-        client_phone="+79991112233",
-        master_id=1,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(11, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=555666,
+            client_name="Тест Снапшот Цены",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(11, 0),
+        )
+    ).booking
     assert booking.price == initial_price
 
     # Admin changes service price from 2400 to 3500

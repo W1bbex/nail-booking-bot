@@ -3,12 +3,13 @@ from datetime import date, datetime, time, timedelta
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.booking_assignment_service import decline_booking_by_master
 from core.booking_service import (
+    BookingMutationResult,
     cancel_booking,
     complete_booking,
     confirm_booking,
     create_booking,
-    decline_booking_by_master,
 )
 from core.config import get_salon_now
 
@@ -18,17 +19,19 @@ async def test_booking_creation_and_status_flow(db_session: AsyncSession):
     target_date = date.today() + timedelta(days=2)
 
     # 1. Create booking
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999000101,
-        client_name="Дарья",
-        client_phone="+79991112233",
-        master_id=1,
-        service_id=3,  # 60 min
-        booking_date=target_date,
-        start_time=time(11, 0),
-        comment="Снятие чужого покрытия",
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Дарья",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=3,  # 60 min
+            booking_date=target_date,
+            start_time=time(11, 0),
+            comment="Снятие чужого покрытия",
+        )
+    ).booking
 
     assert booking.id is not None
     assert booking.status == "pending"
@@ -37,21 +40,25 @@ async def test_booking_creation_and_status_flow(db_session: AsyncSession):
     assert booking.client_name == "Дарья"
 
     # 2. Admin confirms booking
-    confirmed_b = await confirm_booking(
-        session=db_session,
-        booking_id=booking.id,
-        admin_telegram_id=999000199,
-    )
+    confirmed_b = (
+        await confirm_booking(
+            session=db_session,
+            booking_id=booking.id,
+            admin_telegram_id=999000199,
+        )
+    ).booking
     assert confirmed_b.status == "confirmed"
     assert confirmed_b.confirmed_at is not None
 
     # 3. Client cancels booking
-    cancelled_b = await cancel_booking(
-        session=db_session,
-        booking_id=booking.id,
-        actor_telegram_id=999000101,
-        is_admin_action=False,
-    )
+    cancelled_b = (
+        await cancel_booking(
+            session=db_session,
+            booking_id=booking.id,
+            actor_telegram_id=999000101,
+            is_admin_action=False,
+        )
+    ).booking
     assert cancelled_b.status == "cancelled_by_client"
 
 
@@ -62,16 +69,18 @@ async def test_client_cannot_cancel_past_deadline(db_session: AsyncSession, monk
     now_fixed = datetime.combine(target_date, time(14, 0))
     monkeypatch.setattr("core.booking_service.get_salon_now", lambda: now_fixed)
 
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999000101,
-        client_name="Дарья",
-        client_phone="+79991112233",
-        master_id=1,
-        service_id=2,  # 30 min
-        booking_date=target_date,
-        start_time=time(15, 0),  # 1 hour from now, less than 2 hours deadline!
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Дарья",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=2,  # 30 min
+            booking_date=target_date,
+            start_time=time(15, 0),  # 1 hour from now, less than 2 hours deadline!
+        )
+    ).booking
 
     with pytest.raises(ValueError, match="не позднее чем за 2 ч"):
         await cancel_booking(
@@ -88,16 +97,18 @@ async def test_admin_cancels_booking_inside_client_deadline(db_session: AsyncSes
     """The client is denied near the visit; the administrator can still cancel it."""
     target_date = get_salon_now().date()
     monkeypatch.setattr("core.booking_service.get_salon_now", lambda: datetime.combine(target_date, time(14, 0)))
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999000101,
-        client_name="Дарья",
-        client_phone="+79991112233",
-        master_id=1,
-        service_id=2,
-        booking_date=target_date,
-        start_time=time(15, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Дарья",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=2,
+            booking_date=target_date,
+            start_time=time(15, 0),
+        )
+    ).booking
 
     cancellation_time = datetime.combine(target_date, time(15, 0)) - timedelta(minutes=minutes_before_start)
     monkeypatch.setattr("core.booking_service.get_salon_now", lambda: cancellation_time)
@@ -108,12 +119,14 @@ async def test_admin_cancels_booking_inside_client_deadline(db_session: AsyncSes
         )
     assert booking.status == "pending"
 
-    cancelled = await cancel_booking(
-        session=db_session,
-        booking_id=booking.id,
-        actor_telegram_id=999000199,
-        is_admin_action=True,
-    )
+    cancelled = (
+        await cancel_booking(
+            session=db_session,
+            booking_id=booking.id,
+            actor_telegram_id=999000199,
+            is_admin_action=True,
+        )
+    ).booking
     assert cancelled.status == "cancelled_by_admin"
 
 
@@ -154,33 +167,39 @@ async def test_confirm_and_cancel_preserves_relationships_without_missing_greenl
 ):
     target_date = date.today() + timedelta(days=2)
 
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999000101,
-        client_name="Дарья",
-        client_phone="+79991112233",
-        master_id=1,
-        service_id=2,
-        booking_date=target_date,
-        start_time=time(12, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Дарья",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=2,
+            booking_date=target_date,
+            start_time=time(12, 0),
+        )
+    ).booking
 
-    confirmed = await confirm_booking(
-        session=db_session,
-        booking_id=booking.id,
-        admin_telegram_id=5568814893,
-    )
+    confirmed = (
+        await confirm_booking(
+            session=db_session,
+            booking_id=booking.id,
+            admin_telegram_id=5568814893,
+        )
+    ).booking
     assert confirmed.status == "confirmed"
     assert confirmed.client_user.telegram_id == 999000101
     assert confirmed.master.full_name == "Анна Смирнова"
     assert confirmed.service.duration_minutes == 30
 
-    cancelled = await cancel_booking(
-        session=db_session,
-        booking_id=booking.id,
-        actor_telegram_id=5568814893,
-        is_admin_action=True,
-    )
+    cancelled = (
+        await cancel_booking(
+            session=db_session,
+            booking_id=booking.id,
+            actor_telegram_id=5568814893,
+            is_admin_action=True,
+        )
+    ).booking
     assert cancelled.status == "cancelled_by_admin"
     assert cancelled.client_user.full_name == "Дарья"
 
@@ -210,17 +229,19 @@ async def test_admin_profile_not_overwritten_by_manual_booking(db_session: Async
         await db_session.commit()
 
     target_date = date.today() + timedelta(days=5)
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=admin_id,
-        client_name="Елена Клиентка",
-        client_phone="+79998887766",
-        master_id=1,
-        service_id=2,
-        booking_date=target_date,
-        start_time=time(14, 0),
-        comment="Ручная запись",
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=admin_id,
+            client_name="Елена Клиентка",
+            client_phone="+79998887766",
+            master_id=1,
+            service_id=2,
+            booking_date=target_date,
+            start_time=time(14, 0),
+            comment="Ручная запись",
+        )
+    ).booking
     assert booking.id is not None
 
     await db_session.refresh(admin_user)
@@ -236,17 +257,19 @@ async def test_cannot_decline_or_cancel_completed_booking(db_session: AsyncSessi
     from core.models import Master
 
     target_date = date.today() + timedelta(days=8)
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=444333,
-        client_name="Клиент Завершённый",
-        client_phone="+79997776655",
-        master_id=1,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(11, 0),
-    )
-    booking = await complete_booking(db_session, booking.id, admin_telegram_id=5568814893)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=444333,
+            client_name="Клиент Завершённый",
+            client_phone="+79997776655",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(11, 0),
+        )
+    ).booking
+    booking = (await complete_booking(db_session, booking.id, admin_telegram_id=5568814893)).booking
     assert booking.status == "completed"
 
     res_m = await db_session.execute(select(Master).where(Master.id == 1))
@@ -254,9 +277,9 @@ async def test_cannot_decline_or_cancel_completed_booking(db_session: AsyncSessi
     m1.telegram_id = 777001
     await db_session.commit()
 
-    ok, msg, _ = await decline_booking_by_master(db_session, booking.id, master_telegram_id=777001)
-    assert ok is False
-    assert "completed" in msg
+    decline_res = await decline_booking_by_master(db_session, booking.id, master_telegram_id=777001)
+    assert decline_res.ok is False
+    assert "completed" in decline_res.message
 
     with pytest.raises(ValueError, match="Нельзя отменить уже завершённый визит"):
         await cancel_booking(db_session, booking.id, actor_telegram_id=5568814893, is_admin_action=True)
@@ -282,17 +305,19 @@ async def test_create_booking_min_lead_time_enforcement(db_session: AsyncSession
             ignore_lead_time=False,
         )
 
-    admin_booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999000101,
-        client_name="Клиент С Порога",
-        client_phone="+79991112233",
-        master_id=1,
-        service_id=2,  # 30 min
-        booking_date=target_date,
-        start_time=time(12, 30),
-        ignore_lead_time=True,
-    )
+    admin_booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Клиент С Порога",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=2,  # 30 min
+            booking_date=target_date,
+            start_time=time(12, 30),
+            ignore_lead_time=True,
+        )
+    ).booking
     assert admin_booking.id is not None
     assert admin_booking.start_time == time(12, 30)
 
@@ -303,17 +328,19 @@ async def test_any_master_walk_in_respects_ignore_lead_time(db_session: AsyncSes
     now_fixed = datetime.combine(target_date, time(12, 10))
     monkeypatch.setattr("core.booking_service.get_salon_now", lambda: now_fixed)
 
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=999000101,
-        client_name="Экспресс Любой Мастер",
-        client_phone="+79991112233",
-        master_id=0,
-        service_id=2,
-        booking_date=target_date,
-        start_time=time(12, 30),
-        ignore_lead_time=True,
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Экспресс Любой Мастер",
+            client_phone="+79991112233",
+            master_id=0,
+            service_id=2,
+            booking_date=target_date,
+            start_time=time(12, 30),
+            ignore_lead_time=True,
+        )
+    ).booking
     assert booking.id is not None
     assert booking.is_any_master is True
     assert booking.master_id in (1, 2)
@@ -329,16 +356,18 @@ async def test_manual_booking_matches_real_client_with_formatted_phone(db_sessio
     target_date = get_salon_now().date() + timedelta(days=3)
 
     # 1. Online booking normalizes stored client_phone & User.phone
-    booking = await create_booking(
-        session=db_session,
-        client_telegram_id=888777666,
-        client_name="Алина Формат",
-        client_phone="+7 (999) 123-45-67",
-        master_id=1,
-        service_id=1,
-        booking_date=target_date,
-        start_time=time(10, 0),
-    )
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=888777666,
+            client_name="Алина Формат",
+            client_phone="+7 (999) 123-45-67",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(10, 0),
+        )
+    ).booking
     assert booking.client_phone == "+79991234567"
 
     user_row = (
@@ -363,3 +392,61 @@ async def test_manual_booking_matches_real_client_with_formatted_phone(db_sessio
     assert legacy_resolved == 888777667
     all_users = (await db_session.execute(select(User))).scalars().all()
     assert all(u.telegram_id > 0 for u in all_users)
+
+
+@pytest.mark.asyncio
+async def test_booking_mutations_return_typed_results_without_dynamic_orm_attrs(
+    db_session: AsyncSession,
+):
+    target_date = get_salon_now().date() + timedelta(days=3)
+
+    created = await create_booking(
+        session=db_session,
+        client_telegram_id=999000101,
+        client_name="Контракт Тест",
+        client_phone="+79991112233",
+        master_id=1,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(13, 0),
+        idempotency_key="contract-key-1",
+        idempotency_hash="contract-hash-1",
+    )
+    assert isinstance(created, BookingMutationResult)
+    assert created.changed is True
+    assert created.idempotent_replay is False
+    assert isinstance(created.outbox_id, int)
+
+    replayed = await create_booking(
+        session=db_session,
+        client_telegram_id=999000101,
+        client_name="Контракт Тест",
+        client_phone="+79991112233",
+        master_id=1,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(13, 0),
+        idempotency_key="contract-key-1",
+        idempotency_hash="contract-hash-1",
+    )
+    assert isinstance(replayed, BookingMutationResult)
+    assert replayed.booking.id == created.booking.id
+    assert replayed.changed is False
+    assert replayed.idempotent_replay is True
+    assert replayed.outbox_id is None
+
+    confirmed_first = await confirm_booking(db_session, created.booking.id, 5568814893)
+    assert isinstance(confirmed_first, BookingMutationResult)
+    assert confirmed_first.changed is True
+    assert isinstance(confirmed_first.outbox_id, int)
+
+    confirmed_second = await confirm_booking(db_session, created.booking.id, 5568814893)
+    assert isinstance(confirmed_second, BookingMutationResult)
+    assert confirmed_second.changed is False
+    assert confirmed_second.outbox_id is None
+
+    for attr in ("_outbox_id", "_just_confirmed", "_just_claimed", "_idempotent_replay"):
+        assert not hasattr(created.booking, attr)
+        assert not hasattr(replayed.booking, attr)
+        assert not hasattr(confirmed_first.booking, attr)
+        assert not hasattr(confirmed_second.booking, attr)

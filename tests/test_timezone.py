@@ -63,8 +63,12 @@ def test_admin_rejects_invalid_timezone_before_mutating_settings(tmp_path, monke
 async def test_vladivostok_midnight_slots_and_cancellation_deadline(db_session, monkeypatch):
     monkeypatch.setattr(settings, "salon", {"timezone": "Asia/Vladivostok"})
     monkeypatch.setattr(config, "datetime", FrozenDateTime)
-    booking = await create_booking(db_session, 999000101, "Synthetic client", "+70000000000",
-                                   1, 2, date(2026, 11, 21), time(10))
+    booking = (
+        await create_booking(
+            db_session, 999000101, "Synthetic client", "+70000000000",
+            1, 2, date(2026, 11, 21), time(10),
+        )
+    ).booking
     assert await slot_service.get_available_slots(db_session, 1, 2, date(2026, 11, 20)) == []
     # 23:00 UTC is already 09:00 next day in the salon: one hour before the visit.
     monkeypatch.setattr(sys.modules[__name__], "FIXED_UTC",
@@ -78,16 +82,18 @@ async def test_watchdog_processes_expired_bookings_without_bot(db_session, monke
     import bot as bot_main
 
     monkeypatch.setattr(settings, "salon", {"timezone": "Europe/Moscow", "auto_assign_on_timeout": False})
-    booking = await create_booking(
-        db_session,
-        999000101,
-        "Web Only Client",
-        "+70000000030",
-        0,
-        1,
-        config.get_salon_now().date() + timedelta(days=4),
-        time(12),
-    )
+    booking = (
+        await create_booking(
+            db_session,
+            999000101,
+            "Web Only Client",
+            "+70000000030",
+            0,
+            1,
+            config.get_salon_now().date() + timedelta(days=4),
+            time(12),
+        )
+    ).booking
     booking.assignment_deadline = config.get_salon_now() - timedelta(minutes=5)
     await db_session.commit()
 
