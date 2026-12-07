@@ -10,6 +10,7 @@ from typing import AsyncGenerator
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -95,11 +96,19 @@ test_engine = create_async_engine(
 TestingSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)
 
 
+@event.listens_for(test_engine.sync_engine, "connect")
+def _set_test_sqlite_pragma(dbapi_connection, _connection_record):
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
+
+
 @pytest.fixture(autouse=True)
 def setup_test_settings():
     old_dev = settings.dev_mode
     old_admins = list(settings.admin_telegram_ids)
     old_salon = dict(settings.salon)
+    old_booking = dict(settings.booking)
     settings.dev_mode = True
     for test_admin_id in (5568814893, 999000199):
         if test_admin_id not in settings.admin_telegram_ids:
@@ -108,6 +117,7 @@ def setup_test_settings():
     settings.dev_mode = old_dev
     settings.admin_telegram_ids = old_admins
     settings.salon = old_salon
+    settings.booking = old_booking
 
 
 @pytest_asyncio.fixture(scope="function")

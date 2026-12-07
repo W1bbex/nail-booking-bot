@@ -589,3 +589,30 @@ def test_cross_table_interval_triggers_enforce_and_downgrade_cleanly(tmp_path: P
         }.issubset(triggers_after_reupgrade)
     finally:
         conn.close()
+
+
+@pytest.mark.asyncio
+async def test_db_session_enforces_sqlite_foreign_keys(db_session: AsyncSession):
+    from sqlalchemy import text
+
+    fk_enabled = (await db_session.execute(text("PRAGMA foreign_keys"))).scalar_one()
+    assert fk_enabled == 1
+
+    target_date = date.today() + timedelta(days=5)
+    broken_booking = Booking(
+        client_user_id=1,
+        master_id=999999,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(10, 0),
+        end_time=time(11, 0),
+        price=1500,
+        status="pending",
+        is_any_master=False,
+        client_name="FK Check",
+        client_phone="+79991112233",
+    )
+    db_session.add(broken_booking)
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()

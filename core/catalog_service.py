@@ -1,8 +1,10 @@
+import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import List, Optional
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.booking_lock import booking_lock
@@ -17,6 +19,7 @@ from core.models import (
     User,
     to_money,
 )
+from core.sqlite_errors import matches_sqlite_constraint
 
 logger = setup_logger("catalog_service")
 
@@ -74,6 +77,23 @@ async def create_master(
     return master
 
 
+async def _ensure_master_can_be_deactivated(session: AsyncSession, master: Master) -> None:
+    pending_booking = (
+        await session.execute(
+            select(Booking).where(
+                Booking.master_id == master.id,
+                Booking.status.in_(("pending", "awaiting_client_choice")),
+            )
+        )
+    ).scalars().first()
+    if pending_booking is not None:
+        raise ValueError(
+            f"Невозможно деактивировать мастера «{master.full_name}»: есть неподтверждённая запись "
+            f"#{pending_booking.id} на {pending_booking.booking_date.strftime('%d.%m.%Y')}. "
+            "Сначала подтвердите, переназначьте или отмените её."
+        )
+
+
 async def update_master(
     session: AsyncSession,
     master_id: int,
@@ -87,32 +107,36 @@ async def update_master(
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
 
-    res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
-    master = res.scalar_one_or_none()
-    if not master:
-        raise EntityNotFoundError("Мастер не найден")
+    async with booking_lock:
+        res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
+        master = res.scalar_one_or_none()
+        if not master:
+            raise EntityNotFoundError("Мастер не найден")
 
-    if full_name is not None:
-        clean_name = full_name.strip()
-        if not clean_name:
-            raise ValueError("Имя мастера не может быть пустым")
-        master.full_name = clean_name
-    if specialization is not None:
-        master.specialization = specialization.strip()
-    if experience_years is not None:
-        if experience_years < 0:
-            raise ValueError("Стаж мастера не может быть отрицательным")
-        master.experience_years = int(experience_years)
-    if is_active is not None:
-        master.is_active = bool(is_active)
-    if telegram_username is not None:
-        clean_tg = telegram_username.strip().lstrip("@")
-        master.telegram_username = clean_tg if clean_tg else None
+        if full_name is not None:
+            clean_name = full_name.strip()
+            if not clean_name:
+                raise ValueError("Имя мастера не может быть пустым")
+            master.full_name = clean_name
+        if specialization is not None:
+            master.specialization = specialization.strip()
+        if experience_years is not None:
+            if experience_years < 0:
+                raise ValueError("Стаж мастера не может быть отрицательным")
+            master.experience_years = int(experience_years)
+        if is_active is not None:
+            target_active = bool(is_active)
+            if not target_active and master.is_active:
+                await _ensure_master_can_be_deactivated(session, master)
+            master.is_active = target_active
+        if telegram_username is not None:
+            clean_tg = telegram_username.strip().lstrip("@")
+            master.telegram_username = clean_tg if clean_tg else None
 
-    await session.commit()
-    await session.refresh(master)
-    logger.info(f"Master #{master.id} '{master.full_name}' updated")
-    return master
+        await session.commit()
+        await session.refresh(master)
+        logger.info(f"Master #{master.id} '{master.full_name}' updated")
+        return master
 
 
 async def toggle_master_active(
@@ -123,16 +147,20 @@ async def toggle_master_active(
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
 
-    res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
-    master = res.scalar_one_or_none()
-    if not master:
-        raise EntityNotFoundError("Мастер не найден")
+    async with booking_lock:
+        res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
+        master = res.scalar_one_or_none()
+        if not master:
+            raise EntityNotFoundError("Мастер не найден")
 
-    master.is_active = not master.is_active
-    await session.commit()
-    await session.refresh(master)
-    logger.info(f"Master #{master.id} '{master.full_name}' active set to {master.is_active}")
-    return master
+        if master.is_active:
+            await _ensure_master_can_be_deactivated(session, master)
+
+        master.is_active = not master.is_active
+        await session.commit()
+        await session.refresh(master)
+        logger.info(f"Master #{master.id} '{master.full_name}' active set to {master.is_active}")
+        return master
 
 
 async def delete_master(
@@ -383,6 +411,22 @@ async def bind_master_by_telegram(
         )
         return None
 
+    existing_owner = (
+        await session.execute(
+            select(Master).where(
+                Master.telegram_id == telegram_id,
+                Master.archived_at.is_(None),
+                Master.id != master.id,
+            )
+        )
+    ).scalars().first()
+    if existing_owner is not None:
+        logger.warning(
+            f"Refusing to bind telegram_id {telegram_id} to Master #{master.id} (@{clean_name}): "
+            f"already bound to Master #{existing_owner.id}"
+        )
+        return None
+
     master.telegram_id = telegram_id
     user_res = await session.execute(select(User).where(User.telegram_id == telegram_id))
     user = user_res.scalar_one_or_none()
@@ -397,7 +441,20 @@ async def bind_master_by_telegram(
         )
         session.add(user)
 
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        if matches_sqlite_constraint(
+            exc,
+            sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+            "UNIQUE constraint failed: masters.telegram_id",
+        ):
+            logger.warning(
+                f"Concurrent bind conflict for Master #{master.id} (@{clean_name}, telegram_id={telegram_id})"
+            )
+            return None
+        raise
     await session.refresh(master)
     logger.info(f"Master #{master.id} '{master.full_name}' successfully bound to telegram_id {telegram_id} (@{clean_name})")
     return master

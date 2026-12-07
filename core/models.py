@@ -1,7 +1,7 @@
 import math
 from datetime import date, datetime, time, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from sqlalchemy import (
     DDL,
@@ -49,6 +49,20 @@ ACTIVE_BOOKING_STATUSES: tuple[str, ...] = (
 )
 
 
+def get_booking_duration_minutes(booking: Any) -> int:
+    """Return visit duration in minutes from saved [start_time, end_time), with service fallback."""
+    start_t = getattr(booking, "start_time", None)
+    end_t = getattr(booking, "end_time", None)
+    if isinstance(start_t, time) and isinstance(end_t, time):
+        diff = (end_t.hour * 60 + end_t.minute) - (start_t.hour * 60 + start_t.minute)
+        if diff > 0:
+            return diff
+    service = getattr(booking, "service", None)
+    if service is not None and getattr(service, "duration_minutes", None) is not None:
+        return int(service.duration_minutes)
+    return 60
+
+
 class Base(DeclarativeBase):
     pass
 
@@ -69,6 +83,15 @@ class User(Base):
 
 class Master(Base):
     __tablename__ = "masters"
+    __table_args__ = (
+        Index(
+            "uq_masters_active_telegram_id",
+            "telegram_id",
+            unique=True,
+            sqlite_where=text("telegram_id IS NOT NULL AND archived_at IS NULL"),
+            postgresql_where=text("telegram_id IS NOT NULL AND archived_at IS NULL"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
