@@ -1,0 +1,95 @@
+/**
+ * Nail Atelier — Telegram Mini App Client Bookings List Module
+ */
+(function () {
+  const ClientBookingsModule = {
+    async loadMyBookings() {
+      this.elements.myBookingsList.innerHTML = `<div class="slots-loading">Загружаем ваши записи...</div>`;
+
+      try {
+        const bookings = await this.apiRequest("/api/bookings");
+        if (bookings.length === 0) {
+          this.elements.myBookingsList.innerHTML = `
+            <div class="slots-empty">
+              У вас пока нет оформленных записей.<br><br>
+              <button class="btn-primary" onclick="app.showTab('book')">Записаться на маникюр</button>
+            </div>`;
+          return;
+        }
+
+        const statusLabels = {
+          pending: "Ожидает подтверждения",
+          confirmed: "Подтверждена",
+          awaiting_client_choice: "Выбор другого мастера",
+          cancelled_by_client: "Отменена вами",
+          cancelled_by_admin: "Отменена студией",
+          completed: "Завершена",
+        };
+
+        this.elements.myBookingsList.innerHTML = bookings
+          .map((b) => {
+            const parts = b.date.split("-");
+            const dFormatted = `${parts[2]}.${parts[1]}.${parts[0]}`;
+            const isCancelable = ["pending", "confirmed", "awaiting_client_choice"].includes(b.status);
+
+            return `
+            <div class="booking-card">
+              <div class="booking-card-top">
+                <span class="booking-badge ${escapeHtml(b.status)}">${statusLabels[b.status] || escapeHtml(b.status)}</span>
+                <span style="font-size:12px; color:var(--text-muted);">Запись #${b.id}</span>
+              </div>
+              <div class="booking-card-service">${escapeHtml(b.service_name)}</div>
+              <div class="booking-card-details">
+                <div>Мастер: <strong>${escapeHtml(b.master_name)}</strong></div>
+                <div>Дата и время: <strong>${dFormatted} · ${b.start_time}—${b.end_time}</strong></div>
+              </div>
+              <div class="booking-card-footer">
+                <span class="booking-card-price">${b.service_price.toLocaleString("ru-RU")} ₽</span>
+                ${
+                  isCancelable
+                    ? `<button class="btn-danger" onclick="app.cancelBooking(${b.id}, this)">Отменить</button>`
+                    : ""
+                }
+              </div>
+            </div>`;
+          })
+          .join("");
+      } catch (err) {
+        this.elements.myBookingsList.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${escapeHtml(err.message)}</div>`;
+      }
+    },
+
+    async cancelBooking(bookingId, btnEl = null) {
+      if (btnEl?.disabled) return;
+      const msg = `Вы действительно хотите отменить запись #${bookingId}?`;
+      const doCancel = async () => {
+        if (btnEl) btnEl.disabled = true;
+        try {
+          await this.apiRequest(`/api/bookings/${bookingId}/cancel`, { method: "POST" });
+          this.showToast(`Запись #${bookingId} отменена`);
+          await this.loadMyBookings();
+        } catch (err) {
+          this.showToast("Не удалось отменить запись: " + err.message);
+          if (btnEl) btnEl.disabled = false;
+        }
+      };
+
+      const tg = window.Telegram?.WebApp;
+      if (tg?.showConfirm) {
+        tg.showConfirm(msg, (ok) => {
+          if (ok) doCancel();
+        });
+      } else if (confirm(msg)) {
+        doCancel();
+      }
+    },
+  };
+
+  if (window.app) {
+    Object.assign(window.app, ClientBookingsModule);
+  } else {
+    window.addEventListener("DOMContentLoaded", () => {
+      if (window.app) Object.assign(window.app, ClientBookingsModule);
+    });
+  }
+})();
