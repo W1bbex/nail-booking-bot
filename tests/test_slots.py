@@ -320,3 +320,51 @@ async def test_slot_offered_with_45_minute_step_can_be_booked(db_session: AsyncS
         start_time=time(11, 30),
     )
     assert booking.start_time == time(11, 30)
+
+
+@pytest.mark.asyncio
+async def test_working_hours_update_syncs_slot_availability_and_validation(client, db_session):
+    headers = {"X-Dev-User-Id": "5568814893"}
+
+    # 1. Invalid hours range must fail validation
+    bad_res = await client.put(
+        "/api/admin/salon",
+        json={"work_start_hour": 19, "work_end_hour": 12},
+        headers=headers,
+    )
+    assert bad_res.status_code == 400
+
+    # 2. Updating working_hours text updates effective slot window & booking validation
+    res = await client.put(
+        "/api/admin/salon",
+        json={"working_hours": "Ежедневно с 10:00 до 18:00"},
+        headers=headers,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["booking_rules"]["work_start_hour"] == 10
+    assert body["booking_rules"]["work_end_hour"] == 18
+
+    day = (get_salon_now().date() + timedelta(days=3)).strftime("%Y-%m-%d")
+    slots_res = await client.get(
+        f"/api/slots?master_id=1&service_id=2&date={day}",
+        headers={"X-Dev-User-Id": "999000101"},
+    )
+    assert slots_res.status_code == 200
+    slot_starts = [s["start_time"] for s in slots_res.json()]
+    assert "17:30" in slot_starts
+    assert all(st < "18:00" for st in slot_starts)
+
+    late_res = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": 1,
+            "service_id": 2,
+            "date": day,
+            "start_time": "19:00",
+            "client_name": "Марина",
+            "client_phone": "+79991112233",
+        },
+        headers={"X-Dev-User-Id": "999000101"},
+    )
+    assert late_res.status_code == 400

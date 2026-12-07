@@ -1,6 +1,8 @@
 import json
 import os
+import re
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -10,44 +12,94 @@ from core.logger import setup_logger
 
 logger = setup_logger("salon_settings_service")
 
+_settings_lock = threading.Lock()
+_WORKING_HOURS_RANGE_RE = re.compile(
+    r"(?<!\d)(\d{1,2}):00\s*(?:до|[-–—])\s*(\d{1,2}):00(?!\d)",
+    re.IGNORECASE,
+)
+
+
+def _extract_target_booking_hours(
+    payload: Dict[str, Any],
+    current_booking: Dict[str, Any],
+) -> Optional[tuple[int, int]]:
+    raw_start = payload.pop("work_start_hour", None)
+    raw_end = payload.pop("work_end_hour", None)
+    if raw_start is None and raw_end is None:
+        raw_hours_text = payload.get("working_hours")
+        if isinstance(raw_hours_text, str):
+            match = _WORKING_HOURS_RANGE_RE.search(raw_hours_text)
+            if match:
+                raw_start = int(match.group(1))
+                raw_end = int(match.group(2))
+    if raw_start is None and raw_end is None:
+        return None
+
+    cur_start = int(current_booking.get("work_start_hour", 10))
+    cur_end = int(current_booking.get("work_end_hour", 21))
+    start_h = cur_start if raw_start is None else raw_start
+    end_h = cur_end if raw_end is None else raw_end
+    if type(start_h) is not int or type(end_h) is not int:
+        raise ValueError("Часы работы должны быть целыми числами")
+    if start_h < 0 or start_h > 23 or end_h < 1 or end_h > 23 or start_h >= end_h:
+        raise ValueError("Час открытия должен быть меньше часа закрытия (0–23)")
+    return start_h, end_h
+
 
 def update_salon_settings(
     salon_data: Dict[str, Any],
     config_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Validate, atomically persist, and apply studio settings to runtime config."""
-    if "timezone" in salon_data:
-        get_salon_timezone(salon_data["timezone"])
-    new_salon = dict(settings.salon)
-    new_salon.update(salon_data)
+    payload = dict(salon_data)
+    if "timezone" in payload:
+        get_salon_timezone(payload["timezone"])
 
     target_path = config_path or core_config.CONFIG_PATH
-    tmp_path: Optional[str] = None
-    try:
-        raw_config: Dict[str, Any] = {}
-        if target_path.is_file():
-            with open(target_path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    raw_config = loaded
-        raw_config["salon"] = new_salon
+    with _settings_lock:
+        target_hours = _extract_target_booking_hours(payload, settings.booking)
+        new_salon = dict(settings.salon)
+        new_salon.update(payload)
 
-        if target_path.parent:
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=target_path.parent, prefix=".config_", suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(raw_config, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, target_path)
-        tmp_path = None
-        settings.salon.clear()
-        settings.salon.update(new_salon)
-        logger.info("Salon settings updated and persisted to config.json")
-    except Exception as e:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        logger.error(f"Failed to persist salon settings to config.json: {e}")
-        raise
-    return settings.salon
+        new_booking = dict(settings.booking)
+        if target_hours is not None:
+            new_booking["work_start_hour"] = target_hours[0]
+            new_booking["work_end_hour"] = target_hours[1]
+
+        tmp_path: Optional[str] = None
+        try:
+            raw_config: Dict[str, Any] = {}
+            if target_path.is_file():
+                with open(target_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        raw_config = loaded
+            raw_config["salon"] = new_salon
+            if target_hours is not None:
+                existing_booking = raw_config.get("booking")
+                merged_booking = dict(existing_booking) if isinstance(existing_booking, dict) else {}
+                merged_booking.update(new_booking)
+                raw_config["booking"] = merged_booking
+
+            if target_path.parent:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(dir=target_path.parent, prefix=".config_", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(raw_config, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, target_path)
+            tmp_path = None
+            settings.salon.clear()
+            settings.salon.update(new_salon)
+            if target_hours is not None:
+                settings.booking.clear()
+                settings.booking.update(new_booking)
+            logger.info("Salon settings updated and persisted to config.json")
+        except Exception as e:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            logger.error(f"Failed to persist salon settings to config.json: {e}")
+            raise
+        return dict(settings.salon)

@@ -123,6 +123,8 @@ class SalonSettingsUpdateRequest(BaseModel):
     timeout_today_minutes: Optional[int] = Field(None, ge=1, le=1440)
     timeout_future_minutes: Optional[int] = Field(None, ge=1, le=1440)
     auto_assign_on_timeout: Optional[bool] = None
+    work_start_hour: Optional[int] = Field(None, ge=0, le=23)
+    work_end_hour: Optional[int] = Field(None, ge=1, le=23)
 
     @field_validator("name", "address", "phone", "working_hours", "timezone", mode="before")
     @classmethod
@@ -393,8 +395,10 @@ class AdminMasterDeleteResponse(BaseModel):
 
 class AdminSalonGetResponse(BaseModel):
     salon: Dict[str, Any]
+    booking_rules: Dict[str, Any]
 
 
 class AdminSalonUpdateResponse(BaseModel):
     success: bool
     salon: Dict[str, Any]
+    booking_rules: Dict[str, Any]
