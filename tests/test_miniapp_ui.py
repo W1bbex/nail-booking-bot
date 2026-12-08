@@ -617,3 +617,52 @@ console.log(JSON.stringify({ html: elementsById.adminBookingsList.innerHTML }));
     assert "adminConfirmBooking(102" in html
     assert "adminCancelBooking(102" in html
 
+
+def test_miniapp_admin_analytics_computes_occupancy_by_booking_duration():
+    preamble = """
+const elementsById = {
+  adminMasterStatsList: { innerHTML: "" },
+  analyticsRevenue: { textContent: "" },
+  analyticsAvgCheck: { textContent: "" },
+  analyticsCompleted: { textContent: "" },
+  analyticsOccupancy: { textContent: "" },
+};
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "", hash: "" },
+  addEventListener() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) { return elementsById[id] || null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+app.state.masters = [{ id: 1, full_name: "Анна", is_active: true }];
+app.state.salonInfo = { booking_rules: { work_start_hour: 10, work_end_hour: 12 } };
+
+app.state.admin.scheduleRaw = {
+  stats: { completed: 1, confirmed: 0, revenue: 3000, avg_check: 3000 },
+  bookings: [
+    { id: 1, master_id: 1, status: "completed", start_time: "10:00", end_time: "12:00", service_price: 3000 },
+  ],
+};
+app.renderAdminAnalytics();
+const fullTwoHourDay = elementsById.analyticsOccupancy.textContent;
+
+app.state.admin.scheduleRaw = {
+  stats: { completed: 2, confirmed: 0, revenue: 2000, avg_check: 1000 },
+  bookings: [
+    { id: 2, master_id: 1, status: "completed", start_time: "10:00", end_time: "10:30", service_price: 1000 },
+    { id: 3, master_id: 1, status: "completed", start_time: "11:00", end_time: "11:30", service_price: 1000 },
+  ],
+};
+app.renderAdminAnalytics();
+const twoShortVisits = elementsById.analyticsOccupancy.textContent;
+
+console.log(JSON.stringify({ fullTwoHourDay, twoShortVisits }));
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("admin_analytics.js",))
+    assert payload["fullTwoHourDay"] == "100%"
+    assert payload["twoShortVisits"] == "50%"

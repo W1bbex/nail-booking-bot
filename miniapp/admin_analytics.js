@@ -2,6 +2,31 @@
  * Nail Atelier — Telegram Mini App Admin Analytics Module
  */
 (function () {
+  function parseTimeMinutes(value) {
+    if (typeof value !== "string") return null;
+    const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim());
+    if (!match) return null;
+    const hours = Number(match[1]);
+    const mins = Number(match[2]);
+    if (!Number.isInteger(hours) || !Number.isInteger(mins) || hours < 0 || hours > 23 || mins < 0 || mins > 59) {
+      return null;
+    }
+    return hours * 60 + mins;
+  }
+
+  function getBookingDurationMinutes(booking) {
+    const startMins = parseTimeMinutes(booking?.start_time);
+    const endMins = parseTimeMinutes(booking?.end_time);
+    if (startMins !== null && endMins !== null && endMins > startMins) {
+      return endMins - startMins;
+    }
+    const explicit = Number(booking?.service_duration);
+    if (Number.isFinite(explicit) && explicit > 0) {
+      return explicit;
+    }
+    return 60;
+  }
+
   const AdminAnalyticsModule = {
     renderAdminAnalytics() {
       const raw = this.state.admin.scheduleRaw;
@@ -26,10 +51,17 @@
       const workEnd = Number.isFinite(Number(rules.work_end_hour)) ? Number(rules.work_end_hour) : 21;
       const slotsPerMaster = Math.max(1, workEnd - workStart);
       const masterCount = this.state.masters?.length || 0;
-      const totalPossibleSlots = masterCount * slotsPerMaster;
-      const activeBookings = comp + conf;
-      const occupancy = totalPossibleSlots > 0
-        ? Math.min(100, Math.round((activeBookings / totalPossibleSlots) * 100))
+      const totalPossibleMinutes = masterCount * slotsPerMaster * 60;
+      const occupiedMinutes = Array.isArray(raw.bookings)
+        ? raw.bookings.reduce((sum, b) => {
+            if (b && ["confirmed", "completed"].includes(b.status)) {
+              return sum + getBookingDurationMinutes(b);
+            }
+            return sum;
+          }, 0)
+        : (comp + conf) * 60;
+      const occupancy = totalPossibleMinutes > 0
+        ? Math.min(100, Math.round((occupiedMinutes / totalPossibleMinutes) * 100))
         : 0;
       if (occEl) occEl.textContent = `${occupancy}%`;
 
