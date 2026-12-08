@@ -44,12 +44,9 @@ def _parse_declined_ids(booking: Booking, exclude_ids: Optional[List[int]] = Non
 
 
 def _init_delivery_tracking(
-    skip_chats: Optional[Set[int]],
     skip_keys: Optional[Set[Any]],
 ) -> Tuple[Set[Any], Set[str]]:
-    effective_skip: Set[Any] = set(skip_chats or ())
-    if skip_keys:
-        effective_skip |= skip_keys
+    effective_skip: Set[Any] = set(skip_keys or ())
     handled_keys: Set[str] = {k for k in effective_skip if isinstance(k, str)}
     return effective_skip, handled_keys
 
@@ -138,7 +135,6 @@ async def _run_outbox_notification(
     deliver: Callable[[_DeliveryContext], Awaitable[None]],
     *,
     outbox_id: Optional[int],
-    skip_chats: Optional[Set[int]],
     skip_keys: Optional[Set[Any]],
     already_claimed: bool,
     claimed_lease: Optional[datetime] = None,
@@ -152,7 +148,7 @@ async def _run_outbox_notification(
         claimed, effective_lease = await claim_outbox_lease_if_needed(session, outbox_id, False)
         if not claimed:
             return
-    effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
+    effective_skip, handled_keys = _init_delivery_tracking(skip_keys)
     ctx = _DeliveryContext(
         session=session,
         bot=bot,
@@ -193,7 +189,6 @@ async def notify_booking_created(
     client_telegram_id: Optional[int] = None,
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
     _claimed_lease: Optional[datetime] = None,
@@ -235,7 +230,6 @@ async def notify_booking_created(
         "booking_created",
         _deliver,
         outbox_id=outbox_id,
-        skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
         claimed_lease=_claimed_lease,
@@ -250,7 +244,6 @@ async def notify_booking_confirmed(
     *,
     sync_cards: bool = True,
     outbox_id: Optional[int] = None,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
     _claimed_lease: Optional[datetime] = None,
@@ -269,7 +262,6 @@ async def notify_booking_confirmed(
         "booking_confirmed",
         _deliver,
         outbox_id=outbox_id,
-        skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
         claimed_lease=_claimed_lease,
@@ -287,7 +279,6 @@ async def notify_booking_cancelled(
     alert_client: bool = True,
     sync_cards: bool = True,
     outbox_id: Optional[int] = None,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
     _claimed_lease: Optional[datetime] = None,
@@ -310,7 +301,6 @@ async def notify_booking_cancelled(
         "booking_cancelled",
         _deliver,
         outbox_id=outbox_id,
-        skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
         claimed_lease=_claimed_lease,
@@ -326,7 +316,6 @@ async def notify_manual_booking_created(
     actor_admin_id: Optional[int] = None,
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
     _claimed_lease: Optional[datetime] = None,
@@ -347,7 +336,6 @@ async def notify_manual_booking_created(
         "manual_booking_created",
         _deliver,
         outbox_id=outbox_id,
-        skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
         claimed_lease=_claimed_lease,
@@ -363,7 +351,6 @@ async def notify_booking_reassigned(
     sync_cards: bool = True,
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
     _claimed_lease: Optional[datetime] = None,
@@ -383,7 +370,6 @@ async def notify_booking_reassigned(
         "booking_reassigned",
         _deliver,
         outbox_id=outbox_id,
-        skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
         claimed_lease=_claimed_lease,
@@ -398,7 +384,6 @@ async def notify_booking_completed(
     *,
     sync_cards: bool = True,
     outbox_id: Optional[int] = None,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
     _claimed_lease: Optional[datetime] = None,
@@ -416,7 +401,6 @@ async def notify_booking_completed(
         "booking_completed",
         _deliver,
         outbox_id=outbox_id,
-        skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
         claimed_lease=_claimed_lease,
@@ -433,7 +417,6 @@ async def notify_client_accepted_any_master(
     sync_cards: bool = True,
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
     _claimed_lease: Optional[datetime] = None,
@@ -455,7 +438,6 @@ async def notify_client_accepted_any_master(
         "client_accepted_any_master",
         _deliver,
         outbox_id=outbox_id,
-        skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
         claimed_lease=_claimed_lease,
@@ -472,7 +454,6 @@ async def notify_master_claimed(
     sync_cards: bool = True,
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
     _claimed_lease: Optional[datetime] = None,
@@ -497,7 +478,6 @@ async def notify_master_claimed(
         "booking_claimed",
         _deliver,
         outbox_id=outbox_id,
-        skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
         claimed_lease=_claimed_lease,
@@ -515,7 +495,6 @@ async def notify_master_declined(
     sync_cards: bool = True,
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
     _claimed_lease: Optional[datetime] = None,
@@ -558,7 +537,6 @@ async def notify_master_declined(
         "booking_declined",
         _deliver,
         outbox_id=outbox_id,
-        skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
         claimed_lease=_claimed_lease,
@@ -576,7 +554,6 @@ async def notify_booking_awaiting_broadcast(
     sync_cards: bool = True,
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
     _claimed_lease: Optional[datetime] = None,
@@ -600,7 +577,6 @@ async def notify_booking_awaiting_broadcast(
         "booking_awaiting_broadcast",
         _deliver,
         outbox_id=outbox_id,
-        skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
         claimed_lease=_claimed_lease,
@@ -620,7 +596,6 @@ async def notify_booking_auto_assigned(
     sync_cards: bool = True,
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
     _claimed_lease: Optional[datetime] = None,
@@ -659,7 +634,6 @@ async def notify_booking_auto_assigned(
         "booking_auto_assigned",
         _deliver,
         outbox_id=outbox_id,
-        skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
         claimed_lease=_claimed_lease,
@@ -676,7 +650,6 @@ async def notify_booking_expired_cancelled(
     sync_cards: bool = True,
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
     _claimed_lease: Optional[datetime] = None,
@@ -705,7 +678,6 @@ async def notify_booking_expired_cancelled(
         "booking_expired_cancelled",
         _deliver,
         outbox_id=outbox_id,
-        skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
         claimed_lease=_claimed_lease,
@@ -730,7 +702,7 @@ async def dispatch_expired_booking_notifications(
         if not b:
             continue
 
-        if action_type in ("awaiting_broadcast", "booking_awaiting_broadcast"):
+        if action_type == "booking_awaiting_broadcast":
             await notify_booking_awaiting_broadcast(
                 session,
                 bot,
@@ -739,16 +711,17 @@ async def dispatch_expired_booking_notifications(
                 exclude_ids=payload.get("exclude_ids"),
                 outbox_id=outbox_id,
             )
-        elif action_type in ("auto_assigned", "booking_auto_assigned"):
+        elif action_type == "booking_auto_assigned":
             await notify_booking_auto_assigned(
                 session,
                 bot,
                 b,
                 best_master=payload.get("best_master"),
+                master_name=payload.get("master_name"),
                 client_telegram_id=payload.get("client_telegram_id"),
                 outbox_id=outbox_id,
             )
-        elif action_type in ("unassigned_alert", "booking_expired_cancelled"):
+        elif action_type == "booking_expired_cancelled":
             await notify_booking_expired_cancelled(
                 session,
                 bot,

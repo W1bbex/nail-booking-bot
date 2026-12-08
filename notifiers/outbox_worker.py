@@ -109,8 +109,6 @@ async def process_notification_outbox(
 
         skip_keys: Set[Any] = {
             str(x) for x in payload.get("handled_keys", []) if isinstance(x, str)
-        } | {
-            int(x) for x in payload.get("handled_chats", []) if isinstance(x, int)
         }
 
         if entry.event_type == "booking_created":

@@ -144,7 +144,6 @@ async def sync_outbox_delivery(
     errors: List[str],
     *,
     outbox_id: Optional[int] = None,
-    handled_chats: Optional[Set[int]] = None,
     handled_keys: Optional[Set[str]] = None,
     permanent_errors: Optional[List[str]] = None,
     retry_after: Optional[int] = None,
@@ -181,19 +180,15 @@ async def sync_outbox_delivery(
         if row.status != "processing" or cur_lease != exp_lease:
             return False
 
-    if handled_keys or handled_chats:
+    if handled_keys:
         try:
             payload = json.loads(row.payload_json or "{}")
             if not isinstance(payload, dict):
                 payload = {}
         except ValueError:
             payload = {}
-        if handled_keys:
-            prev_keys = {str(x) for x in payload.get("handled_keys", []) if isinstance(x, str)}
-            payload["handled_keys"] = sorted(prev_keys | handled_keys)
-        if handled_chats:
-            prev = {int(x) for x in payload.get("handled_chats", []) if isinstance(x, int)}
-            payload["handled_chats"] = sorted(prev | handled_chats)
+        prev_keys = {str(x) for x in payload.get("handled_keys", []) if isinstance(x, str)}
+        payload["handled_keys"] = sorted(prev_keys | handled_keys)
         row.payload_json = json.dumps(payload, ensure_ascii=False)
 
     now = utc_now()

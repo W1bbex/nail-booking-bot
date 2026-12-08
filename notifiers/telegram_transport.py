@@ -186,18 +186,14 @@ async def notify_admins(
     positional: bool = False,
     log_level: int = logging.WARNING,
     dedup_sent: bool = False,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
-    handled_chats: Optional[Set[int]] = None,
     handled_keys: Optional[Set[str]] = None,
     permanent_errors: Optional[List[str]] = None,
     retry_delays: Optional[List[int]] = None,
 ) -> List[str]:
     errors: List[str] = []
     sent_chats = await existing_card_chats(session, booking_id, record_kind) if dedup_sent else set()
-    effective_skip: Set[Any] = set(skip_chats or ())
-    if skip_keys:
-        effective_skip |= skip_keys
+    effective_skip: Set[Any] = set(skip_keys or ())
     for admin_id in settings.admin_telegram_ids:
         if exclude_telegram_id is not None and admin_id == exclude_telegram_id:
             continue
@@ -228,8 +224,6 @@ async def notify_admins(
                 )
             if handled_keys is not None:
                 handled_keys.add(delivery_key)
-            if handled_chats is not None:
-                handled_chats.add(admin_id)
             msg_id = getattr(sent_msg, "message_id", None)
             if session is not None and booking_id is not None and record_kind and isinstance(msg_id, int):
                 await record_booking_message(session, booking_id, admin_id, msg_id, record_kind)
@@ -238,8 +232,6 @@ async def notify_admins(
             if is_permanent_telegram_error(err):
                 if handled_keys is not None:
                     handled_keys.add(delivery_key)
-                if handled_chats is not None:
-                    handled_chats.add(admin_id)
                 if permanent_errors is not None:
                     permanent_errors.append(err_entry)
                 else:
@@ -264,9 +256,7 @@ async def notify_client_message(
     reply_markup: Any = None,
     positional: bool = False,
     log_level: int = logging.WARNING,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
-    handled_chats: Optional[Set[int]] = None,
     handled_keys: Optional[Set[str]] = None,
     permanent_errors: Optional[List[str]] = None,
     retry_delays: Optional[List[int]] = None,
@@ -277,9 +267,7 @@ async def notify_client_message(
     if not target_tg_id or target_tg_id <= 0:
         return []
     delivery_key = f"client:{target_tg_id}"
-    effective_skip: Set[Any] = set(skip_chats or ())
-    if skip_keys:
-        effective_skip |= skip_keys
+    effective_skip: Set[Any] = set(skip_keys or ())
     if is_delivery_handled(effective_skip, delivery_key, target_tg_id):
         return []
     try:
@@ -292,8 +280,6 @@ async def notify_client_message(
         )
         if handled_keys is not None:
             handled_keys.add(delivery_key)
-        if handled_chats is not None:
-            handled_chats.add(target_tg_id)
         return []
     except Exception as err:
         err_entry = f"client:{target_tg_id}:{err}"
@@ -305,8 +291,6 @@ async def notify_client_message(
         if is_permanent_telegram_error(err):
             if handled_keys is not None:
                 handled_keys.add(delivery_key)
-            if handled_chats is not None:
-                handled_chats.add(target_tg_id)
             if permanent_errors is not None:
                 permanent_errors.append(err_entry)
                 return []
@@ -323,9 +307,7 @@ async def broadcast_to_free_masters(
     free_masters: Optional[List[Any]] = None,
     log_level: int = logging.WARNING,
     dedup_sent: bool = False,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
-    handled_chats: Optional[Set[int]] = None,
     handled_keys: Optional[Set[str]] = None,
     permanent_errors: Optional[List[str]] = None,
     retry_delays: Optional[List[int]] = None,
@@ -342,9 +324,7 @@ async def broadcast_to_free_masters(
             exclude_booking_id=booking.id,
         )
     sent_chats = await existing_card_chats(session, booking.id, "master_claim") if dedup_sent else set()
-    effective_skip: Set[Any] = set(skip_chats or ())
-    if skip_keys:
-        effective_skip |= skip_keys
+    effective_skip: Set[Any] = set(skip_keys or ())
     claim_text = master_order_broadcast_card(booking)
     claim_kb = master_claim_keyboard(booking.id)
     for fm in masters:
@@ -362,8 +342,6 @@ async def broadcast_to_free_masters(
             )
             if handled_keys is not None:
                 handled_keys.add(delivery_key)
-            if handled_chats is not None:
-                handled_chats.add(fm.telegram_id)
             msg_id = getattr(sent_msg, "message_id", None)
             if isinstance(msg_id, int):
                 await record_booking_message(session, booking.id, fm.telegram_id, msg_id, "master_claim")
@@ -372,8 +350,6 @@ async def broadcast_to_free_masters(
             if is_permanent_telegram_error(err):
                 if handled_keys is not None:
                     handled_keys.add(delivery_key)
-                if handled_chats is not None:
-                    handled_chats.add(fm.telegram_id)
                 if permanent_errors is not None:
                     permanent_errors.append(err_entry)
                 else:
@@ -397,9 +373,7 @@ async def notify_assigned_master(
     is_auto: bool = False,
     record_card: bool = True,
     dedup_sent: bool = False,
-    skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
-    handled_chats: Optional[Set[int]] = None,
     handled_keys: Optional[Set[str]] = None,
     permanent_errors: Optional[List[str]] = None,
     retry_delays: Optional[List[int]] = None,
@@ -408,9 +382,7 @@ async def notify_assigned_master(
     if not booking.master or not booking.master.telegram_id:
         return []
     delivery_key = f"master_card:{booking.master.telegram_id}"
-    effective_skip: Set[Any] = set(skip_chats or ())
-    if skip_keys:
-        effective_skip |= skip_keys
+    effective_skip: Set[Any] = set(skip_keys or ())
     if is_delivery_handled(effective_skip, delivery_key, booking.master.telegram_id):
         return []
     if dedup_sent:
@@ -426,8 +398,6 @@ async def notify_assigned_master(
         )
         if handled_keys is not None:
             handled_keys.add(delivery_key)
-        if handled_chats is not None:
-            handled_chats.add(booking.master.telegram_id)
         msg_id = getattr(sent_msg, "message_id", None)
         if record_card and isinstance(msg_id, int):
             await record_booking_message(
@@ -448,8 +418,6 @@ async def notify_assigned_master(
         if is_permanent_telegram_error(err):
             if handled_keys is not None:
                 handled_keys.add(delivery_key)
-            if handled_chats is not None:
-                handled_chats.add(booking.master.telegram_id)
             if permanent_errors is not None:
                 permanent_errors.append(err_entry)
                 return []
