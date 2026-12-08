@@ -25,7 +25,7 @@ def panel(title: str, lines=()) -> None:
 
 def field(label: str, default: str = "") -> str:
     prompt = f"  {label}" + (f" [{default}]" if default else "") + ": "
-    if os.name != "nt" or not sys.stdin.isatty() or not sys.stdout.isatty():
+    if sys.platform != "win32" or not sys.stdin.isatty() or not sys.stdout.isatty():
         value = input(prompt).strip()
         if value == "\x1b":
             raise KeyboardInterrupt
@@ -34,7 +34,7 @@ def field(label: str, default: str = "") -> str:
 
     from setup_wizard import clipboard_text
     print(prompt, end="", flush=True)
-    chars = []
+    chars: list[str] = []
     length = 0
     while True:
         key = msvcrt.getwch()

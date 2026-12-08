@@ -84,7 +84,7 @@ def services_dashboard(services: List[Service]) -> str:
     ]
 
     # Group by category
-    categories = {}
+    categories: dict[str, list[Service]] = {}
     for s in services:
         categories.setdefault(s.category, []).append(s)
 

@@ -22,6 +22,8 @@ def show_error(message: str) -> None:
 
 def clipboard_text() -> str | None:
     """Read Unicode text only on an explicit Ctrl+V, without displaying it."""
+    if sys.platform != "win32":
+        return None
     import ctypes
     from ctypes import wintypes
 
@@ -78,13 +80,13 @@ def token_display(token: str, width: int) -> tuple[str, bool]:
 
 
 def read_token() -> str | None:
-    if os.name != "nt" or not sys.stdin.isatty():
+    if sys.platform != "win32" or not sys.stdin.isatty():
         return getpass.getpass("\n  Вставьте токен: ").strip()
 
     import msvcrt
 
     print()
-    chars = []
+    chars: list[str] = []
     from launcher import enable_color
     colored = enable_color()
     previous_width = 0
@@ -242,6 +244,7 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
             return False
         clear()
         panel("Владелец", (bot_label, "Esc / Ctrl+C — назад"))
+        admin: int | None = None
         if method == "2":
             while True:
                 value = field("Telegram ID")

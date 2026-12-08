@@ -1,5 +1,6 @@
 import html
 from datetime import date, time
+from decimal import Decimal
 from typing import Optional
 
 from ui.icons import STATUS_BADGES
@@ -11,7 +12,7 @@ def escape(text: Optional[str]) -> str:
     return html.escape(str(text), quote=False)
 
 
-def format_money(amount: float) -> str:
+def format_money(amount: float | Decimal | int) -> str:
     return f"{int(amount):,} ₽".replace(",", " ")
 
 

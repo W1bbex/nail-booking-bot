@@ -1,5 +1,6 @@
 """Validate a bot and identify its owner during interactive setup."""
 import json
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -68,16 +69,17 @@ def identify_owner(token: str, username: str, *, timeout: float = 180, expected_
     deadline = time.monotonic() + timeout
     offset = None
     while time.monotonic() < deadline:
-        try:
-            import msvcrt
-            if msvcrt.kbhit():
-                key = msvcrt.getwch()
-                if key == "\x1b":
-                    return None
-                if key in ("\x00", "\xe0"):
-                    msvcrt.getwch()
-        except ImportError:
-            pass
+        if sys.platform == "win32":
+            try:
+                import msvcrt
+                if msvcrt.kbhit():
+                    key = msvcrt.getwch()
+                    if key == "\x1b":
+                        return None
+                    if key in ("\x00", "\xe0"):
+                        msvcrt.getwch()
+            except ImportError:
+                pass
         params = {"timeout": 2, "allowed_updates": '["message"]'}
         if offset is not None:
             params["offset"] = offset

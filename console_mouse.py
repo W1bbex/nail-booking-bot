@@ -1,6 +1,8 @@
 """Mouse and keyboard input for a Windows console menu."""
 import ctypes
+import sys
 from ctypes import wintypes
+from typing import Any
 
 
 class Coord(ctypes.Structure):
@@ -50,7 +52,14 @@ def menu_hit(x: int, y: int, origin_x: int, origin_y: int, count: int) -> int | 
 
 
 class ConsoleInput:
+    kernel: Any
+    input: Any
+    output: Any
+    mode: wintypes.DWORD
+
     def __enter__(self):
+        if sys.platform != "win32":
+            raise OSError("Windows console input is supported on win32 only")
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         self.kernel.GetStdHandle.restype = wintypes.HANDLE
         self.kernel.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
@@ -67,20 +76,27 @@ class ConsoleInput:
         return self
 
     def enable_mouse(self):
+        if sys.platform != "win32":
+            raise OSError("Windows console input is supported on win32 only")
         mode = (self.mode.value | 0x0080 | 0x0010) & ~(0x0040 | 0x0200)
         if not self.kernel.SetConsoleMode(self.input, mode):
             raise OSError(ctypes.get_last_error(), "Cannot enable console mouse input")
 
     def __exit__(self, *_args):
-        self.kernel.SetConsoleMode(self.input, self.mode.value)
+        if sys.platform == "win32":
+            self.kernel.SetConsoleMode(self.input, self.mode.value)
 
     def cursor(self) -> tuple[int, int]:
+        if sys.platform != "win32":
+            raise OSError("Windows console input is supported on win32 only")
         info = ScreenInfo()
         if not self.kernel.GetConsoleScreenBufferInfo(self.output, ctypes.byref(info)):
             raise OSError(ctypes.get_last_error(), "Cannot read console cursor position")
         return info.cursor.x, info.cursor.y
 
     def read(self) -> InputRecord:
+        if sys.platform != "win32":
+            raise OSError("Windows console input is supported on win32 only")
         record, count = InputRecord(), wintypes.DWORD()
         if not self.kernel.ReadConsoleInputW(self.input, ctypes.byref(record), 1, ctypes.byref(count)):
             raise OSError(ctypes.get_last_error(), "Cannot read console input")

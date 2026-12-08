@@ -134,10 +134,13 @@ class Settings:
             if not isinstance(raw_config, dict):
                 raise ValueError("Корневой элемент конфигурации должен быть JSON-объектом")
 
-            self.salon: Dict[str, Any] = raw_config.get("salon") if isinstance(raw_config.get("salon"), dict) else {}
+            raw_salon = raw_config.get("salon")
+            self.salon: Dict[str, Any] = raw_salon if isinstance(raw_salon, dict) else {}
             get_salon_timezone(self.salon.get("timezone") or "Europe/Moscow")
-            self.server: Dict[str, Any] = raw_config.get("server") if isinstance(raw_config.get("server"), dict) else {}
-            self.booking: Dict[str, Any] = raw_config.get("booking") if isinstance(raw_config.get("booking"), dict) else {}
+            raw_server = raw_config.get("server")
+            self.server: Dict[str, Any] = raw_server if isinstance(raw_server, dict) else {}
+            raw_booking = raw_config.get("booking")
+            self.booking: Dict[str, Any] = raw_booking if isinstance(raw_booking, dict) else {}
 
             raw_admin_ids = raw_config.get("admin_telegram_ids", [])
             if not isinstance(raw_admin_ids, list):
@@ -150,8 +153,10 @@ class Settings:
                     logger.warning(f"Ignoring invalid admin telegram ID: {item}")
             self.admin_telegram_ids: List[int] = parsed_admins
 
-            self.initial_masters: List[Dict[str, Any]] = raw_config.get("initial_masters") if isinstance(raw_config.get("initial_masters"), list) else []
-            self.initial_services: List[Dict[str, Any]] = raw_config.get("initial_services") if isinstance(raw_config.get("initial_services"), list) else []
+            raw_masters = raw_config.get("initial_masters")
+            self.initial_masters: List[Dict[str, Any]] = raw_masters if isinstance(raw_masters, list) else []
+            raw_services = raw_config.get("initial_services")
+            self.initial_services: List[Dict[str, Any]] = raw_services if isinstance(raw_services, list) else []
 
             # Server convenience
             raw_host = self.server.get("host")

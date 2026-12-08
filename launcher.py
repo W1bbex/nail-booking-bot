@@ -24,7 +24,7 @@ if hasattr(sys.stderr, "reconfigure"):
 def enable_color() -> bool:
     if not sys.stdout.isatty() or os.environ.get("NO_COLOR") is not None:
         return False
-    if os.name != "nt":
+    if sys.platform != "win32":
         return True
     import ctypes
     from ctypes import wintypes
@@ -69,7 +69,7 @@ def show_menu(selected: int = 0, interactive: bool = False) -> None:
 
 
 def choose_action() -> str:
-    if os.name != "nt" or not sys.stdin.isatty() or not sys.stdout.isatty():
+    if sys.platform != "win32" or not sys.stdin.isatty() or not sys.stdout.isatty():
         show_menu()
         return input("  Ваш выбор: ").strip()
     from console_mouse import ConsoleInput, menu_hit
@@ -135,7 +135,10 @@ def _stop_process(process: subprocess.Popen) -> None:
     if process.poll() is not None:
         return
     try:
-        process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
+        if sys.platform == "win32":
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            process.send_signal(signal.SIGTERM)
         process.wait(timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         try:
@@ -178,9 +181,12 @@ def preview() -> None:
     env.pop("NAIL_CONFIG_PATH", None)
     print("\n  Открываем пример. Подождите несколько секунд.\n"
           "  Чтобы закончить просмотр, вернитесь сюда и нажмите Enter.\n")
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
     process = subprocess.Popen(
         [sys.executable, "-u", str(ROOT / "bot.py")], cwd=ROOT, env=env,
-        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+        creationflags=creationflags,
     )
 
     def open_when_ready() -> None:
@@ -247,10 +253,13 @@ def main() -> None:
                     panel("Бот пока не подключён", ("Выберите «Подключить своего бота» в главном меню.",))
                 else:
                     print("  Бот запускается. Ctrl+C — остановить и вернуться.")
+                    creationflags = 0
+                    if sys.platform == "win32":
+                        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
                     process = subprocess.Popen(
                         [sys.executable, "-u", str(ROOT / "bot.py")],
                         cwd=ROOT,
-                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+                        creationflags=creationflags,
                     )
                     try:
                         process.wait()

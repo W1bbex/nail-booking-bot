@@ -3,7 +3,7 @@ import hmac
 import json
 import sqlite3
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 from urllib.parse import parse_qsl
 
 from fastapi import Depends, Header, HTTPException, Request, status
@@ -86,7 +86,7 @@ def validate_telegram_init_data(init_data: str, bot_token: str) -> Dict[str, Any
 
 
 async def get_current_user(
-    request: Request = None,
+    request: Request = cast(Request, None),
     x_telegram_init_data: Optional[str] = Header(None, alias="X-Telegram-Init-Data"),
     x_dev_user_id: Optional[str] = Header(None, alias="X-Dev-User-Id"),
     x_forwarded_for: Optional[str] = Header(None, alias="X-Forwarded-For"),

@@ -50,17 +50,20 @@ class SingleInstanceLock:
             return True
 
         current_pid = os.getpid()
-        fd: Optional[int] = None
+        fd_opened: Optional[int] = None
         try:
             self.lock_path.parent.mkdir(parents=True, exist_ok=True)
             for attempt in range(3):
                 try:
-                    fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                    fd_opened = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
                     break
                 except PermissionError:
                     if attempt == 2:
                         raise
                     time.sleep(0.05)
+            if fd_opened is None:
+                return False
+            fd: int = fd_opened
             try:
                 _try_lock_fd(fd)
             except OSError:
@@ -90,10 +93,10 @@ class SingleInstanceLock:
             return True
         except Exception as e:
             logger.error(f"Failed to create lock file {self.lock_path}: {e}")
-            if fd is not None:
-                _unlock_fd(fd)
+            if fd_opened is not None:
+                _unlock_fd(fd_opened)
                 try:
-                    os.close(fd)
+                    os.close(fd_opened)
                 except OSError:
                     pass
             return False
