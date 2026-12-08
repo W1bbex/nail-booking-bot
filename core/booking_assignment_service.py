@@ -96,7 +96,7 @@ async def claim_booking_by_master(
             )
         ).scalar_one_or_none()
         if not booking:
-            return MasterActionResult(ok=False, message="Запись не найдена")
+            return MasterActionResult(ok=False, message="Запись не найдена", stale_card=True)
 
         if booking.status == "confirmed":
             if booking.master_id == master.id:
@@ -111,6 +111,7 @@ async def claim_booking_by_master(
                 ok=False,
                 message=f"Заказ уже принят мастером {other_name}",
                 booking=booking,
+                stale_card=True,
             )
 
         if booking.status != "pending":
@@ -118,6 +119,7 @@ async def claim_booking_by_master(
                 ok=False,
                 message=f"Невозможно принять заказ в статусе '{booking.status}'",
                 booking=booking,
+                stale_card=True,
             )
 
         if not booking.is_any_master and booking.master_id != master.id:
@@ -125,6 +127,7 @@ async def claim_booking_by_master(
                 ok=False,
                 message="Заказ оформлен к конкретному мастеру",
                 booking=booking,
+                stale_card=True,
             )
 
         if master.id in _parse_declined_master_ids(booking.declined_master_ids):
@@ -132,6 +135,7 @@ async def claim_booking_by_master(
                 ok=False,
                 message="Вы ранее отказались от этой заявки",
                 booking=booking,
+                stale_card=True,
             )
 
         conflict, blocked = await _find_master_slot_conflict(session, master.id, booking)
@@ -333,18 +337,27 @@ async def decline_booking_by_master(
             )
         ).scalar_one_or_none()
         if not booking:
-            return MasterActionResult(ok=False, message="Запись не найдена")
+            return MasterActionResult(ok=False, message="Запись не найдена", stale_card=True)
 
         if booking.status not in ("pending", "confirmed"):
             return MasterActionResult(
                 ok=False,
                 message=f"Нельзя отклонить заказ в статусе '{booking.status}'",
                 booking=booking,
+                stale_card=True,
             )
 
         master_name = master.full_name
         if booking.master_id != master.id:
             if booking.is_any_master:
+                if booking.status == "confirmed":
+                    other_name = booking.master.full_name if booking.master else "другим мастером"
+                    return MasterActionResult(
+                        ok=False,
+                        message=f"Заказ уже принят мастером {other_name}",
+                        booking=booking,
+                        stale_card=True,
+                    )
                 return await _decline_broadcast_master(
                     session, booking, master.id, master_name, enqueue_outbox
                 )
@@ -352,6 +365,7 @@ async def decline_booking_by_master(
                 ok=False,
                 message="Вы не являетесь назначенным мастером этой записи",
                 booking=booking,
+                stale_card=True,
             )
 
         cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
@@ -399,6 +413,13 @@ async def client_accept_any_master(
             return MasterActionResult(
                 ok=False,
                 message=f"Нельзя перевести запись в поиск мастера из статуса '{booking.status}'",
+                booking=booking,
+            )
+
+        if datetime.combine(booking.booking_date, booking.start_time) <= get_salon_now():
+            return MasterActionResult(
+                ok=False,
+                message="Время визита уже наступило или прошло. Пожалуйста, оформите новую запись.",
                 booking=booking,
             )
 

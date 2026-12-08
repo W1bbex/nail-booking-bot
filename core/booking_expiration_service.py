@@ -69,7 +69,6 @@ async def _process_expired_awaiting_booking(
                         {
                             "booking_id": booking.id,
                             "outbox_id": outbox_entry.id,
-                            "other_free": list(other_free),
                             "exclude_ids": cur_declined,
                         },
                     ),
@@ -167,7 +166,7 @@ async def _process_expired_pending_booking(
                         {
                             "booking_id": booking.id,
                             "outbox_id": outbox_entry.id,
-                            "best_master": best_master,
+                            "master_name": best_master.full_name,
                             "client_telegram_id": client_tg_id,
                         },
                     ),

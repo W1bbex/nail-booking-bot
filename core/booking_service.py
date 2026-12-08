@@ -47,6 +47,7 @@ class MasterActionResult:
     booking: Optional[Booking] = None
     outbox_id: Optional[int] = None
     changed: bool = False
+    stale_card: bool = False
 
 
 def _is_active_slot_integrity_error(exc: IntegrityError) -> bool:

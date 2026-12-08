@@ -111,7 +111,7 @@ async def test_watchdog_auto_assigns_expired_pending_booking(db_session: AsyncSe
             start_time=time(12, 0),
         )
     ).booking
-    booking.assignment_deadline = datetime.now() - timedelta(minutes=5)
+    booking.assignment_deadline = get_salon_now() - timedelta(minutes=5)
     await db_session.commit()
 
     processed = await process_expired_bookings(db_session, bot=None)
@@ -733,7 +733,7 @@ async def test_expired_pending_booking_cancels_when_no_masters_free(db_session, 
             start_time=time(16, 0),
         )
     ).booking
-    b_pending.assignment_deadline = datetime.now() - timedelta(minutes=15)
+    b_pending.assignment_deadline = get_salon_now() - timedelta(minutes=15)
     await db_session.commit()
 
     processed = await process_expired_bookings(db_session, bot=None)
@@ -755,3 +755,182 @@ async def test_bind_master_by_telegram_duplicate_protection(db_session):
     claimed = await bind_master_by_telegram(db_session, 777666555, "duplicate_user")
     assert claimed is not None
     assert claimed.telegram_id == 777666555
+
+
+@pytest.mark.asyncio
+async def test_decline_broadcast_rejects_already_confirmed_booking_without_mutating_declined_ids(
+    db_session,
+):
+    from core.booking_assignment_service import claim_booking_by_master, decline_booking_by_master
+    from core.models import NotificationOutbox
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Клиент Broadcast",
+            client_phone="+79991112233",
+            master_id=0,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(11, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+
+    claim_res = await claim_booking_by_master(db_session, booking.id, 301, enqueue_outbox=False)
+    assert claim_res.ok
+
+    late_decline = await decline_booking_by_master(db_session, booking.id, 302)
+    assert late_decline.ok is False
+    assert "уже принят" in late_decline.message.lower()
+
+    await db_session.refresh(booking)
+    assert booking.status == "confirmed"
+    assert booking.master_id == masters[0].id
+    assert booking.declined_master_ids in (None, "")
+
+    outbox_rows = (
+        await db_session.execute(
+            select(NotificationOutbox).where(
+                NotificationOutbox.booking_id == booking.id,
+                NotificationOutbox.event_type == "booking_declined",
+            )
+        )
+    ).scalars().all()
+    assert outbox_rows == []
+
+
+@pytest.mark.asyncio
+async def test_client_accept_any_master_rejects_past_visit(db_session):
+    from core.booking_assignment_service import client_accept_any_master
+
+    target_date = get_salon_now().date() + timedelta(days=2)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Опоздавший",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(12, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    booking.status = "awaiting_client_choice"
+    booking.booking_date = get_salon_now().date() - timedelta(days=1)
+    booking.start_time = time(10, 0)
+    booking.end_time = time(11, 0)
+    await db_session.commit()
+
+    res = await client_accept_any_master(db_session, booking.id, 999000101)
+    assert res.ok is False
+    assert "прошло" in res.message.lower() or "наступило" in res.message.lower()
+    await db_session.refresh(booking)
+    assert booking.status == "awaiting_client_choice"
+
+
+@pytest.mark.asyncio
+async def test_expired_booking_rollback_does_not_cause_missing_greenlet_on_notifications(
+    db_session, monkeypatch
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import event as sa_event
+    from sqlalchemy.exc import OperationalError
+
+    from core.booking_expiration_service import process_expired_bookings
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "auto_assign_on_timeout": True})
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=6)
+    b1 = (
+        await create_booking(
+            db_session, 999000101, "First Auto", "+79990001122",
+            0, 1, target_date, time(10, 0), outbox_event_type=None,
+        )
+    ).booking
+    b2 = (
+        await create_booking(
+            db_session, 999000101, "Second Fails", "+79990001123",
+            0, 1, target_date, time(13, 0), outbox_event_type=None,
+        )
+    ).booking
+    b1.assignment_deadline = get_salon_now() - timedelta(minutes=10)
+    b2.assignment_deadline = get_salon_now() - timedelta(minutes=10)
+    await db_session.commit()
+
+    def fail_second_booking_flush(session, _flush_context, _instances):
+        for obj in session.dirty:
+            if getattr(obj, "id", None) == b2.id and getattr(obj, "status", None) != "pending":
+                raise OperationalError("UPDATE bookings", {}, Exception("simulated lock on b2"))
+
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=410)),
+        edit_message_text=AsyncMock(),
+    )
+    sa_event.listen(db_session.sync_session, "before_flush", fail_second_booking_flush)
+    try:
+        processed = await process_expired_bookings(db_session, bot=bot)
+    finally:
+        sa_event.remove(db_session.sync_session, "before_flush", fail_second_booking_flush)
+
+    assert processed == 1
+    assert bot.send_message.await_count >= 2
+
+
+@pytest.mark.asyncio
+async def test_bind_master_by_telegram_handles_concurrent_user_creation(
+    db_session, monkeypatch
+):
+    from core.catalog_service import bind_master_by_telegram
+    from core.models import User
+
+    tg_id = 888777666
+    m = Master(
+        full_name="Мастер Гонка",
+        specialization="Маникюр",
+        experience_years=3,
+        telegram_username="race_master",
+        is_active=True,
+    )
+    peer_user = User(telegram_id=tg_id, full_name="Peer Created", role="client")
+    db_session.add_all([m, peer_user])
+    await db_session.commit()
+    db_session.expunge(peer_user)
+
+    orig_execute = db_session.execute
+    missed_once = {"done": False}
+
+    class _EmptyScalarResult:
+        def scalar_one_or_none(self):
+            return None
+
+    async def execute_with_stale_user_read(stmt, *args, **kwargs):
+        if not missed_once["done"] and "FROM users" in str(stmt):
+            missed_once["done"] = True
+            return _EmptyScalarResult()
+        return await orig_execute(stmt, *args, **kwargs)
+
+    monkeypatch.setattr(db_session, "execute", execute_with_stale_user_read)
+    bound = await bind_master_by_telegram(db_session, tg_id, "race_master")
+    assert bound is not None
+    assert bound.telegram_id == tg_id
+
+    user_row = (await db_session.execute(select(User).where(User.telegram_id == tg_id))).scalar_one()
+    assert user_row.role == "master"
