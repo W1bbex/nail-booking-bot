@@ -106,11 +106,24 @@
     },
 
     async loadAdminSchedule() {
+      if (!this.state.admin.date) {
+        this.state.admin.date = getLocalDateString();
+      }
+      if (this._adminScheduleAbort) {
+        this._adminScheduleAbort.abort();
+      }
+      this._adminScheduleAbort = new AbortController();
+      this._adminScheduleSeq = (this._adminScheduleSeq || 0) + 1;
+      const reqSeq = this._adminScheduleSeq;
+
       const listEl = document.getElementById("adminBookingsList");
       if (listEl) listEl.innerHTML = `<div class="slots-loading">Загружаем расписание...</div>`;
 
       try {
-        const data = await this.apiRequest(`/api/admin/schedule?date=${this.state.admin.date}`);
+        const data = await this.apiRequest(`/api/admin/schedule?date=${this.state.admin.date}`, {
+          signal: this._adminScheduleAbort.signal,
+        });
+        if (reqSeq !== this._adminScheduleSeq) return;
         this.state.admin.scheduleRaw = data;
 
         const stats = data.stats || {};
@@ -134,17 +147,17 @@
         if (pendingEl) pendingEl.textContent = stats.pending ?? 0;
 
         const masterSelect = document.getElementById("blockMasterSelect");
-        if (masterSelect && this.state.masters?.length) {
+        if (masterSelect && Array.isArray(this.state.masters)) {
           masterSelect.innerHTML =
             this.state.masters.map((m) => `<option value="${m.id}">${escapeHtml(m.full_name)}</option>`).join("") +
             `<option value="0">Все мастера студии</option>`;
         }
         const filterSelect = document.getElementById("adminMasterFilterSelect");
-        if (filterSelect && this.state.masters?.length) {
+        if (filterSelect && Array.isArray(this.state.masters)) {
           const prevFilter = filterSelect.value || this.state.admin.masterFilter || "all";
           filterSelect.innerHTML = `<option value="all">Все мастера</option>` +
             this.state.masters.map((m) => `<option value="${m.id}">${escapeHtml(m.full_name)}</option>`).join("");
-          const hasPrev = Array.from(filterSelect.options).some((opt) => opt.value === prevFilter);
+          const hasPrev = Array.from(filterSelect.options || []).some((opt) => opt.value === prevFilter);
           filterSelect.value = hasPrev ? prevFilter : "all";
           this.state.admin.masterFilter = filterSelect.value;
         }
@@ -176,6 +189,9 @@
           }
         }
       } catch (err) {
+        if (err?.name === "AbortError" || reqSeq !== this._adminScheduleSeq) {
+          return;
+        }
         console.error("Admin schedule load failed:", err);
         if (listEl) listEl.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${escapeHtml(err.message)}</div>`;
       }
@@ -279,7 +295,7 @@
           const cleanComment = escapeHtml(b.comment);
 
           const phoneLink = cleanPhone ? `<a href="tel:${cleanPhone}" class="btn-action contact">📞 Позвонить</a>` : "";
-          const tgLink = b.client_telegram_id ? `<a href="tg://user?id=${b.client_telegram_id}" class="btn-action contact" target="_blank">✈️ В Telegram</a>` : "";
+          const tgLink = Number(b.client_telegram_id) > 0 ? `<a href="tg://user?id=${b.client_telegram_id}" class="btn-action contact" target="_blank">✈️ В Telegram</a>` : "";
 
           return `
             <div class="admin-booking-card">

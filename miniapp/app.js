@@ -102,7 +102,7 @@ const app = {
 
     // Isolated admin panel state
     admin: {
-      date: getLocalDateString(),
+      date: null,
       subtab: "schedule",
       statusFilter: "all",
       masterFilter: "all",
@@ -193,10 +193,15 @@ const app = {
       // Telegram BackButton integration
       if (tg?.BackButton) {
         tg.BackButton.onClick(() => {
-          if (this.state.activeTab === "book" && this.state.client.currentStep > 1 && this.state.client.currentStep < 5) {
+          if (
+            this.state.activeTab === "book" &&
+            this.state.client.currentStep > 1 &&
+            this.state.client.currentStep < 5 &&
+            !this._isSubmittingBooking
+          ) {
             this.prevStep();
           } else {
-            tg.BackButton.hide();
+            this.syncBackButton?.();
           }
         });
       }
@@ -354,6 +359,10 @@ const app = {
     if (!this.state.admin.date) {
       this.state.admin.date = getLocalDateString();
     }
+    const adminDateInput = document.getElementById("adminDateInput");
+    if (adminDateInput && !adminDateInput.value) {
+      adminDateInput.value = this.state.admin.date;
+    }
     if (!salon.server?.dev_mode && !tg?.initData) {
       this.state.isDev = false;
       this.elements.devBanner?.classList.add("hidden");
@@ -456,11 +465,26 @@ const app = {
     }
   },
 
+  syncBackButton() {
+    if (!tg?.BackButton) return;
+    const shouldShow =
+      this.state.activeTab === "book" &&
+      this.state.client.currentStep > 1 &&
+      this.state.client.currentStep < 5 &&
+      !this._isSubmittingBooking;
+    if (shouldShow) {
+      tg.BackButton.show();
+    } else {
+      tg.BackButton.hide();
+    }
+  },
+
   async showTab(tabName) {
     if (tabName === "book" && this.state.client.currentStep === 5) {
       this.resetBookingFlow();
     }
     this.state.activeTab = tabName;
+    this.syncBackButton();
 
     document.querySelectorAll(".nav-item").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.tab === tabName);
@@ -474,6 +498,13 @@ const app = {
     if (tabName === "my_bookings") {
       await this.loadMyBookings();
     } else if (tabName === "admin") {
+      if (!this.state.admin.date) {
+        this.state.admin.date = getLocalDateString();
+      }
+      const adminDateInput = document.getElementById("adminDateInput");
+      if (adminDateInput && !adminDateInput.value) {
+        adminDateInput.value = this.state.admin.date;
+      }
       await this.loadAdminSchedule();
     }
     window.scrollTo({ top: 0, behavior: "smooth" });

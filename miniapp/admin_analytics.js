@@ -21,8 +21,12 @@
       if (avgEl) avgEl.textContent = `${avg.toLocaleString("ru-RU")} ₽`;
       if (compEl) compEl.textContent = comp;
 
+      const rules = this.state.salonInfo?.booking_rules || {};
+      const workStart = Number.isFinite(Number(rules.work_start_hour)) ? Number(rules.work_start_hour) : 10;
+      const workEnd = Number.isFinite(Number(rules.work_end_hour)) ? Number(rules.work_end_hour) : 21;
+      const slotsPerMaster = Math.max(1, workEnd - workStart);
       const masterCount = this.state.masters?.length || 0;
-      const totalPossibleSlots = masterCount * 11;
+      const totalPossibleSlots = masterCount * slotsPerMaster;
       const activeBookings = comp + conf;
       const occupancy = totalPossibleSlots > 0
         ? Math.min(100, Math.round((activeBookings / totalPossibleSlots) * 100))

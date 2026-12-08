@@ -152,7 +152,7 @@
           dateInput.value = this.state.admin.date || todayIso;
         }
         const masterSelect = document.getElementById("blockMasterSelect");
-        if (masterSelect && this.state.masters?.length) {
+        if (masterSelect && Array.isArray(this.state.masters)) {
           const prevVal = masterSelect.value;
           masterSelect.innerHTML =
             this.state.masters.map((m) => `<option value="${m.id}">${escapeHtml(m.full_name)}</option>`).join("") +

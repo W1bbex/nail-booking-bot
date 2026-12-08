@@ -20,9 +20,10 @@
         listEl.innerHTML = masters
           .map((m) => {
             const isActive = m.is_active;
+            const rawName = (m.full_name || "").trim();
             const cleanName = escapeHtml(m.full_name);
             const cleanSpec = escapeHtml(m.specialization || "Мастер ногтевого сервиса");
-            const initial = (cleanName ? cleanName[0] : "М").toUpperCase();
+            const initial = escapeHtml((rawName ? rawName[0] : "М").toUpperCase());
             const tgBadge = m.telegram_username
               ? `<span style="color:var(--accent-gold); margin-left:6px;">@${escapeHtml(m.telegram_username)}</span>`
               : "";

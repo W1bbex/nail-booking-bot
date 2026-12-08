@@ -268,9 +268,16 @@
         return;
       }
 
+      if (this._isSubmittingBooking) return;
       const submitBtn = document.getElementById("submitBtn");
-      submitBtn.disabled = true;
-      submitBtn.textContent = "Бронируем время...";
+      const backBtn = document.getElementById("stepConfirmBackBtn");
+      this._isSubmittingBooking = true;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Бронируем время...";
+      }
+      if (backBtn) backBtn.disabled = true;
+      this.syncBackButton?.();
       this._bookingSubmitSeq = (this._bookingSubmitSeq || 0) + 1;
       const submitSeq = this._bookingSubmitSeq;
       const snapshot = {
@@ -313,12 +320,23 @@
           }
         }
 
-        this.renderSuccess(result.booking_id, snapshot);
-        this.setStep(5);
+        if (this.state.activeTab === "book") {
+          this.renderSuccess(result.booking_id, snapshot);
+          this.setStep(5);
+        } else {
+          this.resetBookingFlow(false);
+          this.showToast(`Заявка #${result.booking_id} успешно создана!`);
+        }
       } catch (err) {
         this.showToast("Не удалось записаться: " + err.message);
-        submitBtn.disabled = false;
-        submitBtn.textContent = "Записаться на маникюр";
+      } finally {
+        this._isSubmittingBooking = false;
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Записаться на маникюр";
+        }
+        if (backBtn) backBtn.disabled = false;
+        this.syncBackButton?.();
       }
     },
 
@@ -378,23 +396,28 @@
       window.scrollTo({ top: 0, behavior: "smooth" });
 
       // Manage native Telegram BackButton visibility
-      const tg = window.Telegram?.WebApp;
-      if (tg?.BackButton) {
-        if (stepNumber > 1 && stepNumber < 5) {
-          tg.BackButton.show();
-        } else {
-          tg.BackButton.hide();
+      if (typeof this.syncBackButton === "function") {
+        this.syncBackButton();
+      } else {
+        const tg = window.Telegram?.WebApp;
+        if (tg?.BackButton) {
+          if (stepNumber > 1 && stepNumber < 5 && !this._isSubmittingBooking) {
+            tg.BackButton.show();
+          } else {
+            tg.BackButton.hide();
+          }
         }
       }
     },
 
     prevStep() {
+      if (this._isSubmittingBooking) return;
       if (this.state.client.currentStep > 1) {
         this.setStep(this.state.client.currentStep - 1);
       }
     },
 
-    resetBookingFlow() {
+    resetBookingFlow(switchToBookTab = true) {
       this.state.client.selectedService = null;
       this.state.client.selectedMaster = null;
       this.state.client.selectedSlot = null;
@@ -404,7 +427,9 @@
         submitBtn.textContent = "Записаться на маникюр";
       }
       this.setStep(1);
-      this.showTab("book");
+      if (switchToBookTab) {
+        this.showTab("book");
+      }
     },
   };
 
