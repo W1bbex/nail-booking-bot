@@ -336,3 +336,105 @@ async def test_claim_and_reassign_handle_slot_integrity_error_cleanly(db_session
 
     with pytest.raises(ValueError, match="уже занят"):
         await admin_reassign_booking(db_session, booking_id, new_master_id=2, admin_telegram_id=5568814893)
+
+
+@pytest.mark.asyncio
+async def test_db_trigger_blocks_same_client_overlap_across_masters(db_session: AsyncSession):
+    from core.models import Booking
+
+    target_date = date.today() + timedelta(days=8)
+    first = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999555001,
+            client_name="Клиентка Триггер",
+            client_phone="+79005550001",
+            master_id=1,
+            service_id=1,  # 90 min (12:00 - 13:30)
+            booking_date=target_date,
+            start_time=time(12, 0),
+        )
+    ).booking
+
+    client_uid = first.client_user_id
+    overlapping = Booking(
+        client_user_id=client_uid,
+        master_id=2,
+        service_id=2,  # 30 min (13:00 - 13:30)
+        booking_date=target_date,
+        start_time=time(13, 0),
+        end_time=time(13, 30),
+        price=1000,
+        status="pending",
+        client_name="Клиентка Триггер",
+        client_phone="+79005550001",
+    )
+    db_session.add(overlapping)
+    with pytest.raises(IntegrityError, match="BOOKING_CLIENT_INTERVAL_OVERLAP"):
+        await db_session.commit()
+    await db_session.rollback()
+
+    non_overlapping = Booking(
+        client_user_id=client_uid,
+        master_id=2,
+        service_id=2,
+        booking_date=target_date,
+        start_time=time(15, 0),
+        end_time=time(15, 30),
+        price=1000,
+        status="pending",
+        client_name="Клиентка Триггер",
+        client_phone="+79005550001",
+    )
+    db_session.add(non_overlapping)
+    await db_session.commit()
+
+    # Moving the second booking onto an overlapping interval via UPDATE must also fail
+    non_overlapping.start_time = time(12, 30)
+    non_overlapping.end_time = time(13, 0)
+    with pytest.raises(IntegrityError, match="BOOKING_CLIENT_INTERVAL_OVERLAP"):
+        await db_session.commit()
+    await db_session.rollback()
+
+
+@pytest.mark.asyncio
+async def test_create_booking_maps_client_overlap_trigger_to_conflict_error(
+    db_session: AsyncSession, monkeypatch
+):
+    from sqlalchemy import select
+
+    from core.exceptions import BookingConflictError
+    from core.models import User
+
+    target_date = date.today() + timedelta(days=9)
+    await create_booking(
+        session=db_session,
+        client_telegram_id=999555002,
+        client_name="Клиентка Гонка",
+        client_phone="+79005550002",
+        master_id=1,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(10, 0),
+    )
+    existing_user = (
+        await db_session.execute(select(User).where(User.telegram_id == 999555002))
+    ).scalar_one()
+
+    # Simulate another worker bypassing Python overlap check concurrently
+    async def bypass_overlap_check(*args, **kwargs):
+        return existing_user
+
+    monkeypatch.setattr("core.booking_service._ensure_client_has_no_overlap", bypass_overlap_check)
+
+    with pytest.raises(BookingConflictError, match="уже есть активная запись"):
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999555002,
+            client_name="Клиентка Гонка",
+            client_phone="+79005550002",
+            master_id=2,
+            service_id=2,
+            booking_date=target_date,
+            start_time=time(10, 30),
+        )

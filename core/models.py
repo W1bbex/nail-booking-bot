@@ -273,6 +273,41 @@ SQLITE_BOOKING_OVERLAP_TRIGGERS = (
         );
     END;
     """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_bookings_no_client_overlap_insert
+    BEFORE INSERT ON bookings
+    WHEN NEW.status IN ('pending', 'confirmed', 'awaiting_client_choice')
+    BEGIN
+        SELECT RAISE(ABORT, 'BOOKING_CLIENT_INTERVAL_OVERLAP')
+        WHERE EXISTS (
+            SELECT 1 FROM bookings
+            WHERE client_user_id = NEW.client_user_id
+              AND master_id != NEW.master_id
+              AND booking_date = NEW.booking_date
+              AND status IN ('pending', 'confirmed', 'awaiting_client_choice')
+              AND start_time < NEW.end_time
+              AND end_time > NEW.start_time
+        );
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_bookings_no_client_overlap_update
+    BEFORE UPDATE OF client_user_id, master_id, booking_date, start_time, end_time, status ON bookings
+    WHEN NEW.status IN ('pending', 'confirmed', 'awaiting_client_choice')
+    BEGIN
+        SELECT RAISE(ABORT, 'BOOKING_CLIENT_INTERVAL_OVERLAP')
+        WHERE EXISTS (
+            SELECT 1 FROM bookings
+            WHERE client_user_id = NEW.client_user_id
+              AND master_id != NEW.master_id
+              AND booking_date = NEW.booking_date
+              AND id != NEW.id
+              AND status IN ('pending', 'confirmed', 'awaiting_client_choice')
+              AND start_time < NEW.end_time
+              AND end_time > NEW.start_time
+        );
+    END;
+    """,
 )
 
 for _idx, _ddl_sql in enumerate(SQLITE_BOOKING_OVERLAP_TRIGGERS):

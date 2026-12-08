@@ -50,6 +50,12 @@ class MasterActionResult:
     stale_card: bool = False
 
 
+def _is_client_overlap_integrity_error(exc: IntegrityError) -> bool:
+    return matches_sqlite_constraint(
+        exc, sqlite3.SQLITE_CONSTRAINT_TRIGGER, "BOOKING_CLIENT_INTERVAL_OVERLAP"
+    )
+
+
 def _is_active_slot_integrity_error(exc: IntegrityError) -> bool:
     return (
         matches_sqlite_constraint(
@@ -554,6 +560,11 @@ async def create_booking(
             await session.commit()
         except IntegrityError as e:
             await session.rollback()
+            if _is_client_overlap_integrity_error(e):
+                raise BookingConflictError(
+                    f"У вас уже есть активная запись на {start_time.strftime('%H:%M')} — "
+                    f"{end_time.strftime('%H:%M')}"
+                )
             if _is_active_slot_integrity_error(e):
                 raise BookingConflictError(
                     f"Выбранное время ({start_time.strftime('%H:%M')} — {end_time.strftime('%H:%M')}) "
