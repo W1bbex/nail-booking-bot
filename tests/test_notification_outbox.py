@@ -1,0 +1,711 @@
+import asyncio
+from datetime import datetime, time, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import select
+
+from core.booking_assignment_service import (
+    claim_booking_by_master,
+    client_accept_any_master,
+    decline_booking_by_master,
+)
+from core.booking_expiration_service import process_expired_bookings
+from core.booking_service import cancel_booking, complete_booking, confirm_booking, create_booking
+from core.config import get_salon_now, settings
+from core.models import BookingMessage, Master, NotificationOutbox
+from notifiers import booking_notifier
+from notifiers.booking_notifier import (
+    notify_booking_completed,
+    notify_booking_confirmed,
+    notify_booking_created,
+    notify_client_accepted_any_master,
+    notify_manual_booking_created,
+    notify_master_claimed,
+    notify_master_declined,
+)
+from notifiers.outbox_store import (
+    claim_outbox_entry,
+    claim_outbox_with_lease,
+    enqueue_notification,
+    sync_outbox_delivery,
+)
+from notifiers.outbox_worker import process_notification_outbox
+
+
+@pytest.mark.asyncio
+async def test_outbox_permanent_error_fails_fast_and_skips_delivered_chats(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001, 9002])
+    booking = (
+        await create_booking(
+            db_session, 999000101, "Outbox Client", "+70000000010",
+            1, 1, get_salon_now().date() + timedelta(days=6), time(11),
+            outbox_event_type=None,
+        )
+    ).booking
+    booking.status = "cancelled_by_client"
+    await db_session.commit()
+
+    # 1. Permanent failure on all targets fails immediately (attempts=1, status='failed')
+    perm_entry = await enqueue_notification(
+        db_session,
+        "booking_cancelled",
+        booking.id,
+        {"actor_role": "client", "alert_admins": False, "alert_client": True},
+    )
+
+    async def blocked_send(*args, **kwargs):
+        raise RuntimeError("Forbidden: bot was blocked by the user")
+
+    blocked_bot = SimpleNamespace(send_message=AsyncMock(side_effect=blocked_send), edit_message_text=AsyncMock())
+    await process_notification_outbox(db_session, blocked_bot, limit=1)
+    await db_session.refresh(perm_entry)
+    assert perm_entry.status == "failed"
+    assert perm_entry.attempts == 1
+
+    # 2. Mixed: 9001 succeeds, 9002 transient fails -> retry sends ONLY to 9002
+    mix_entry = await enqueue_notification(
+        db_session,
+        "booking_cancelled",
+        booking.id,
+        {"actor_role": "client", "alert_admins": True, "alert_client": False},
+    )
+
+    async def partial_send(*args, **kwargs):
+        cid = kwargs.get("chat_id") if "chat_id" in kwargs else args[0]
+        if cid == 9002:
+            raise RuntimeError("Temporary timeout")
+        return SimpleNamespace(message_id=10)
+
+    partial_bot = SimpleNamespace(send_message=AsyncMock(side_effect=partial_send), edit_message_text=AsyncMock())
+    await process_notification_outbox(db_session, partial_bot, limit=1)
+    await db_session.refresh(mix_entry)
+    assert mix_entry.status == "pending"
+
+    mix_entry.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    ok_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=11)), edit_message_text=AsyncMock())
+    await process_notification_outbox(db_session, ok_bot, limit=1)
+    await db_session.refresh(mix_entry)
+    assert mix_entry.status == "sent"
+    retried = [c.kwargs.get("chat_id") or c.args[0] for c in ok_bot.send_message.await_args_list]
+    assert retried == [9002]
+
+
+@pytest.mark.asyncio
+async def test_outbox_updates_oldest_specific_entry_not_newest(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    booking = (
+        await create_booking(
+            db_session, 999000101, "Dual Outbox", "+70000000011",
+            1, 1, get_salon_now().date() + timedelta(days=6), time(13),
+            outbox_event_type=None,
+        )
+    ).booking
+    booking.status = "confirmed"
+    await db_session.commit()
+    older = await enqueue_notification(db_session, "booking_confirmed", booking.id, {"sync_cards": False})
+    newer = await enqueue_notification(db_session, "booking_confirmed", booking.id, {"sync_cards": False})
+
+    bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=20)))
+    await process_notification_outbox(db_session, bot, limit=1)
+    await db_session.refresh(older)
+    await db_session.refresh(newer)
+    assert older.status == "sent"
+    assert newer.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_outbox_atomic_lease_prevents_double_send_and_recovers_expired_processing(
+    db_session, monkeypatch
+):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    base_day = get_salon_now().date() + timedelta(days=10)
+
+    # 1. Race between immediate delivery and outbox processor sends only once
+    b_race_res = await create_booking(
+        db_session, 999000101, "Race Client", "+70000000031",
+        masters[0].id, 1, base_day, time(10),
+    )
+    b_race = b_race_res.booking
+    outbox_id = b_race_res.outbox_id
+    assert isinstance(outbox_id, int)
+
+    async def slow_send(*args, **kwargs):
+        await asyncio.sleep(0.02)
+        return SimpleNamespace(message_id=1001)
+
+    race_bot = SimpleNamespace(send_message=AsyncMock(side_effect=slow_send), edit_message_text=AsyncMock())
+    await asyncio.gather(
+        notify_booking_created(db_session, race_bot, b_race, client_telegram_id=999000101, outbox_id=outbox_id),
+        process_notification_outbox(db_session, race_bot, limit=10),
+    )
+    sent_targets = [c.kwargs.get("chat_id") or c.args[0] for c in race_bot.send_message.await_args_list]
+    assert sorted(sent_targets) == sorted([9001, 301, 999000101])
+
+    entry = (
+        await db_session.execute(select(NotificationOutbox).where(NotificationOutbox.id == outbox_id))
+    ).scalar_one()
+    assert entry.status == "sent"
+    assert entry.next_attempt_at is None
+
+    # 2. Active lease blocks immediate delivery; expired 'processing' lease recovers
+    b_lease_res = await create_booking(
+        db_session, 999000101, "Lease Client", "+70000000032",
+        masters[0].id, 1, base_day, time(13),
+    )
+    b_lease = b_lease_res.booking
+    lease_outbox_id = b_lease_res.outbox_id
+    assert lease_outbox_id is not None
+    assert await claim_outbox_entry(db_session, lease_outbox_id) is True
+
+    blocked_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1002)))
+    await notify_booking_created(
+        db_session, blocked_bot, b_lease, client_telegram_id=999000101, outbox_id=lease_outbox_id
+    )
+    assert blocked_bot.send_message.await_count == 0
+    assert await process_notification_outbox(db_session, blocked_bot, limit=10) == 0
+
+    lease_row = (
+        await db_session.execute(select(NotificationOutbox).where(NotificationOutbox.id == lease_outbox_id))
+    ).scalar_one()
+    lease_row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    recovery_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1003)))
+    recovered = await process_notification_outbox(db_session, recovery_bot, limit=10)
+    assert recovered == 1
+    await db_session.refresh(lease_row)
+    assert lease_row.status == "sent"
+    assert lease_row.next_attempt_at is None
+    assert recovery_bot.send_message.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_expired_bookings_enqueue_outbox_atomically_and_retry_via_outbox(
+    db_session, monkeypatch
+):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=11)
+
+    b_auto = (
+        await create_booking(
+            db_session, 999000101, "Auto Client", "+70000000041",
+            0, 2, target_date, time(10), outbox_event_type=None,
+        )
+    ).booking
+    b_auto.assignment_deadline = get_salon_now() - timedelta(minutes=5)
+
+    b_await = (
+        await create_booking(
+            db_session, 999000101, "Await Client", "+70000000042",
+            masters[0].id, 2, target_date, time(12), outbox_event_type=None,
+        )
+    ).booking
+    b_await.status = "awaiting_client_choice"
+    b_await.declined_master_ids = str(masters[0].id)
+    b_await.client_reassign_deadline = get_salon_now() - timedelta(minutes=5)
+    await db_session.commit()
+
+    failing_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=RuntimeError("Transient Telegram failure")),
+        edit_message_text=AsyncMock(),
+    )
+    processed = await process_expired_bookings(db_session, failing_bot)
+    assert processed == 2
+
+    rows = list(
+        (
+            await db_session.execute(
+                select(NotificationOutbox)
+                .where(NotificationOutbox.booking_id.in_([b_auto.id, b_await.id]))
+                .order_by(NotificationOutbox.id)
+            )
+        ).scalars()
+    )
+    assert {r.event_type for r in rows} == {"booking_awaiting_broadcast", "booking_auto_assigned"}
+    assert all(r.status == "pending" and r.attempts == 1 for r in rows)
+
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "auto_assign_on_timeout": False})
+    b_cancel = (
+        await create_booking(
+            db_session, 999000101, "Expire Cancel", "+70000000043",
+            masters[0].id, 2, target_date, time(14), outbox_event_type=None,
+        )
+    ).booking
+    b_cancel.assignment_deadline = get_salon_now() - timedelta(minutes=5)
+    await db_session.commit()
+
+    assert await process_expired_bookings(db_session, failing_bot) == 1
+    cancel_row = (
+        await db_session.execute(
+            select(NotificationOutbox).where(NotificationOutbox.booking_id == b_cancel.id)
+        )
+    ).scalar_one()
+    assert cancel_row.event_type == "booking_expired_cancelled"
+    assert cancel_row.status == "pending"
+
+    all_rows = rows + [cancel_row]
+    for r in all_rows:
+        r.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    healthy_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=2001)),
+        edit_message_text=AsyncMock(),
+    )
+    assert await process_notification_outbox(db_session, healthy_bot, limit=10) == 3
+    for r in all_rows:
+        await db_session.refresh(r)
+        assert r.status == "sent"
+        assert r.next_attempt_at is None
+
+
+@pytest.mark.asyncio
+async def test_remaining_status_transitions_enqueue_outbox_and_deliver_via_outbox_id(
+    db_session, monkeypatch
+):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    base_day = get_salon_now().date() + timedelta(days=12)
+    failing_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=RuntimeError("Temporary 503")),
+        edit_message_text=AsyncMock(),
+    )
+
+    # 1. complete_booking
+    b_comp = (
+        await create_booking(
+            db_session, 999000101, "Complete Client", "+70000000051",
+            masters[0].id, 2, base_day, time(10), outbox_event_type=None,
+        )
+    ).booking
+    comp_res = await complete_booking(db_session, b_comp.id, 9001)
+    comp_outbox_id = comp_res.outbox_id
+    assert isinstance(comp_outbox_id, int)
+    healthy_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=3001)),
+        edit_message_text=AsyncMock(),
+    )
+    await notify_booking_completed(db_session, healthy_bot, comp_res.booking, outbox_id=comp_outbox_id)
+    comp_entry = (
+        await db_session.execute(select(NotificationOutbox).where(NotificationOutbox.id == comp_outbox_id))
+    ).scalar_one()
+    assert comp_entry.event_type == "booking_completed"
+    assert comp_entry.status == "sent"
+
+    # 2. claim_booking_by_master
+    b_claim = (
+        await create_booking(
+            db_session, 999000101, "Claim Client", "+70000000052",
+            0, 2, base_day, time(11), outbox_event_type=None,
+        )
+    ).booking
+    claim_res = await claim_booking_by_master(db_session, b_claim.id, 302)
+    assert claim_res.ok and claim_res.booking is not None
+    claim_outbox_id = claim_res.outbox_id
+    await notify_master_claimed(
+        db_session, failing_bot, claim_res.booking, claimer_telegram_id=302, outbox_id=claim_outbox_id
+    )
+
+    # 3. decline_booking_by_master (declined_specific) -> 4. client_accept_any_master
+    b_dec = (
+        await create_booking(
+            db_session, 999000101, "Decline Client", "+70000000053",
+            masters[0].id, 2, base_day, time(12), outbox_event_type=None,
+        )
+    ).booking
+    dec_res = await decline_booking_by_master(db_session, b_dec.id, 301)
+    assert dec_res.ok and dec_res.message == "declined_specific" and dec_res.booking is not None
+    dec_outbox_id = dec_res.outbox_id
+    await notify_master_declined(
+        db_session, failing_bot, dec_res.booking, flow_status=dec_res.message, master_name=masters[0].full_name, outbox_id=dec_outbox_id
+    )
+
+    acc_res = await client_accept_any_master(db_session, b_dec.id, 999000101)
+    assert acc_res.ok and acc_res.booking is not None
+    acc_outbox_id = acc_res.outbox_id
+    await notify_client_accepted_any_master(db_session, failing_bot, acc_res.booking, outbox_id=acc_outbox_id)
+
+    pending_ids = [claim_outbox_id, dec_outbox_id, acc_outbox_id]
+    pending_rows = list(
+        (
+            await db_session.execute(
+                select(NotificationOutbox)
+                .where(NotificationOutbox.id.in_(pending_ids))
+                .order_by(NotificationOutbox.id)
+            )
+        ).scalars()
+    )
+    assert [r.event_type for r in pending_rows] == [
+        "booking_claimed",
+        "booking_declined",
+        "client_accepted_any_master",
+    ]
+    assert all(r.status == "pending" and r.attempts == 1 for r in pending_rows)
+
+    for r in pending_rows:
+        r.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    assert await process_notification_outbox(db_session, healthy_bot, limit=10) == 3
+    for r in pending_rows:
+        await db_session.refresh(r)
+        assert r.next_attempt_at is None
+    assert [r.status for r in pending_rows] == ["sent", "skipped", "sent"]
+
+
+@pytest.mark.asyncio
+async def test_outbox_skips_stale_confirmation_after_booking_cancelled(db_session):
+    target_date = get_salon_now().date() + timedelta(days=3)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Анна",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(11, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    confirm_res = await confirm_booking(db_session, booking.id, 5568814893)
+    outbox_id = confirm_res.outbox_id
+    assert outbox_id is not None
+
+    flaky_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=RuntimeError("502 Bad Gateway")),
+        edit_message_text=AsyncMock(),
+    )
+    await notify_booking_confirmed(db_session, flaky_bot, confirm_res.booking, sync_cards=False, outbox_id=outbox_id)
+
+    await cancel_booking(db_session, booking.id, 5568814893, is_admin_action=True, enqueue_outbox=False)
+
+    outbox_row = await db_session.get(NotificationOutbox, outbox_id)
+    assert outbox_row is not None
+    outbox_row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    healthy_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=950)),
+        edit_message_text=AsyncMock(),
+    )
+    await process_notification_outbox(db_session, healthy_bot)
+
+    await db_session.refresh(outbox_row)
+    assert outbox_row.status == "skipped"
+    healthy_bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_outbox_retries_transient_card_sync_error_and_ignores_not_modified(db_session):
+    target_date = get_salon_now().date() + timedelta(days=3)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Ольга",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(12, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    db_session.add(BookingMessage(booking_id=booking.id, chat_id=5568814893, message_id=404, kind="admin_card"))
+    db_session.add(BookingMessage(booking_id=booking.id, chat_id=5568814893, message_id=405, kind="master_card"))
+    await db_session.commit()
+
+    confirm_res = await confirm_booking(db_session, booking.id, 5568814893)
+    outbox_id = confirm_res.outbox_id
+    assert outbox_id is not None
+
+    async def flaky_edit(**kwargs):
+        if kwargs["message_id"] == 404:
+            raise RuntimeError("Bad Request: message is not modified")
+        if kwargs["message_id"] == 405:
+            raise RuntimeError("Temporary Telegram timeout")
+
+    first_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=960)),
+        edit_message_text=AsyncMock(side_effect=flaky_edit),
+    )
+    await notify_booking_confirmed(db_session, first_bot, confirm_res.booking, sync_cards=True, outbox_id=outbox_id)
+
+    row = await db_session.get(NotificationOutbox, outbox_id)
+    assert row is not None and row.status == "pending" and row.attempts == 1
+
+    row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    retry_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=961)),
+        edit_message_text=AsyncMock(),
+    )
+    await process_notification_outbox(db_session, retry_bot)
+
+    await db_session.refresh(row)
+    assert row.status == "sent"
+    retry_bot.send_message.assert_not_awaited()
+    edited_ids = [c.kwargs["message_id"] for c in retry_bot.edit_message_text.await_args_list]
+    assert edited_ids == [405]
+
+
+@pytest.mark.asyncio
+async def test_outbox_handled_keys_separates_admin_and_master_roles_in_same_chat(
+    db_session, monkeypatch
+):
+    dual_role_tg_id = 777555
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893, dual_role_tg_id])
+    master = await db_session.get(Master, 1)
+    assert master is not None
+    master.telegram_id = dual_role_tg_id
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=3)
+    created = await create_booking(
+        session=db_session,
+        client_telegram_id=999000101,
+        client_name="Клиент",
+        client_phone="+79991112233",
+        master_id=1,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(15, 0),
+        ignore_lead_time=True,
+        outbox_event_type="manual_booking_created",
+        auto_confirm=True,
+        actor_admin_id=5568814893,
+    )
+    outbox_id = created.outbox_id
+    assert outbox_id is not None
+
+    async def split_send(*args, **kwargs):
+        if kwargs.get("reply_markup") is not None:
+            raise RuntimeError("Transient master card error")
+        return SimpleNamespace(message_id=801)
+
+    first_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=split_send),
+        edit_message_text=AsyncMock(),
+    )
+    await notify_manual_booking_created(
+        db_session,
+        first_bot,
+        created.booking,
+        actor_admin_id=5568814893,
+        outbox_id=outbox_id,
+    )
+
+    row = await db_session.get(NotificationOutbox, outbox_id)
+    assert row is not None and row.status == "pending"
+    row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    retry_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=802)),
+        edit_message_text=AsyncMock(),
+    )
+    await process_notification_outbox(db_session, retry_bot)
+
+    await db_session.refresh(row)
+    assert row.status == "sent"
+    assert len(retry_bot.send_message.await_args_list) == 1
+    call_kwargs = retry_bot.send_message.await_args_list[0].kwargs
+    assert call_kwargs["chat_id"] == dual_role_tg_id
+    assert call_kwargs.get("reply_markup") is not None
+
+
+@pytest.mark.asyncio
+async def test_notifier_unexpected_exception_records_outbox_retry(db_session, monkeypatch):
+    target_date = get_salon_now().date() + timedelta(days=3)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Анна",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(16, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    confirm_res = await confirm_booking(db_session, booking.id, 5568814893)
+    assert confirm_res.outbox_id is not None
+
+    def crash_template(_booking):
+        raise RuntimeError("Template formatting crash")
+
+    monkeypatch.setattr(booking_notifier, "notification_booking_confirmed", crash_template)
+    healthy_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=999)),
+        edit_message_text=AsyncMock(),
+    )
+
+    await notify_booking_confirmed(
+        db_session,
+        healthy_bot,
+        confirm_res.booking,
+        sync_cards=False,
+        outbox_id=confirm_res.outbox_id,
+    )
+
+    row = await db_session.get(NotificationOutbox, confirm_res.outbox_id)
+    assert row is not None
+    assert row.status == "pending"
+    assert row.attempts == 1
+    assert row.last_error is not None
+    assert "unexpected:Template formatting crash" in row.last_error
+
+
+@pytest.mark.asyncio
+async def test_outbox_429_retry_after_respects_telegram_cooldown(db_session):
+    class FakeRetryAfter(Exception):
+        def __init__(self, retry_after: int):
+            super().__init__(f"TelegramRetryAfter: Flood control exceeded. Retry in {retry_after} seconds")
+            self.retry_after = retry_after
+
+    target_date = get_salon_now().date() + timedelta(days=3)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Анна",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(17, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    confirm_res = await confirm_booking(db_session, booking.id, 5568814893)
+    assert confirm_res.outbox_id is not None
+
+    rate_limited_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=FakeRetryAfter(120)),
+        edit_message_text=AsyncMock(),
+    )
+    before = datetime.now(timezone.utc)
+    await notify_booking_confirmed(
+        db_session,
+        rate_limited_bot,
+        confirm_res.booking,
+        sync_cards=False,
+        outbox_id=confirm_res.outbox_id,
+    )
+
+    row = await db_session.get(NotificationOutbox, confirm_res.outbox_id)
+    assert row is not None
+    assert row.status == "pending"
+    assert row.attempts == 1
+    assert row.next_attempt_at is not None
+    next_utc = (
+        row.next_attempt_at.replace(tzinfo=timezone.utc)
+        if row.next_attempt_at.tzinfo is None
+        else row.next_attempt_at
+    )
+    assert (next_utc - before).total_seconds() >= 115
+
+
+@pytest.mark.asyncio
+async def test_outbox_stale_lease_does_not_overwrite_newer_claim(db_session):
+    target_date = get_salon_now().date() + timedelta(days=3)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Лена",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(18, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    confirm_res = await confirm_booking(db_session, booking.id, 5568814893)
+    outbox_id = confirm_res.outbox_id
+    assert outbox_id is not None
+
+    stale_lease = await claim_outbox_with_lease(db_session, outbox_id, lease_seconds=0)
+    assert stale_lease is not None
+    newer_lease = await claim_outbox_with_lease(db_session, outbox_id, lease_seconds=90)
+    assert newer_lease is not None and newer_lease != stale_lease
+
+    await sync_outbox_delivery(
+        db_session,
+        booking.id,
+        "booking_confirmed",
+        ["stale error"],
+        outbox_id=outbox_id,
+        handled_keys={"client:999000101"},
+        expected_lease=stale_lease,
+    )
+    row = await db_session.get(NotificationOutbox, outbox_id)
+    assert row is not None and row.status == "processing" and row.attempts == 0 and row.last_error is None
+
+    await sync_outbox_delivery(
+        db_session,
+        booking.id,
+        "booking_confirmed",
+        [],
+        outbox_id=outbox_id,
+        handled_keys={"client:999000101"},
+        expected_lease=newer_lease,
+    )
+    await db_session.refresh(row)
+    assert row.status == "sent"
+
+
+@pytest.mark.asyncio
+async def test_outbox_worker_skips_stale_booking_created_after_confirmation(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    target_date = get_salon_now().date() + timedelta(days=4)
+    created = await create_booking(
+        session=db_session,
+        client_telegram_id=999000101,
+        client_name="Ира",
+        client_phone="+79991112233",
+        master_id=1,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(11, 0),
+    )
+    assert created.outbox_id is not None
+
+    await confirm_booking(db_session, created.booking.id, 9001, enqueue_outbox=False)
+
+    outbox_row = await db_session.get(NotificationOutbox, created.outbox_id)
+    assert outbox_row is not None
+    outbox_row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=501)),
+        edit_message_text=AsyncMock(),
+    )
+    await process_notification_outbox(db_session, bot)
+    await db_session.refresh(outbox_row)
+    assert outbox_row.status == "skipped"
+    bot.send_message.assert_not_awaited()

@@ -1,6 +1,6 @@
 import json
-from datetime import timedelta
-from typing import Any, Dict, List, Optional, Set, cast
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.engine import CursorResult
@@ -9,15 +9,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.models import NotificationOutbox, utc_now
 
 OUTBOX_LEASE_SECONDS = 90
+MAX_RETRY_AFTER_SECONDS = 3600
 
 
-async def claim_outbox_entry(
+async def claim_outbox_with_lease(
     session: AsyncSession,
     outbox_id: int,
     *,
     lease_seconds: int = OUTBOX_LEASE_SECONDS,
-) -> bool:
-    """Atomically claim a pending or expired-processing NotificationOutbox row before Telegram I/O."""
+) -> Optional[datetime]:
+    """Atomically claim a due/expired NotificationOutbox row and return its lease deadline."""
     now = utc_now()
     lease_until = now + timedelta(seconds=lease_seconds)
     stmt = (
@@ -45,7 +46,32 @@ async def claim_outbox_entry(
     )
     result = await session.execute(stmt)
     await session.commit()
-    return cast(CursorResult[Any], result).rowcount == 1
+    if cast(CursorResult[Any], result).rowcount == 1:
+        return lease_until
+    return None
+
+
+async def claim_outbox_entry(
+    session: AsyncSession,
+    outbox_id: int,
+    *,
+    lease_seconds: int = OUTBOX_LEASE_SECONDS,
+) -> bool:
+    """Atomically claim a pending or expired-processing NotificationOutbox row before Telegram I/O."""
+    return (
+        await claim_outbox_with_lease(session, outbox_id, lease_seconds=lease_seconds)
+    ) is not None
+
+
+async def claim_outbox_lease_if_needed(
+    session: AsyncSession,
+    outbox_id: Optional[int],
+    already_claimed: bool,
+) -> Tuple[bool, Optional[datetime]]:
+    if outbox_id is not None and not already_claimed:
+        lease_until = await claim_outbox_with_lease(session, outbox_id)
+        return lease_until is not None, lease_until
+    return True, None
 
 
 async def claim_outbox_if_needed(
@@ -53,9 +79,8 @@ async def claim_outbox_if_needed(
     outbox_id: Optional[int],
     already_claimed: bool,
 ) -> bool:
-    if outbox_id is not None and not already_claimed:
-        return await claim_outbox_entry(session, outbox_id)
-    return True
+    claimed, _lease = await claim_outbox_lease_if_needed(session, outbox_id, already_claimed)
+    return claimed
 
 
 async def fetch_due_outbox_entries(
@@ -122,11 +147,13 @@ async def sync_outbox_delivery(
     handled_chats: Optional[Set[int]] = None,
     handled_keys: Optional[Set[str]] = None,
     permanent_errors: Optional[List[str]] = None,
+    retry_after: Optional[int] = None,
+    expected_lease: Optional[datetime] = None,
     max_attempts: int = 10,
-) -> None:
+) -> bool:
     """Update outbox delivery status, handled_keys deduplication state, and retry backoff."""
     if not booking_id and outbox_id is None:
-        return
+        return False
     if outbox_id is not None:
         row = (
             await session.execute(
@@ -146,7 +173,13 @@ async def sync_outbox_delivery(
             )
         ).scalars().first()
     if row is None:
-        return
+        return False
+
+    if expected_lease is not None:
+        cur_lease = row.next_attempt_at.replace(tzinfo=None) if row.next_attempt_at is not None else None
+        exp_lease = expected_lease.replace(tzinfo=None)
+        if row.status != "processing" or cur_lease != exp_lease:
+            return False
 
     if handled_keys or handled_chats:
         try:
@@ -183,6 +216,11 @@ async def sync_outbox_delivery(
             row.next_attempt_at = None
         else:
             row.status = "pending"
-            delay_s = min(300, 15 * (2 ** min(row.attempts, 5)))
+            backoff_s = min(300, 15 * (2 ** min(row.attempts, 5)))
+            if retry_after is not None and not isinstance(retry_after, bool) and retry_after > 0:
+                delay_s = max(backoff_s, min(int(retry_after), MAX_RETRY_AFTER_SECONDS))
+            else:
+                delay_s = backoff_s
             row.next_attempt_at = now + timedelta(seconds=delay_s)
     await session.commit()
+    return True

@@ -1,8 +1,10 @@
 import logging
+import math
 from typing import Any, List, Optional, Set
 
 from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -30,6 +32,15 @@ _PERMANENT_TG_ERROR_MARKERS = (
     "peer_id_invalid",
     "have no rights to send",
     "forbidden:",
+    "button_user_invalid",
+    "button_user_privacy_restricted",
+    "message is too long",
+    "can't parse entities",
+)
+
+_BUTTON_USER_ERROR_MARKERS = (
+    "button_user_invalid",
+    "button_user_privacy_restricted",
 )
 
 
@@ -42,7 +53,7 @@ _HARMLESS_EDIT_ERROR_MARKERS = (
 
 
 def is_permanent_telegram_error(err: Exception | str) -> bool:
-    """Return True when Telegram failure indicates an unreachable recipient rather than transient outage."""
+    """Return True when Telegram failure indicates an unreachable recipient or malformed payload."""
     msg = str(err).lower()
     return any(marker in msg for marker in _PERMANENT_TG_ERROR_MARKERS)
 
@@ -51,6 +62,47 @@ def is_harmless_edit_error(err: Exception | str) -> bool:
     """Return True when Telegram edit failure means the card is already missing or unchanged."""
     msg = str(err).lower()
     return any(marker in msg for marker in _HARMLESS_EDIT_ERROR_MARKERS)
+
+
+def extract_retry_after_seconds(err: Exception) -> Optional[int]:
+    """Extract positive retry_after seconds from Telegram rate-limit exceptions."""
+    raw = getattr(err, "retry_after", None)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        if math.isfinite(raw) and raw > 0:
+            return max(1, math.ceil(raw))
+    return None
+
+
+def _is_button_user_error(err: Exception | str) -> bool:
+    msg = str(err).lower()
+    return any(marker in msg for marker in _BUTTON_USER_ERROR_MARKERS)
+
+
+def _strip_tg_user_buttons(reply_markup: Any) -> Optional[InlineKeyboardMarkup]:
+    if not isinstance(reply_markup, InlineKeyboardMarkup):
+        return None
+    filtered_rows = []
+    removed = False
+    for row in reply_markup.inline_keyboard:
+        kept = [
+            btn for btn in row
+            if not (isinstance(btn.url, str) and btn.url.startswith("tg://user?"))
+        ]
+        if len(kept) != len(row):
+            removed = True
+        if kept:
+            filtered_rows.append(kept)
+    if not removed:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=filtered_rows)
+
+
+def _record_retry_delay(retry_delays: Optional[List[int]], err: Exception) -> None:
+    if retry_delays is None:
+        return
+    retry_after = extract_retry_after_seconds(err)
+    if retry_after is not None:
+        retry_delays.append(retry_after)
 
 
 def is_delivery_handled(skip_keys: Optional[Set[Any]], key: str, chat_id: int) -> bool:
@@ -81,16 +133,29 @@ async def record_booking_message(
     chat_id: int,
     message_id: int,
     kind: str = "admin_card",
-) -> BookingMessage:
+    *,
+    commit: bool = False,
+) -> Optional[BookingMessage]:
     entry = BookingMessage(
         booking_id=booking_id,
         chat_id=chat_id,
         message_id=message_id,
         kind=kind,
     )
-    session.add(entry)
-    await session.commit()
-    return entry
+    try:
+        async with session.begin_nested():
+            session.add(entry)
+            await session.flush()
+        if commit:
+            await session.commit()
+        return entry
+    except SQLAlchemyError as db_err:
+        if commit and session.in_transaction():
+            await session.rollback()
+        logger.warning(
+            f"Failed to persist booking message {message_id} in chat {chat_id} for booking #{booking_id}: {db_err}"
+        )
+        return None
 
 
 async def existing_card_chats(
@@ -126,6 +191,7 @@ async def notify_admins(
     handled_chats: Optional[Set[int]] = None,
     handled_keys: Optional[Set[str]] = None,
     permanent_errors: Optional[List[str]] = None,
+    retry_delays: Optional[List[int]] = None,
 ) -> List[str]:
     errors: List[str] = []
     sent_chats = await existing_card_chats(session, booking_id, record_kind) if dedup_sent else set()
@@ -139,13 +205,27 @@ async def notify_admins(
         if admin_id in sent_chats or is_delivery_handled(effective_skip, delivery_key, admin_id):
             continue
         try:
-            sent_msg = await send_telegram_message(
-                bot,
-                admin_id,
-                text,
-                reply_markup=reply_markup,
-                positional=positional,
-            )
+            try:
+                sent_msg = await send_telegram_message(
+                    bot,
+                    admin_id,
+                    text,
+                    reply_markup=reply_markup,
+                    positional=positional,
+                )
+            except Exception as send_err:
+                fallback_markup = (
+                    _strip_tg_user_buttons(reply_markup) if _is_button_user_error(send_err) else None
+                )
+                if fallback_markup is None:
+                    raise
+                sent_msg = await send_telegram_message(
+                    bot,
+                    admin_id,
+                    text,
+                    reply_markup=fallback_markup if fallback_markup.inline_keyboard else None,
+                    positional=positional,
+                )
             if handled_keys is not None:
                 handled_keys.add(delivery_key)
             if handled_chats is not None:
@@ -165,6 +245,7 @@ async def notify_admins(
                 else:
                     errors.append(err_entry)
             else:
+                _record_retry_delay(retry_delays, err)
                 errors.append(err_entry)
             logger.log(
                 log_level,
@@ -188,6 +269,7 @@ async def notify_client_message(
     handled_chats: Optional[Set[int]] = None,
     handled_keys: Optional[Set[str]] = None,
     permanent_errors: Optional[List[str]] = None,
+    retry_delays: Optional[List[int]] = None,
 ) -> List[str]:
     target_tg_id = client_telegram_id
     if target_tg_id is None and booking.client_user:
@@ -228,6 +310,7 @@ async def notify_client_message(
             if permanent_errors is not None:
                 permanent_errors.append(err_entry)
                 return []
+        _record_retry_delay(retry_delays, err)
         return [err_entry]
 
 
@@ -245,6 +328,7 @@ async def broadcast_to_free_masters(
     handled_chats: Optional[Set[int]] = None,
     handled_keys: Optional[Set[str]] = None,
     permanent_errors: Optional[List[str]] = None,
+    retry_delays: Optional[List[int]] = None,
 ) -> List[str]:
     errors: List[str] = []
     masters = free_masters
@@ -295,6 +379,7 @@ async def broadcast_to_free_masters(
                 else:
                     errors.append(err_entry)
             else:
+                _record_retry_delay(retry_delays, err)
                 errors.append(err_entry)
             logger.log(
                 log_level,
@@ -317,6 +402,7 @@ async def notify_assigned_master(
     handled_chats: Optional[Set[int]] = None,
     handled_keys: Optional[Set[str]] = None,
     permanent_errors: Optional[List[str]] = None,
+    retry_delays: Optional[List[int]] = None,
     log_level: int = logging.WARNING,
 ) -> List[str]:
     if not booking.master or not booking.master.telegram_id:
@@ -367,6 +453,7 @@ async def notify_assigned_master(
             if permanent_errors is not None:
                 permanent_errors.append(err_entry)
                 return []
+        _record_retry_delay(retry_delays, err)
         return [err_entry]
 
 
@@ -378,6 +465,7 @@ async def sync_booking_messages(
     skip_keys: Optional[Set[Any]] = None,
     handled_keys: Optional[Set[str]] = None,
     permanent_errors: Optional[List[str]] = None,
+    retry_delays: Optional[List[int]] = None,
 ) -> List[str]:
     """Update all tracked Telegram admin/master/claim cards to match the current booking state."""
     if not bot:
@@ -430,13 +518,27 @@ async def sync_booking_messages(
                     booking.status,
                     client_telegram_id=booking.client_user.telegram_id if booking.client_user else None,
                 )
-                await bot.edit_message_text(
-                    chat_id=tm.chat_id,
-                    message_id=tm.message_id,
-                    text=card_text,
-                    reply_markup=kb,
-                    parse_mode="HTML",
-                )
+                try:
+                    await bot.edit_message_text(
+                        chat_id=tm.chat_id,
+                        message_id=tm.message_id,
+                        text=card_text,
+                        reply_markup=kb,
+                        parse_mode="HTML",
+                    )
+                except Exception as edit_err:
+                    fallback_kb = (
+                        _strip_tg_user_buttons(kb) if _is_button_user_error(edit_err) else None
+                    )
+                    if fallback_kb is None:
+                        raise
+                    await bot.edit_message_text(
+                        chat_id=tm.chat_id,
+                        message_id=tm.message_id,
+                        text=card_text,
+                        reply_markup=fallback_kb if fallback_kb.inline_keyboard else None,
+                        parse_mode="HTML",
+                    )
             elif tm.kind == "master_card":
                 is_assigned = booking.master is not None and booking.master.telegram_id == tm.chat_id
                 is_actionable = booking.status in ("pending", "confirmed")
@@ -493,6 +595,7 @@ async def sync_booking_messages(
                 else:
                     errors.append(err_entry)
             else:
+                _record_retry_delay(retry_delays, e)
                 logger.warning(f"Could not sync booking message {tm.message_id} in chat {tm.chat_id}: {e}")
                 errors.append(err_entry)
     return errors

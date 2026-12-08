@@ -20,7 +20,7 @@ from notifiers.booking_notifier import (
     notify_master_claimed,
     notify_master_declined,
 )
-from notifiers.outbox_store import claim_outbox_entry, fetch_due_outbox_entries
+from notifiers.outbox_store import claim_outbox_with_lease, fetch_due_outbox_entries
 
 
 def _is_outbox_event_stale(
@@ -30,7 +30,7 @@ def _is_outbox_event_stale(
 ) -> bool:
     """Return True when a queued transitional notification has been superseded by a newer booking status."""
     expected_by_event = {
-        "booking_created": {"pending", "confirmed", "awaiting_client_choice"},
+        "booking_created": {"pending"},
         "manual_booking_created": {"confirmed"},
         "booking_confirmed": {"confirmed"},
         "booking_claimed": {"confirmed"},
@@ -70,7 +70,8 @@ async def process_notification_outbox(
     rows = await fetch_due_outbox_entries(session, limit=limit)
     processed = 0
     for entry in rows:
-        if not await claim_outbox_entry(session, entry.id):
+        lease_until = await claim_outbox_with_lease(session, entry.id)
+        if lease_until is None:
             continue
 
         booking = (
@@ -122,6 +123,7 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_keys=skip_keys,
                 _already_claimed=True,
+                _claimed_lease=lease_until,
             )
         elif entry.event_type == "manual_booking_created":
             await notify_manual_booking_created(
@@ -133,6 +135,7 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_keys=skip_keys,
                 _already_claimed=True,
+                _claimed_lease=lease_until,
             )
         elif entry.event_type == "booking_confirmed":
             await notify_booking_confirmed(
@@ -143,6 +146,7 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_keys=skip_keys,
                 _already_claimed=True,
+                _claimed_lease=lease_until,
             )
         elif entry.event_type == "booking_cancelled":
             await notify_booking_cancelled(
@@ -156,6 +160,7 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_keys=skip_keys,
                 _already_claimed=True,
+                _claimed_lease=lease_until,
             )
         elif entry.event_type == "booking_reassigned":
             await notify_booking_reassigned(
@@ -167,6 +172,7 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_keys=skip_keys,
                 _already_claimed=True,
+                _claimed_lease=lease_until,
             )
         elif entry.event_type == "booking_completed":
             await notify_booking_completed(
@@ -177,6 +183,7 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_keys=skip_keys,
                 _already_claimed=True,
+                _claimed_lease=lease_until,
             )
         elif entry.event_type == "booking_claimed":
             await notify_master_claimed(
@@ -189,6 +196,7 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_keys=skip_keys,
                 _already_claimed=True,
+                _claimed_lease=lease_until,
             )
         elif entry.event_type == "booking_declined":
             await notify_master_declined(
@@ -202,6 +210,7 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_keys=skip_keys,
                 _already_claimed=True,
+                _claimed_lease=lease_until,
             )
         elif entry.event_type == "client_accepted_any_master":
             await notify_client_accepted_any_master(
@@ -214,6 +223,7 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_keys=skip_keys,
                 _already_claimed=True,
+                _claimed_lease=lease_until,
             )
         elif entry.event_type == "booking_awaiting_broadcast":
             await notify_booking_awaiting_broadcast(
@@ -226,6 +236,7 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_keys=skip_keys,
                 _already_claimed=True,
+                _claimed_lease=lease_until,
             )
         elif entry.event_type == "booking_auto_assigned":
             await notify_booking_auto_assigned(
@@ -239,6 +250,7 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_keys=skip_keys,
                 _already_claimed=True,
+                _claimed_lease=lease_until,
             )
         elif entry.event_type == "booking_expired_cancelled":
             await notify_booking_expired_cancelled(
@@ -250,6 +262,7 @@ async def process_notification_outbox(
                 outbox_id=entry.id,
                 skip_keys=skip_keys,
                 _already_claimed=True,
+                _claimed_lease=lease_until,
             )
         else:
             entry.status = "failed"

@@ -1,14 +1,16 @@
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.booking_service import get_booking_with_relations
 from core.logger import setup_logger
 from core.models import Booking
-from notifiers.outbox_store import claim_outbox_if_needed, sync_outbox_delivery
+from notifiers.outbox_store import claim_outbox_lease_if_needed, sync_outbox_delivery
 from notifiers.telegram_transport import (
     broadcast_to_free_masters,
     notify_admins,
@@ -61,6 +63,7 @@ class _DeliveryContext:
     handled_keys: Set[str]
     errors: List[str] = field(default_factory=list)
     permanent_errors: List[str] = field(default_factory=list)
+    retry_delays: List[int] = field(default_factory=list)
 
     @property
     def tracking_kwargs(self) -> Dict[str, Any]:
@@ -68,6 +71,7 @@ class _DeliveryContext:
             "skip_keys": self.skip_keys,
             "handled_keys": self.handled_keys,
             "permanent_errors": self.permanent_errors,
+            "retry_delays": self.retry_delays,
         }
 
     async def sync_cards(self) -> None:
@@ -137,13 +141,17 @@ async def _run_outbox_notification(
     skip_chats: Optional[Set[int]],
     skip_keys: Optional[Set[Any]],
     already_claimed: bool,
+    claimed_lease: Optional[datetime] = None,
     error_label: str,
     error_level: int = logging.WARNING,
 ) -> None:
     if not bot or not booking:
         return
-    if not await claim_outbox_if_needed(session, outbox_id, already_claimed):
-        return
+    effective_lease = claimed_lease
+    if outbox_id is not None and not already_claimed and claimed_lease is None:
+        claimed, effective_lease = await claim_outbox_lease_if_needed(session, outbox_id, False)
+        if not claimed:
+            return
     effective_skip, handled_keys = _init_delivery_tracking(skip_chats, skip_keys)
     ctx = _DeliveryContext(
         session=session,
@@ -157,7 +165,8 @@ async def _run_outbox_notification(
     except Exception as err:
         ctx.errors.append(f"unexpected:{err}")
         logger.log(error_level, f"{error_label}: {err}", exc_info=(error_level >= logging.ERROR))
-    await sync_outbox_delivery(
+    max_retry_after = max(ctx.retry_delays) if ctx.retry_delays else None
+    synced = await sync_outbox_delivery(
         session,
         booking.id,
         event_type,
@@ -165,7 +174,15 @@ async def _run_outbox_notification(
         outbox_id=outbox_id,
         handled_keys=ctx.handled_keys,
         permanent_errors=ctx.permanent_errors,
+        retry_after=max_retry_after,
+        expected_lease=effective_lease,
     )
+    if not synced and session.in_transaction():
+        try:
+            await session.commit()
+        except SQLAlchemyError as db_err:
+            await session.rollback()
+            logger.warning(f"Failed to commit notification side effects for booking #{booking.id}: {db_err}")
 
 
 async def notify_booking_created(
@@ -179,6 +196,7 @@ async def notify_booking_created(
     skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
+    _claimed_lease: Optional[datetime] = None,
 ) -> None:
     """Notify admins, target/free masters, and client about a newly created booking."""
 
@@ -220,6 +238,7 @@ async def notify_booking_created(
         skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
+        claimed_lease=_claimed_lease,
         error_label=f"Notification error for created booking #{booking.id}" if booking else "Notification error",
     )
 
@@ -234,6 +253,7 @@ async def notify_booking_confirmed(
     skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
+    _claimed_lease: Optional[datetime] = None,
 ) -> None:
     """Sync tracked cards (if requested) and notify client about booking confirmation."""
 
@@ -252,6 +272,7 @@ async def notify_booking_confirmed(
         skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
+        claimed_lease=_claimed_lease,
         error_label=f"Confirmation notification error for booking #{booking.id}" if booking else "Confirmation notification error",
     )
 
@@ -269,6 +290,7 @@ async def notify_booking_cancelled(
     skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
+    _claimed_lease: Optional[datetime] = None,
 ) -> None:
     """Sync tracked cards and alert admins/client about booking cancellation."""
 
@@ -291,6 +313,7 @@ async def notify_booking_cancelled(
         skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
+        claimed_lease=_claimed_lease,
         error_label=f"Cancellation notification error for booking #{booking.id}" if booking else "Cancellation notification error",
     )
 
@@ -306,6 +329,7 @@ async def notify_manual_booking_created(
     skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
+    _claimed_lease: Optional[datetime] = None,
 ) -> None:
     """Notify peer admins and assigned master about an admin-created confirmed booking."""
 
@@ -326,6 +350,7 @@ async def notify_manual_booking_created(
         skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
+        claimed_lease=_claimed_lease,
         error_label="Failed to send admin/master manual booking notification",
     )
 
@@ -341,11 +366,12 @@ async def notify_booking_reassigned(
     skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
+    _claimed_lease: Optional[datetime] = None,
 ) -> None:
     """Notify newly assigned master, client, and sync existing booking cards."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
-        await ctx.notify_master(is_auto=False, dedup_sent=dedup_sent)
+        await ctx.notify_master(is_auto=False, dedup_sent=False)
         await ctx.notify_client(notification_booking_confirmed(booking), positional=True)
         if sync_cards:
             await ctx.sync_cards()
@@ -360,6 +386,7 @@ async def notify_booking_reassigned(
         skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
+        claimed_lease=_claimed_lease,
         error_label=f"Reassignment notification error for booking #{booking.id}" if booking else "Reassignment notification error",
     )
 
@@ -374,6 +401,7 @@ async def notify_booking_completed(
     skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
+    _claimed_lease: Optional[datetime] = None,
 ) -> None:
     """Sync tracked booking cards when a booking is marked as completed."""
 
@@ -391,6 +419,7 @@ async def notify_booking_completed(
         skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
+        claimed_lease=_claimed_lease,
         error_label=f"Completion card sync error for booking #{booking.id}" if booking else "Completion card sync error",
     )
 
@@ -407,6 +436,7 @@ async def notify_client_accepted_any_master(
     skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
+    _claimed_lease: Optional[datetime] = None,
 ) -> None:
     """Sync cards and broadcast open booking to remaining free masters."""
 
@@ -428,6 +458,7 @@ async def notify_client_accepted_any_master(
         skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
+        claimed_lease=_claimed_lease,
         error_label=f"Client-accept-any notification error for booking #{booking.id}" if booking else "Client-accept-any notification error",
     )
 
@@ -444,6 +475,7 @@ async def notify_master_claimed(
     skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
+    _claimed_lease: Optional[datetime] = None,
 ) -> None:
     """Notify client and peer admins when a master claims a broadcast booking."""
 
@@ -468,6 +500,7 @@ async def notify_master_claimed(
         skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
+        claimed_lease=_claimed_lease,
         error_label=f"Master claim notification error for booking #{booking.id}" if booking else "Master claim notification error",
     )
 
@@ -485,6 +518,7 @@ async def notify_master_declined(
     skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
+    _claimed_lease: Optional[datetime] = None,
 ) -> None:
     """Dispatch notifications for declined_specific, declined_any, and all_declined flows."""
 
@@ -527,6 +561,7 @@ async def notify_master_declined(
         skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
+        claimed_lease=_claimed_lease,
         error_label=f"Master decline notification error for booking #{booking.id}" if booking else "Master decline notification error",
     )
 
@@ -544,6 +579,7 @@ async def notify_booking_awaiting_broadcast(
     skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
+    _claimed_lease: Optional[datetime] = None,
 ) -> None:
     """Sync cards and broadcast an expired awaiting_client_choice booking to free masters."""
 
@@ -567,6 +603,7 @@ async def notify_booking_awaiting_broadcast(
         skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
+        claimed_lease=_claimed_lease,
         error_label=f"Expired awaiting broadcast error for booking #{booking.id}" if booking else "Expired awaiting broadcast error",
         error_level=logging.ERROR,
     )
@@ -586,6 +623,7 @@ async def notify_booking_auto_assigned(
     skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
+    _claimed_lease: Optional[datetime] = None,
 ) -> None:
     """Notify auto-assigned master, client, and admins upon assignment timeout."""
 
@@ -624,6 +662,7 @@ async def notify_booking_auto_assigned(
         skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
+        claimed_lease=_claimed_lease,
         error_label=f"Auto-assignment notification error for booking #{booking.id}" if booking else "Auto-assignment notification error",
         error_level=logging.ERROR,
     )
@@ -640,6 +679,7 @@ async def notify_booking_expired_cancelled(
     skip_chats: Optional[Set[int]] = None,
     skip_keys: Optional[Set[Any]] = None,
     _already_claimed: bool = False,
+    _claimed_lease: Optional[datetime] = None,
 ) -> None:
     """Notify client and admins when an expired booking is cancelled."""
 
@@ -668,6 +708,7 @@ async def notify_booking_expired_cancelled(
         skip_chats=skip_chats,
         skip_keys=skip_keys,
         already_claimed=_already_claimed,
+        claimed_lease=_claimed_lease,
         error_label=f"Expired cancellation notification error for booking #{booking.id}" if booking else "Expired cancellation notification error",
         error_level=logging.ERROR,
     )
