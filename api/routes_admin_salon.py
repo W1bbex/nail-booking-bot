@@ -21,7 +21,7 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 async def api_admin_get_salon(
     admin_user: User = Depends(require_admin),
 ) -> dict:
-    return {"salon": settings.salon, "booking_rules": settings.booking}
+    return {"salon": dict(settings.salon), "booking_rules": dict(settings.booking)}
 
 
 @router.put("/salon", response_model=AdminSalonUpdateResponse)
@@ -34,7 +34,7 @@ async def api_admin_update_salon(
         raise HTTPException(status_code=400, detail="Нет данных для обновления")
     try:
         updated = await asyncio.to_thread(update_salon_settings, update_data)
-        return {"success": True, "salon": updated, "booking_rules": settings.booking}
+        return {"success": True, "salon": updated, "booking_rules": dict(settings.booking)}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception:

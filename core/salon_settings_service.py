@@ -88,11 +88,9 @@ def update_salon_settings(
                 json.dump(raw_config, f, ensure_ascii=False, indent=2)
             os.replace(tmp_path, target_path)
             tmp_path = None
-            settings.salon.clear()
-            settings.salon.update(new_salon)
+            settings.salon = new_salon
             if target_hours is not None:
-                settings.booking.clear()
-                settings.booking.update(new_booking)
+                settings.booking = new_booking
             logger.info("Salon settings updated and persisted to config.json")
         except Exception as e:
             if tmp_path and os.path.exists(tmp_path):
@@ -102,4 +100,4 @@ def update_salon_settings(
                     pass
             logger.error(f"Failed to persist salon settings to config.json: {e}")
             raise
-        return dict(settings.salon)
+        return dict(new_salon)

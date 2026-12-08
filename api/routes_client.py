@@ -49,8 +49,8 @@ router = APIRouter(prefix="/api", tags=["client"])
 @router.get("/salon", response_model=SalonInfoResponse)
 async def get_salon_info() -> dict:
     return {
-        "salon": settings.salon,
-        "booking_rules": settings.booking,
+        "salon": dict(settings.salon),
+        "booking_rules": dict(settings.booking),
         "server": {
             "dev_mode": settings.dev_mode,
             "public_url": settings.public_url,

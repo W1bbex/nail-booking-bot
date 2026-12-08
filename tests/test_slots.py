@@ -472,3 +472,38 @@ def test_update_salon_settings_concurrent_threads_do_not_lose_updates(tmp_path, 
     assert persisted["salon"]["phone"] == "+7 (999) 777-88-99"
     assert salon_svc.settings.salon["address"] == "Ул. Первая, 1"
     assert salon_svc.settings.salon["phone"] == "+7 (999) 777-88-99"
+
+
+def test_update_salon_settings_replaces_dict_without_empty_window(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time as time_mod
+
+    import core.salon_settings_service as salon_svc
+
+    cfg_path = tmp_path / "salon_atomic_read.json"
+    cfg_path.write_text(json.dumps({"salon": {"name": "Initial Studio"}}), encoding="utf-8")
+    monkeypatch.setattr(salon_svc.settings, "salon", {"name": "Initial Studio"})
+
+    seen_empty = False
+    stop_flag = threading.Event()
+
+    def reader():
+        nonlocal seen_empty
+        while not stop_flag.is_set():
+            snap = dict(salon_svc.settings.salon)
+            if "name" not in snap:
+                seen_empty = True
+                break
+            time_mod.sleep(0)
+
+    t = threading.Thread(target=reader)
+    t.start()
+    try:
+        for i in range(15):
+            salon_svc.update_salon_settings({"name": f"Studio {i}"}, cfg_path)
+    finally:
+        stop_flag.set()
+        t.join(timeout=5)
+
+    assert seen_empty is False
