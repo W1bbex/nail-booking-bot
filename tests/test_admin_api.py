@@ -225,7 +225,19 @@ async def test_manual_booking_phone_normalization_and_master_notification(client
 
     b = await db_session.get(Booking, b_id)
     assert b is not None
-    assert b.client_user_id == 1
+    assert b.client_user_id != 1
+
+    from core.models import User
+
+    manual_user = await db_session.get(User, b.client_user_id)
+    assert manual_user is not None
+    assert manual_user.telegram_id < 0
+    assert manual_user.phone == "+79991112233"
+
+    # Real user sharing the same unverified phone must NOT see or cancel the manual booking
+    my_bookings_res = await client.get("/api/bookings", headers={"X-Dev-User-Id": "999000101"})
+    assert my_bookings_res.status_code == 200
+    assert all(item["id"] != b_id for item in my_bookings_res.json())
 
     sent_chats = [call.kwargs.get("chat_id") or (call.args[0] if call.args else None) for call in mock_bot.send_message.call_args_list]
     assert 99912345 in sent_chats

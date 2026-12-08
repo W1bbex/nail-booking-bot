@@ -105,8 +105,8 @@ async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -
         existing_client = (
             await session.execute(
                 select(User)
-                .where(User.phone.in_(phone_candidates))
-                .order_by((User.telegram_id > 0).desc(), User.id.asc())
+                .where(User.telegram_id < 0, User.phone.in_(phone_candidates))
+                .order_by(User.id.asc())
             )
         ).scalars().first()
         if existing_client is not None:
@@ -116,8 +116,8 @@ async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -
         users_with_phone = (
             await session.execute(
                 select(User)
-                .where(User.phone.is_not(None))
-                .order_by((User.telegram_id > 0).desc(), User.id.asc())
+                .where(User.telegram_id < 0, User.phone.is_not(None))
+                .order_by(User.id.asc())
             )
         ).scalars().all()
         for existing_user in users_with_phone:

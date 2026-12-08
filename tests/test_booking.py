@@ -347,7 +347,7 @@ async def test_any_master_walk_in_respects_ignore_lead_time(db_session: AsyncSes
 
 
 @pytest.mark.asyncio
-async def test_manual_booking_matches_real_client_with_formatted_phone(db_session: AsyncSession):
+async def test_manual_booking_isolates_virtual_profiles_by_formatted_phone(db_session: AsyncSession):
     from sqlalchemy import select
 
     from core.booking_service import resolve_manual_client_telegram_id
@@ -355,8 +355,8 @@ async def test_manual_booking_matches_real_client_with_formatted_phone(db_sessio
 
     target_date = get_salon_now().date() + timedelta(days=3)
 
-    # 1. Online booking normalizes stored client_phone & User.phone
-    booking = (
+    # 1. Real Telegram client records an unverified phone via online booking
+    real_booking = (
         await create_booking(
             session=db_session,
             client_telegram_id=888777666,
@@ -368,30 +368,53 @@ async def test_manual_booking_matches_real_client_with_formatted_phone(db_sessio
             start_time=time(10, 0),
         )
     ).booking
-    assert booking.client_phone == "+79991234567"
+    assert real_booking.client_phone == "+79991234567"
 
     user_row = (
         await db_session.execute(select(User).where(User.telegram_id == 888777666))
     ).scalar_one()
     assert user_row.phone == "+79991234567"
 
+    # Manual booking lookup must allocate an isolated virtual profile, NOT hijack telegram_id > 0
     resolved = await resolve_manual_client_telegram_id(db_session, "89991234567")
-    assert resolved == 888777666
+    assert resolved < 0
+    assert resolved != 888777666
 
-    # 2. Legacy formatted User.phone already in DB still resolves without virtual duplicate
-    legacy_user = User(
-        telegram_id=888777667,
-        full_name="Легаси Клиент",
+    manual_booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=resolved,
+            client_name="Ручная Клиентка",
+            client_phone="+79991234567",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date + timedelta(days=1),
+            start_time=time(10, 0),
+            comment="Приватный комментарий админа",
+            auto_confirm=True,
+        )
+    ).booking
+    assert manual_booking.client_user_id != user_row.id
+
+    with pytest.raises(PermissionError):
+        await cancel_booking(db_session, manual_booking.id, actor_telegram_id=888777666)
+
+    # 2. Subsequent manual bookings for the same normalized phone reuse the virtual profile
+    reused = await resolve_manual_client_telegram_id(db_session, "+7 (999) 123-45-67")
+    assert reused == resolved
+
+    # Legacy formatted virtual profile in DB still resolves without creating duplicates
+    legacy_virtual = User(
+        telegram_id=-9997654321,
+        full_name="Легаси Офлайн Клиент",
         phone="+7 (999) 765-43-21",
         role="client",
     )
-    db_session.add(legacy_user)
+    db_session.add(legacy_virtual)
     await db_session.commit()
 
     legacy_resolved = await resolve_manual_client_telegram_id(db_session, "89997654321")
-    assert legacy_resolved == 888777667
-    all_users = (await db_session.execute(select(User))).scalars().all()
-    assert all(u.telegram_id > 0 for u in all_users)
+    assert legacy_resolved == -9997654321
 
 
 @pytest.mark.asyncio
