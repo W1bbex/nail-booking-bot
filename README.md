@@ -56,7 +56,9 @@ nail-booking-bot/
 │   ├── database.py         # aiosqlite + SQLAlchemy 2.0 движок, сессии и WAL-закрытие
 │   ├── models.py           # Модели User, Master, Service, Booking, BlockedInterval
 │   ├── booking_lock.py     # Единый асинхронный мьютекс операций расписания и каталога
-│   ├── booking_service.py  # Жизненный цикл заявки, Outbox и защита от двойной записи
+│   ├── booking_service.py  # Создание, отмена, подтверждение, завершение и запросы заявок
+│   ├── booking_assignment_service.py # Принятие, отказы, клиентский выбор и переназначение мастеров
+│   ├── booking_expiration_service.py # Фоновая обработка истёкших заявок и дедлайнов
 │   ├── catalog_service.py  # CRUD мастеров/услуг и привязка аккаунтов мастеров
 │   ├── schedule_service.py # Блокировки интервалов, балансировка нагрузки и расписание дня
 │   ├── salon_settings_service.py # Атомарное обновление настроек студии в config.json
@@ -65,14 +67,18 @@ nail-booking-bot/
 │   ├── exceptions.py       # Доменные исключения (BookingConflictError и др.)
 │   ├── validation.py       # Общая валидация телефонов, времени и границ интервалов
 │   ├── security.py         # Валидация HMAC-SHA256 Telegram initData + RBAC
+│   ├── sqlite_errors.py    # Распознавание кодов и триггеров целостности SQLite
 │   ├── lock.py             # Single-instance guard (bot.lock)
 │   ├── backup.py           # Ротируемые бэкапы SQLite (max 7 копий, без разрастания)
 │   └── logger.py           # Ротируемое логирование (10 МБ, 5 файлов)
 ├── notifiers/              # Изолированный транспорт уведомлений
-│   └── booking_notifier.py # Доставка карточек визитов, outbox и синхронизация сообщений
+│   ├── booking_notifier.py # Оркестрация уведомлений и ретраи outbox
+│   ├── outbox_store.py     # Атомарное чтение, аренда (lease) и фиксация outbox
+│   ├── outbox_worker.py    # Фоновая доставка и пропуск устаревших событий outbox
+│   └── telegram_transport.py # Отправка и синхронизация сообщений/карточек Telegram
 ├── api/
 │   ├── app.py              # FastAPI приложение, lifespan, статика Mini App
-│   ├── dependencies.py     # Проверка initData, RBAC и зависимостей роутов
+│   ├── dependencies.py     # DI-зависимости роутов (get_bot из app.state)
 │   ├── schemas.py          # Pydantic-схемы запросов и ответов API
 │   ├── admin_common.py     # Маппинг доменных ошибок в HTTPException
 │   ├── routes_client.py    # Клиентские эндпоинты (/api/services, /api/slots, /api/bookings)
@@ -84,17 +90,21 @@ nail-booking-bot/
 │   ├── icons.py            # Типографические бейджи статусов по tg-bot-ui
 │   ├── formatters.py       # Деревья box-drawing (├ └), форматирование цен и дат
 │   ├── dashboards.py       # Генераторы текстов сообщений и карточек
+│   ├── notifications.py    # Тексты клиентских и админских уведомлений
 │   └── keyboards.py        # InlineKeyboards (стили, WebApp кнопки)
 ├── handlers/
 │   ├── client.py           # Тонкие обработчики команд (/start, /book, /bookings, /services...)
 │   ├── master.py           # Обработчики для мастеров (подтверждение, отказ, /schedule)
 │   ├── admin.py            # Админ-панель (/admin, /block, /unblock, /backup, callbacks)
 │   ├── admin_catalog.py    # FSM управления услугами, ценами и каталогом
-│   └── admin_manual_booking.py # FSM пошаговой ручной записи клиента администратором
+│   ├── admin_manual_booking.py # FSM пошаговой ручной записи клиента администратором
+│   └── telegram_utils.py   # Безопасное редактирование сообщений (safe_edit_text)
 ├── miniapp/                # Telegram Mini App (клиент + админ-панель)
 │   ├── index.html          # Разметка пошаговой записи и админ-модалок
 │   ├── styles.css          # Beauty-минимализм, адаптив, светлая/тёмная тема
-│   ├── app.js              # Клиентский движок и интеграция с Telegram WebApp
+│   ├── app.js              # Ядро Mini App, API-клиент, инициализация и навигация
+│   ├── client_booking.js   # Пошаговый клиентский сценарий записи и выбора слота
+│   ├── client_bookings.js  # Вкладка «Мои записи» и отмена визита
 │   ├── admin.js            # Админский модуль навигации и расписания
 │   ├── admin_analytics.js  # Админский модуль дневной аналитики
 │   ├── admin_services.js   # Админский модуль управления каталогом услуг
@@ -140,8 +150,10 @@ pip install -r requirements.txt
 pip install -r requirements-dev.txt   # зависимости для запуска тестов
 ```
 
-### 2. Запуск регрессионных тестов
+### 2. Запуск регрессионных тестов и проверок качества
 ```powershell
+ruff check .
+mypy core api handlers notifiers ui bot.py launcher.py
 pytest tests/ -v
 ```
 Тесты проверяют:

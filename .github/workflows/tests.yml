@@ -34,6 +34,10 @@ jobs:
       run: |
         ruff check .
 
+    - name: Typecheck with mypy
+      run: |
+        mypy core api handlers notifiers ui bot.py launcher.py
+
     - name: Run test suite
       run: |
         pytest -q --junitxml=junit.xml
