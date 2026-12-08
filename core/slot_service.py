@@ -68,8 +68,8 @@ def _calculate_master_slots(
     work_start = time(start_hour, 0)
     work_end = time(end_hour, 0)
 
-    is_today = target_date == current_dt.date()
     min_lead_minutes = 0 if ignore_lead_time else int(settings.booking.get("min_lead_minutes", 30))
+    earliest_allowed = current_dt + timedelta(minutes=min_lead_minutes)
 
     slots: List[Dict[str, Any]] = []
     cursor_dt = datetime.combine(target_date, work_start)
@@ -79,12 +79,10 @@ def _calculate_master_slots(
         slot_start_time = cursor_dt.time()
         slot_end_time = (cursor_dt + timedelta(minutes=duration_minutes)).time()
 
-        # Check if in past
-        if is_today:
-            earliest_allowed = current_dt + timedelta(minutes=min_lead_minutes)
-            if cursor_dt < earliest_allowed:
-                cursor_dt += timedelta(minutes=step_minutes)
-                continue
+        # Check if in past or inside lead-time window (also covers midnight crossings)
+        if cursor_dt < earliest_allowed:
+            cursor_dt += timedelta(minutes=step_minutes)
+            continue
 
         # Check overlapping bookings: [slot_start, slot_end) vs [b_start, b_end)
         has_booking_conflict = False

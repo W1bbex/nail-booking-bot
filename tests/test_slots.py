@@ -507,3 +507,54 @@ def test_update_salon_settings_replaces_dict_without_empty_window(tmp_path, monk
         t.join(timeout=5)
 
     assert seen_empty is False
+
+
+@pytest.mark.asyncio
+async def test_slots_enforce_min_lead_time_across_midnight(db_session, monkeypatch):
+    from datetime import date, datetime, time, timedelta
+
+    from core.booking_service import create_booking
+    from core.config import settings
+    from core.slot_service import get_available_slots
+
+    today = date(2026, 12, 10)
+    tomorrow = today + timedelta(days=1)
+    now_late = datetime.combine(today, time(23, 50))
+
+    monkeypatch.setitem(settings.booking, "work_start_hour", 0)
+    monkeypatch.setitem(settings.booking, "work_end_hour", 4)
+    monkeypatch.setitem(settings.booking, "min_lead_minutes", 30)
+    monkeypatch.setitem(settings.booking, "slot_step_minutes", 30)
+    monkeypatch.setattr("core.slot_service.get_salon_now", lambda: now_late)
+    monkeypatch.setattr("core.booking_service.get_salon_now", lambda: now_late)
+
+    slots = await get_available_slots(db_session, master_id=1, service_id=2, target_date=tomorrow)
+    start_times = {s["start_time"] for s in slots if s.get("available", True)}
+    assert "00:00" not in start_times
+    assert "00:30" in start_times
+
+    with pytest.raises(ValueError, match="минимум за 30 минут"):
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Ночной Клиент",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=2,
+            booking_date=tomorrow,
+            start_time=time(0, 0),
+        )
+
+    ok_booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Ночной Клиент",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=2,
+            booking_date=tomorrow,
+            start_time=time(0, 30),
+        )
+    ).booking
+    assert ok_booking.id is not None
