@@ -127,6 +127,7 @@ async def api_admin_update_service(
             price=payload.price,
             is_active=payload.is_active,
             admin_telegram_id=admin_user.telegram_id,
+            clear_description=("description" in payload.model_fields_set and payload.description is None),
         )
         return {
             "success": True,

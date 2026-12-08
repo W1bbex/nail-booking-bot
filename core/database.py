@@ -64,12 +64,22 @@ async def init_db() -> None:
         if not res_m.scalar_one_or_none():
             logger.info("Seeding initial masters...")
             for m_data in settings.initial_masters:
+                raw_tg_username = m_data.get("telegram_username")
+                tg_username = (
+                    raw_tg_username.strip().lstrip("@")
+                    if isinstance(raw_tg_username, str) and raw_tg_username.strip()
+                    else None
+                )
+                raw_tg_id = m_data.get("telegram_id")
+                tg_id = raw_tg_id if isinstance(raw_tg_id, int) and not isinstance(raw_tg_id, bool) else None
                 master = Master(
                     id=m_data.get("id"),
                     full_name=m_data["full_name"],
                     specialization=m_data.get("specialization", ""),
                     experience_years=m_data.get("experience_years", 3),
                     is_active=m_data.get("is_active", True),
+                    telegram_username=tg_username,
+                    telegram_id=tg_id,
                 )
                 session.add(master)
             await session.commit()

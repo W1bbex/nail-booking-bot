@@ -272,6 +272,8 @@ async def update_service(
     price: Optional[float | Decimal] = None,
     is_active: Optional[bool] = None,
     admin_telegram_id: Optional[int] = None,
+    *,
+    clear_description: bool = False,
 ) -> Service:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
@@ -291,7 +293,9 @@ async def update_service(
         if not clean_name:
             raise ValueError("Название услуги не может быть пустым")
         service.name = clean_name
-    if description is not None:
+    if clear_description:
+        service.description = None
+    elif description is not None:
         clean_desc = description.strip()
         service.description = clean_desc if clean_desc else None
     if duration_minutes is not None:
@@ -451,6 +455,7 @@ async def bind_master_by_telegram(
         )
         session.add(user)
 
+    master_id = master.id
     try:
         await session.commit()
     except IntegrityError as exc:
@@ -461,10 +466,45 @@ async def bind_master_by_telegram(
             "UNIQUE constraint failed: masters.telegram_id",
         ):
             logger.warning(
-                f"Concurrent bind conflict for Master #{master.id} (@{clean_name}, telegram_id={telegram_id})"
+                f"Concurrent bind conflict for Master #{master_id} (@{clean_name}, telegram_id={telegram_id})"
             )
             return None
-        raise
+        if not matches_sqlite_constraint(
+            exc,
+            sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+            "UNIQUE constraint failed: users.telegram_id",
+        ):
+            raise
+        master_ref = (
+            await session.execute(
+                select(Master).where(Master.id == master_id, Master.archived_at.is_(None))
+            )
+        ).scalar_one_or_none()
+        existing_user = (
+            await session.execute(select(User).where(User.telegram_id == telegram_id))
+        ).scalar_one_or_none()
+        if master_ref is None or existing_user is None:
+            raise
+        if master_ref.telegram_id is not None and master_ref.telegram_id != telegram_id:
+            return None
+        master_ref.telegram_id = telegram_id
+        if not settings.is_admin(telegram_id):
+            existing_user.role = "master"
+        try:
+            await session.commit()
+        except IntegrityError as retry_exc:
+            await session.rollback()
+            if matches_sqlite_constraint(
+                retry_exc,
+                sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+                "UNIQUE constraint failed: masters.telegram_id",
+            ):
+                logger.warning(
+                    f"Concurrent bind conflict for Master #{master_id} (@{clean_name}, telegram_id={telegram_id})"
+                )
+                return None
+            raise
+        master = master_ref
     await session.refresh(master)
     logger.info(f"Master #{master.id} '{master.full_name}' successfully bound to telegram_id {telegram_id} (@{clean_name})")
     return master

@@ -229,3 +229,40 @@ async def test_manual_booking_phone_normalization_and_master_notification(client
 
     sent_chats = [call.kwargs.get("chat_id") or (call.args[0] if call.args else None) for call in mock_bot.send_message.call_args_list]
     assert 99912345 in sent_chats
+
+
+@pytest.mark.asyncio
+async def test_update_service_clears_description_on_null_payload(client):
+    headers = {"X-Dev-User-Id": "5568814893"}
+    created = await client.post(
+        "/api/admin/services",
+        json={
+            "category": "Уход",
+            "name": "SPA-маникюр",
+            "description": "Старое описание",
+            "duration_minutes": 60,
+            "price": 1900,
+        },
+        headers=headers,
+    )
+    assert created.status_code == 200
+    service_id = created.json()["id"]
+    assert created.json()["description"] == "Старое описание"
+
+    # Partial update without 'description' preserves existing value
+    kept = await client.put(
+        f"/api/admin/services/{service_id}",
+        json={"name": "SPA-маникюр Pro"},
+        headers=headers,
+    )
+    assert kept.status_code == 200
+    assert kept.json()["description"] == "Старое описание"
+
+    # Explicit null clears stored description
+    cleared = await client.put(
+        f"/api/admin/services/{service_id}",
+        json={"description": None},
+        headers=headers,
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["description"] is None
