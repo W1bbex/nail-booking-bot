@@ -1,7 +1,7 @@
 import asyncio
 import signal
 import sys
-from typing import Any
+from typing import Any, Callable
 
 import uvicorn
 from aiogram import Bot, Dispatcher
@@ -74,6 +74,23 @@ async def booking_watchdog_loop(bot: Bot | None, stop_event: asyncio.Event) -> N
             await asyncio.wait_for(stop_event.wait(), timeout=30.0)
         except asyncio.TimeoutError:
             pass
+
+
+def _register_shutdown_signals(
+    loop: asyncio.AbstractEventLoop,
+    on_signal: Callable[[], None],
+) -> None:
+    """Register OS shutdown handlers, including SIGBREAK for Windows launcher stops."""
+    if sys.platform == "win32":
+        sigbreak = getattr(signal, "SIGBREAK", None)
+        if sigbreak is not None:
+            def _win_sigbreak_handler(_signum: int, _frame: Any) -> None:
+                loop.call_soon_threadsafe(on_signal)
+
+            signal.signal(sigbreak, _win_sigbreak_handler)
+    else:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, on_signal)
 
 
 async def wait_for_db_ready(
@@ -176,10 +193,7 @@ async def main() -> None:
         logger.info("Shutdown signal received. Finalizing gracefully...")
         stop_event.set()
 
-    if sys.platform != "win32":
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, _signal_handler)
+    _register_shutdown_signals(asyncio.get_running_loop(), _signal_handler)
 
     stop_task = asyncio.create_task(stop_event.wait())
     watchdog_task = asyncio.create_task(booking_watchdog_loop(bot, stop_event))

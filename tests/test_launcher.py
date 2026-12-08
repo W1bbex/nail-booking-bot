@@ -224,3 +224,37 @@ def test_launcher_preview_handles_missing_config_cleanly(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Файл конфигурации не найден" in out
     assert popen_called is False
+
+
+def test_register_shutdown_signals_registers_sigbreak_on_win32(monkeypatch):
+    import bot as bot_module
+
+    registered = {}
+
+    class FakeLoop:
+        def __init__(self):
+            self.scheduled = []
+
+        def call_soon_threadsafe(self, fn):
+            self.scheduled.append(fn)
+            fn()
+
+        def add_signal_handler(self, sig, fn):
+            raise AssertionError("add_signal_handler should not run on win32")
+
+    fake_loop = FakeLoop()
+    called = []
+    monkeypatch.setattr(bot_module.sys, "platform", "win32")
+    monkeypatch.setattr(bot_module.signal, "SIGBREAK", 21, raising=False)
+    monkeypatch.setattr(
+        bot_module.signal,
+        "signal",
+        lambda sig, handler: registered.setdefault(sig, handler),
+    )
+
+    bot_module._register_shutdown_signals(fake_loop, lambda: called.append("stopped"))
+
+    assert 21 in registered
+    registered[21](21, None)
+    assert called == ["stopped"]
+    assert len(fake_loop.scheduled) == 1
