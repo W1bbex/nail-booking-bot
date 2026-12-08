@@ -934,3 +934,31 @@ async def test_bind_master_by_telegram_handles_concurrent_user_creation(
 
     user_row = (await db_session.execute(select(User).where(User.telegram_id == tg_id))).scalar_one()
     assert user_row.role == "master"
+
+
+@pytest.mark.asyncio
+async def test_process_expired_bookings_cancels_past_direct_master_pending(db_session: AsyncSession):
+    now_m = get_salon_now()
+    future_date = now_m.date() + timedelta(days=3)
+    direct_pending = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Конкретный Мастер",
+            client_phone="+79990001122",
+            master_id=1,
+            service_id=1,
+            booking_date=future_date,
+            start_time=time(11, 0),
+        )
+    ).booking
+    assert direct_pending.is_any_master is False
+    assert direct_pending.assignment_deadline is None
+
+    direct_pending.booking_date = now_m.date() - timedelta(days=1)
+    await db_session.commit()
+
+    processed = await process_expired_bookings(db_session, bot=None)
+    assert processed >= 1
+    await db_session.refresh(direct_pending)
+    assert direct_pending.status == "cancelled_by_admin"

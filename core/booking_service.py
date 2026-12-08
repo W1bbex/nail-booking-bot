@@ -668,6 +668,9 @@ async def confirm_booking(
         if booking.status != "pending":
             raise ValueError(f"Невозможно подтвердить запись в статусе '{booking.status}'")
 
+        if datetime.combine(booking.booking_date, booking.start_time) <= get_salon_now():
+            raise ValueError("Нельзя подтвердить просроченную запись после времени её начала")
+
         booking.status = "confirmed"
         booking.confirmed_at = datetime.now(timezone.utc)
         booking.assignment_deadline = None

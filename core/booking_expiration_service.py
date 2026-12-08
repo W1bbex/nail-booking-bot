@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -236,14 +236,23 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
             if notif is not None:
                 notifications_to_send.append(notif)
 
-        # 2. Process pending bookings where assignment_deadline expired
+        # 2. Process pending bookings where assignment_deadline expired or visit start time has passed
         pending_ids = list(
             (
                 await session.execute(
                     select(Booking.id).where(
                         Booking.status == "pending",
-                        Booking.assignment_deadline.is_not(None),
-                        Booking.assignment_deadline <= now_m,
+                        or_(
+                            and_(
+                                Booking.assignment_deadline.is_not(None),
+                                Booking.assignment_deadline <= now_m,
+                            ),
+                            Booking.booking_date < now_m.date(),
+                            and_(
+                                Booking.booking_date == now_m.date(),
+                                Booking.start_time <= now_m.time(),
+                            ),
+                        ),
                     )
                 )
             ).scalars().all()
