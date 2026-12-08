@@ -28,7 +28,7 @@ from core.database import get_session
 from core.logger import setup_logger
 from core.security import normalize_phone
 from core.slot_service import get_available_slots
-from handlers.telegram_utils import safe_edit_text
+from handlers.telegram_utils import parse_callback_int, safe_edit_text
 from notifiers.booking_notifier import notify_manual_booking_created
 from ui.dashboards import admin_booking_card
 from ui.formatters import escape, format_date, format_short_weekday_date
@@ -97,8 +97,12 @@ async def cb_manual_book_master(call: CallbackQuery) -> None:
         return
     if not call.data:
         return
+    parts = call.data.split(":")
+    master_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if master_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     await call.answer()
-    master_id = int(call.data.split(":")[1])
 
     async with get_session() as session:
         services = await get_all_services(session, include_inactive=False, order_by_price=True)
@@ -124,10 +128,13 @@ async def cb_manual_book_service(call: CallbackQuery) -> None:
         return
     if not call.data:
         return
-    await call.answer()
     parts = call.data.split(":")
-    master_id = int(parts[1])
-    service_id = int(parts[2])
+    master_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    service_id = parse_callback_int(parts[2]) if len(parts) > 2 else None
+    if master_id is None or service_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
+    await call.answer()
 
     today = get_salon_now().date()
     dates = [today + timedelta(days=offset) for offset in range(14)]
@@ -147,11 +154,18 @@ async def cb_manual_book_date(call: CallbackQuery) -> None:
         return
     if not call.data:
         return
-    await call.answer()
     parts = call.data.split(":")
-    master_id = int(parts[1])
-    service_id = int(parts[2])
-    target_date = date.fromisoformat(parts[3])
+    master_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    service_id = parse_callback_int(parts[2]) if len(parts) > 2 else None
+    if master_id is None or service_id is None or len(parts) < 4:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
+    try:
+        target_date = date.fromisoformat(parts[3])
+    except ValueError:
+        await call.answer("Некорректная дата", show_alert=True)
+        return
+    await call.answer()
 
     async with get_session() as session:
         slots = await get_available_slots(
@@ -206,8 +220,17 @@ async def cb_manual_book_time(call: CallbackQuery, state: FSMContext) -> None:
     if not call.data:
         return
     parts = call.data.split(":")
-    master_id = int(parts[1])
-    service_id = int(parts[2])
+    master_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    service_id = parse_callback_int(parts[2]) if len(parts) > 2 else None
+    if master_id is None or service_id is None or len(parts) < 5 or len(parts[4]) != 4:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
+    try:
+        date.fromisoformat(parts[3])
+        time(int(parts[4][:2]), int(parts[4][2:]))
+    except ValueError:
+        await call.answer("Некорректные дата или время", show_alert=True)
+        return
     target_date_str = parts[3]
     slot_time = f"{parts[4][:2]}:{parts[4][2:]}"
 
@@ -245,7 +268,11 @@ async def cb_manual_book_time(call: CallbackQuery, state: FSMContext) -> None:
     await safe_edit_text(call.message, text, reply_markup=kb)
 
 
-@admin_manual_booking_router.message(StateFilter(AdminManualBookingStates.waiting_manual_client_info), F.text)
+@admin_manual_booking_router.message(
+    StateFilter(AdminManualBookingStates.waiting_manual_client_info),
+    F.text,
+    ~F.text.startswith("/"),
+)
 async def handle_input_manual_client_info(message: Message, state: FSMContext) -> None:
     if not message.from_user or not check_admin(message.from_user.id):
         await state.clear()
@@ -347,6 +374,7 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
                 parse_mode="HTML",
             )
         except (ValueError, LookupError) as e:
+            await state.clear()
             await message.answer(
                 f"Не удалось создать запись: {escape(str(e))}",
                 reply_markup=admin_main_keyboard(),

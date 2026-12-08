@@ -24,16 +24,17 @@ def master_claim_summary(booking: Booking) -> str:
 def format_booking_summary_fields(booking: Booking) -> Tuple[str, str, str, str, str]:
     """Escape master, client, phone, date, and time fields for HTML messages."""
     master_name = html.escape(booking.master.full_name) if booking.master else "Мастер"
-    client_name = (
-        html.escape(booking.client_user.full_name)
-        if booking.client_user
-        else html.escape(booking.client_name or "Клиент")
+    raw_name = (
+        (booking.client_name or "").strip()
+        or ((booking.client_user.full_name or "").strip() if booking.client_user else "")
+        or "Клиент"
     )
-    client_phone = (
-        html.escape(booking.client_user.phone or "")
-        if booking.client_user
-        else html.escape(booking.client_phone or "")
+    raw_phone = (
+        (booking.client_phone or "").strip()
+        or ((booking.client_user.phone or "").strip() if booking.client_user else "")
     )
+    client_name = html.escape(raw_name)
+    client_phone = html.escape(raw_phone)
     date_str = booking.booking_date.strftime("%d.%m.%Y")
     time_str = booking.start_time.strftime("%H:%M")
     return master_name, client_name, client_phone, date_str, time_str
@@ -41,10 +42,11 @@ def format_booking_summary_fields(booking: Booking) -> Tuple[str, str, str, str,
 
 def admin_master_claimed_message(booking: Booking) -> str:
     master_name, client_name, client_phone, date_str, time_str = format_booking_summary_fields(booking)
+    phone_suffix = f" ({client_phone})" if client_phone else ""
     return (
         f"<b>Заказ #{booking.id} взят мастером!</b>\n\n"
         f"Мастер: {master_name}\n"
-        f"Клиент: {client_name} ({client_phone})\n"
+        f"Клиент: {client_name}{phone_suffix}\n"
         f"Дата: {date_str} {time_str}"
     )
 

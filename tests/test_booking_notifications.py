@@ -36,7 +36,7 @@ async def test_last_master_decline_cancels_booking_and_notifies_client(db_sessio
 
     monkeypatch.setattr(handler, "get_session", session)
     bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
-    call = SimpleNamespace(data=f"master_decline:{booking.id}", from_user=SimpleNamespace(id=201),
+    call = SimpleNamespace(data=f"master_decline:{booking.id}:confirm", from_user=SimpleNamespace(id=201),
                            bot=bot, answer=AsyncMock(), message=SimpleNamespace(edit_text=AsyncMock()))
     await handler.cb_master_decline(call)
     assert booking.status == "cancelled_by_admin"
@@ -530,7 +530,7 @@ async def test_admin_transitions_enqueue_outbox_atomically_and_retry_on_tg_failu
 
     # cancel fails on first send -> retry delivers cancellation
     call_cancel = SimpleNamespace(
-        data=f"admin_cancel:{b_tg.id}:today",
+        data=f"admin_cancel:{b_tg.id}:today:confirm",
         from_user=SimpleNamespace(id=5568814893),
         bot=failing_bot,
         answer=AsyncMock(),

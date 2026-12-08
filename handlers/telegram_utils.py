@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any, Optional, Set
 
 from aiogram.exceptions import TelegramBadRequest
 
@@ -11,6 +11,24 @@ _HARMLESS_EDIT_MARKERS = (
     "message to edit not found",
     "message can't be edited",
 )
+
+
+def parse_callback_int(raw: str) -> Optional[int]:
+    """Parse a non-negative ASCII integer from a callback_data segment."""
+    cleaned = raw.strip()
+    if cleaned.isascii() and cleaned.isdigit():
+        return int(cleaned)
+    return None
+
+
+def message_sync_skip_keys(message: Any) -> Optional[Set[Any]]:
+    """Build sync_booking_messages skip_keys for an already-updated callback message."""
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", None)
+    msg_id = getattr(message, "message_id", None)
+    if isinstance(chat_id, int) and isinstance(msg_id, int):
+        return {f"sync:{chat_id}:{msg_id}"}
+    return None
 
 
 async def safe_edit_text(

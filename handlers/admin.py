@@ -1,6 +1,8 @@
 import asyncio
 import re
 from datetime import date, timedelta
+from pathlib import Path
+from typing import Optional
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -23,14 +25,13 @@ from core.schedule_service import get_blocked_intervals
 from handlers.admin_catalog import admin_catalog_router
 from handlers.admin_manual_booking import admin_manual_booking_router
 from handlers.master import master_router
-from handlers.telegram_utils import safe_edit_text
+from handlers.telegram_utils import message_sync_skip_keys, parse_callback_int, safe_edit_text
 from notifiers.booking_notifier import (
     notify_booking_cancelled,
     notify_booking_completed,
     notify_booking_confirmed,
     notify_booking_reassigned,
 )
-from notifiers.telegram_transport import sync_booking_messages
 from ui.dashboards import (
     admin_booking_card,
     admin_schedule_dashboard,
@@ -38,6 +39,7 @@ from ui.dashboards import (
 from ui.formatters import escape
 from ui.keyboards import (
     admin_booking_keyboard,
+    admin_cancel_confirmation_keyboard,
     admin_main_keyboard,
     admin_reassign_keyboard,
     admin_schedule_nav_keyboard,
@@ -63,7 +65,7 @@ def check_admin(user_id: int) -> bool:
 @admin_router.message(Command("admin"))
 async def handle_cmd_admin(message: Message, state: FSMContext) -> None:
     if not message.from_user or not check_admin(message.from_user.id):
-        await message.answer("Доступ ограничен. Раздел только для администраторов и мастеров.")
+        await message.answer("Доступ ограничен. Раздел только для администраторов.")
         return
     await state.clear()
     text = (
@@ -199,7 +201,10 @@ async def cb_admin_card(call: CallbackQuery) -> None:
         return
 
     parts = call.data.split(":")
-    booking_id = int(parts[1])
+    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     back_target = parts[2] if len(parts) > 2 else "today"
     async with get_session() as session:
         b = await get_booking_with_relations(session, booking_id)
@@ -229,21 +234,16 @@ async def cb_admin_confirm(call: CallbackQuery) -> None:
         return
 
     parts = call.data.split(":")
-    booking_id = int(parts[1])
+    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     back_target = parts[2] if len(parts) > 2 else "today"
     async with get_session() as session:
         try:
             result = await confirm_booking(session, booking_id, call.from_user.id)
             booking = result.booking
             just_confirmed = result.changed
-            if call.bot and just_confirmed:
-                await notify_booking_confirmed(
-                    session,
-                    call.bot,
-                    booking,
-                    sync_cards=False,
-                    outbox_id=result.outbox_id,
-                )
 
             text = (
                 f"<b>Заявка #{booking.id} подтверждена!</b>\n\n"
@@ -256,15 +256,39 @@ async def cb_admin_confirm(call: CallbackQuery) -> None:
                 client_telegram_id=booking.client_user.telegram_id if booking.client_user else None,
             )
             await safe_edit_text(call.message, text, reply_markup=kb)
-            if call.bot:
-                await sync_booking_messages(session, call.bot, booking.id)
+            if call.bot and just_confirmed:
+                await notify_booking_confirmed(
+                    session,
+                    call.bot,
+                    booking,
+                    sync_cards=True,
+                    outbox_id=result.outbox_id,
+                    skip_keys=message_sync_skip_keys(call.message),
+                )
             await call.answer(
                 "Запись подтверждена" if just_confirmed else "Запись уже была подтверждена",
                 show_alert=False,
             )
+        except (ValueError, LookupError) as e:
+            await call.answer(str(e)[:180], show_alert=True)
+            current = await get_booking_with_relations(session, booking_id)
+            if current is not None:
+                kb = admin_booking_keyboard(
+                    current.id,
+                    current.status,
+                    back_target=back_target,
+                    client_telegram_id=current.client_user.telegram_id if current.client_user else None,
+                )
+                await safe_edit_text(call.message, admin_booking_card(current), reply_markup=kb)
+            else:
+                await safe_edit_text(
+                    call.message,
+                    f"<b>Запись #{booking_id} не найдена.</b>",
+                    reply_markup=admin_main_keyboard(),
+                )
         except Exception as e:
-            logger.info(f"Confirm notice for booking #{booking_id}: {e}")
-            await call.answer("Запись уже была подтверждена или обновлена", show_alert=False)
+            logger.error(f"Error in cb_admin_confirm for booking #{booking_id}: {e}", exc_info=True)
+            await call.answer("Не удалось подтвердить запись. Попробуйте позже.", show_alert=True)
 
 
 @admin_router.callback_query(F.data.startswith("admin_reassign:"))
@@ -275,7 +299,10 @@ async def cb_admin_reassign_select(call: CallbackQuery) -> None:
     if not call.data:
         return
     parts = call.data.split(":")
-    booking_id = int(parts[1])
+    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     back_target = parts[2] if len(parts) > 2 else "today"
 
     async with get_session() as session:
@@ -295,8 +322,11 @@ async def cb_admin_assign(call: CallbackQuery) -> None:
     if not call.data:
         return
     parts = call.data.split(":")
-    booking_id = int(parts[1])
-    new_master_id = int(parts[2])
+    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    new_master_id = parse_callback_int(parts[2]) if len(parts) > 2 else None
+    if booking_id is None or new_master_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     back_target = parts[3] if len(parts) > 3 else "today"
     async with get_session() as session:
         try:
@@ -331,7 +361,28 @@ async def cb_admin_assign(call: CallbackQuery) -> None:
             await call.answer("Не удалось переназначить мастера. Попробуйте позже.", show_alert=True)
 
 
-@admin_router.callback_query(F.data.startswith("admin_cancel:"))
+@admin_router.callback_query(F.data.regexp(r"^admin_cancel:\d+(?::[^:]+)?$"))
+async def cb_admin_cancel_prompt(call: CallbackQuery) -> None:
+    if not check_admin(call.from_user.id):
+        await call.answer("Доступ ограничен", show_alert=True)
+        return
+    if not call.data:
+        return
+    parts = call.data.split(":")
+    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
+    back_target = parts[2] if len(parts) > 2 else "today"
+    await safe_edit_text(
+        call.message,
+        f"<b>Отменить запись #{booking_id}?</b>\n\nКлиент получит уведомление, а слот вернётся в расписание.",
+        reply_markup=admin_cancel_confirmation_keyboard(booking_id, back_target),
+    )
+    await call.answer()
+
+
+@admin_router.callback_query(F.data.regexp(r"^admin_cancel:\d+:[^:]+:confirm$"))
 async def cb_admin_cancel(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
@@ -340,7 +391,10 @@ async def cb_admin_cancel(call: CallbackQuery) -> None:
         return
 
     parts = call.data.split(":")
-    booking_id = int(parts[1])
+    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     back_target = parts[2] if len(parts) > 2 else "today"
     async with get_session() as session:
         try:
@@ -351,15 +405,6 @@ async def cb_admin_cancel(call: CallbackQuery) -> None:
                 is_admin_action=True,
             )
             booking = result.booking
-            if call.bot:
-                await notify_booking_cancelled(
-                    session,
-                    call.bot,
-                    booking,
-                    actor_role="admin",
-                    sync_cards=False,
-                    outbox_id=result.outbox_id,
-                )
 
             text = (
                 f"<b>Заявка #{booking.id} отменена</b>\n\n"
@@ -373,7 +418,15 @@ async def cb_admin_cancel(call: CallbackQuery) -> None:
             )
             await safe_edit_text(call.message, text, reply_markup=kb)
             if call.bot:
-                await sync_booking_messages(session, call.bot, booking.id)
+                await notify_booking_cancelled(
+                    session,
+                    call.bot,
+                    booking,
+                    actor_role="admin",
+                    sync_cards=True,
+                    outbox_id=result.outbox_id,
+                    skip_keys=message_sync_skip_keys(call.message),
+                )
             await call.answer("Запись отменена")
         except (ValueError, LookupError) as e:
             await call.answer(str(e)[:180], show_alert=True)
@@ -391,7 +444,10 @@ async def cb_admin_complete(call: CallbackQuery) -> None:
         return
 
     parts = call.data.split(":")
-    booking_id = int(parts[1])
+    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     back_target = parts[2] if len(parts) > 2 else "today"
     async with get_session() as session:
         try:
@@ -424,6 +480,12 @@ async def cb_admin_complete(call: CallbackQuery) -> None:
             await call.answer("Не удалось завершить запись. Попробуйте позже.", show_alert=True)
 
 
+def _read_backup_size_kb(path: Optional[Path]) -> Optional[float]:
+    if path is None or not path.exists():
+        return None
+    return path.stat().st_size / 1024
+
+
 @admin_router.message(Command("backup"))
 async def cmd_admin_backup(message: Message, state: FSMContext | None = None) -> None:
     if not message.from_user or not check_admin(message.from_user.id):
@@ -436,9 +498,9 @@ async def cmd_admin_backup(message: Message, state: FSMContext | None = None) ->
     status_msg = await message.answer("🔄 Выполняю безопасный онлайн-снапшот базы данных SQLite...")
     backup_file = await asyncio.to_thread(backup_sqlite_database)
     stats = await asyncio.to_thread(get_backup_stats)
+    size_kb = await asyncio.to_thread(_read_backup_size_kb, backup_file)
 
-    if backup_file and backup_file.exists():
-        size_kb = backup_file.stat().st_size / 1024
+    if backup_file is not None and size_kb is not None:
         lines = [
             "<b>💾 РЕЗЕРВНОЕ КОПИРОВАНИЕ ЗАВЕРШЕНО</b>",
             "",

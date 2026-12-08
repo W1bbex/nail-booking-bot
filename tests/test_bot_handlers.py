@@ -1,0 +1,418 @@
+from contextlib import asynccontextmanager
+from datetime import time, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from aiogram import Dispatcher
+from aiogram.fsm.storage.base import StorageKey
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import Update
+from sqlalchemy import select
+
+from core.booking_service import cancel_booking, create_booking
+from core.config import get_salon_now, settings
+from core.models import BlockedInterval, Booking, BookingMessage, Master, NotificationOutbox
+from core.schedule_service import block_time_interval
+from handlers import admin as admin_handler
+from handlers import admin_catalog as admin_catalog_handler
+from handlers import admin_manual_booking as manual_handler
+from handlers import master as master_handler
+from ui.notifications import admin_master_claimed_message
+
+
+@pytest.mark.asyncio
+async def test_cb_admin_confirm_uses_outbox_card_sync_on_failure(db_session, monkeypatch):
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(admin_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    target_date = get_salon_now().date() + timedelta(days=3)
+    created = await create_booking(
+        session=db_session,
+        client_telegram_id=999000101,
+        client_name="Ольга",
+        client_phone="+79991112233",
+        master_id=1,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(10, 0),
+        outbox_event_type=None,
+    )
+    booking = created.booking
+    db_session.add(BookingMessage(booking_id=booking.id, chat_id=5568814893, message_id=101, kind="admin_card"))
+    db_session.add(BookingMessage(booking_id=booking.id, chat_id=301, message_id=102, kind="master_card"))
+    await db_session.commit()
+
+    async def fail_master_card_edit(**kwargs):
+        if kwargs["message_id"] == 102:
+            raise RuntimeError("Transient Telegram error")
+
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=201)),
+        edit_message_text=AsyncMock(side_effect=fail_master_card_edit),
+    )
+    call = SimpleNamespace(
+        data=f"admin_confirm:{booking.id}:today",
+        from_user=SimpleNamespace(id=5568814893),
+        bot=bot,
+        answer=AsyncMock(),
+        message=SimpleNamespace(
+            chat=SimpleNamespace(id=5568814893),
+            message_id=101,
+            edit_text=AsyncMock(),
+        ),
+    )
+
+    await admin_handler.cb_admin_confirm(call)
+
+    # Own message 101 was skipped in sync_booking_messages; card 102 failed transiently -> outbox stays pending
+    edited_ids = [c.kwargs["message_id"] for c in bot.edit_message_text.await_args_list]
+    assert edited_ids == [102]
+    row = (
+        await db_session.execute(
+            select(NotificationOutbox).where(
+                NotificationOutbox.booking_id == booking.id,
+                NotificationOutbox.event_type == "booking_confirmed",
+            )
+        )
+    ).scalar_one()
+    assert row.status == "pending"
+    assert row.attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_cb_admin_confirm_shows_real_error_when_cancelled(db_session, monkeypatch):
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(admin_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    target_date = get_salon_now().date() + timedelta(days=3)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Анна",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(11, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    await cancel_booking(db_session, booking.id, 999000101, is_admin_action=False, enqueue_outbox=False)
+
+    call = SimpleNamespace(
+        data=f"admin_confirm:{booking.id}:today",
+        from_user=SimpleNamespace(id=5568814893),
+        bot=SimpleNamespace(),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+
+    await admin_handler.cb_admin_confirm(call)
+
+    assert call.answer.await_args.kwargs.get("show_alert") is True
+    assert "невозможно подтвердить" in call.answer.await_args.args[0].lower()
+    call.message.edit_text.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cb_master_claim_truncates_alert_and_keeps_card_on_slot_conflict(db_session, monkeypatch):
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(master_handler, "get_session", session_ctx)
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=4)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Ирина",
+            client_phone="+79991112233",
+            master_id=0,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(12, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+
+    # Force a blocked interval conflict with a 180-char reason on master 2
+    long_reason = "Обучение_" + ("А" * 175)
+    await block_time_interval(
+        db_session,
+        master_id=masters[1].id,
+        block_date=target_date,
+        start_time=time(12, 0),
+        end_time=time(13, 0),
+        reason=long_reason,
+    )
+
+    call_conflict = SimpleNamespace(
+        data=f"master_claim:{booking.id}",
+        from_user=SimpleNamespace(id=302),
+        bot=SimpleNamespace(),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await master_handler.cb_master_claim(call_conflict)
+
+    alert_text = call_conflict.answer.await_args.args[0]
+    assert len(alert_text) <= 200
+    assert call_conflict.answer.await_args.kwargs.get("show_alert") is True
+    call_conflict.message.edit_text.assert_not_awaited()
+
+    # Now cancel the booking -> stale_card becomes True -> broadcast card is cleared
+    await cancel_booking(db_session, booking.id, 999000101, is_admin_action=False, enqueue_outbox=False)
+    call_stale = SimpleNamespace(
+        data=f"master_claim:{booking.id}",
+        from_user=SimpleNamespace(id=302),
+        bot=SimpleNamespace(),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await master_handler.cb_master_claim(call_stale)
+    call_stale.message.edit_text.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cb_master_claim_skips_own_message_resync_and_formats_empty_phone(db_session, monkeypatch):
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(master_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=4)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Без телефона",
+            client_phone="+79991112233",
+            master_id=0,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(14, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    db_session.add(BookingMessage(booking_id=booking.id, chat_id=301, message_id=555, kind="master_claim"))
+    await db_session.commit()
+
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=556)),
+        edit_message_text=AsyncMock(),
+    )
+    call = SimpleNamespace(
+        data=f"master_claim:{booking.id}",
+        from_user=SimpleNamespace(id=301),
+        bot=bot,
+        answer=AsyncMock(),
+        message=SimpleNamespace(chat=SimpleNamespace(id=301), message_id=555, edit_text=AsyncMock()),
+    )
+    await master_handler.cb_master_claim(call)
+
+    call.message.edit_text.assert_awaited_once()
+    assert 555 not in [c.kwargs["message_id"] for c in bot.edit_message_text.await_args_list]
+
+    # Formatting without phone never appends empty '()'
+    b_no_phone = Booking(
+        id=999,
+        client_user_id=1,
+        master_id=masters[0].id,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(16, 0),
+        end_time=time(17, 0),
+        price=1000,
+        status="confirmed",
+        client_name="Гость",
+        client_phone="",
+    )
+    b_no_phone.master = masters[0]
+    rendered = admin_master_claimed_message(b_no_phone)
+    assert "()" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_destructive_bot_callbacks_require_confirm_step(db_session, monkeypatch):
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(admin_handler, "get_session", session_ctx)
+    monkeypatch.setattr(master_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    b1 = (
+        await create_booking(
+            db_session, 999000101, "К1", "+79990001111",
+            masters[0].id, 1, target_date, time(10, 0), outbox_event_type=None,
+        )
+    ).booking
+    blk = await block_time_interval(
+        db_session, master_id=masters[0].id, block_date=target_date, start_time=time(13, 0), end_time=time(14, 0)
+    )
+
+    # 1. First tap on admin_cancel / master_decline / admin_unblock shows confirmation without mutating DB
+    call_adm_prompt = SimpleNamespace(
+        data=f"admin_cancel:{b1.id}:today",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_handler.cb_admin_cancel_prompt(call_adm_prompt)
+    kb_adm = call_adm_prompt.message.edit_text.await_args.kwargs["reply_markup"]
+    assert f"admin_cancel:{b1.id}:today:confirm" in [b.callback_data for row in kb_adm.inline_keyboard for b in row]
+    await db_session.refresh(b1)
+    assert b1.status == "pending"
+
+    call_mst_prompt = SimpleNamespace(
+        data=f"master_decline:{b1.id}",
+        from_user=SimpleNamespace(id=301),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await master_handler.cb_master_decline_prompt(call_mst_prompt)
+    kb_mst = call_mst_prompt.message.edit_text.await_args.kwargs["reply_markup"]
+    assert f"master_decline:{b1.id}:confirm" in [b.callback_data for row in kb_mst.inline_keyboard for b in row]
+
+    # Master back restores card
+    call_mst_back = SimpleNamespace(
+        data=f"master_decline:{b1.id}:back",
+        from_user=SimpleNamespace(id=301),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await master_handler.cb_master_decline_back(call_mst_back)
+    assert "ЗАКРЕПЛЕНЫ" in call_mst_back.message.edit_text.await_args.args[0] or "Отказаться" in str(
+        call_mst_back.message.edit_text.await_args.kwargs["reply_markup"]
+    )
+
+    call_unb_prompt = SimpleNamespace(
+        data=f"admin_unblock:{blk.id}",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_catalog_handler.cb_admin_unblock_prompt(call_unb_prompt)
+    assert await db_session.get(BlockedInterval, blk.id) is not None
+
+    # 2. Confirm tap actually executes unblock and admin cancel
+    call_unb_confirm = SimpleNamespace(
+        data=f"admin_unblock:{blk.id}:confirm",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_catalog_handler.cb_admin_unblock_item(call_unb_confirm)
+    assert await db_session.get(BlockedInterval, blk.id) is None
+
+    call_adm_confirm = SimpleNamespace(
+        data=f"admin_cancel:{b1.id}:today:confirm",
+        from_user=SimpleNamespace(id=5568814893),
+        bot=SimpleNamespace(),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_handler.cb_admin_cancel(call_adm_confirm)
+    await db_session.refresh(b1)
+    assert b1.status == "cancelled_by_admin"
+
+
+@pytest.mark.asyncio
+async def test_fsm_manual_booking_clears_state_and_price_fsm_yields_to_slash_commands(
+    db_session, monkeypatch
+):
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(manual_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    await create_booking(
+        db_session, 999000101, "Занято", "+79990001111",
+        1, 1, target_date, time(10, 0), outbox_event_type=None,
+    )
+
+    storage = MemoryStorage()
+    key = StorageKey(bot_id=1, chat_id=5568814893, user_id=5568814893)
+    from aiogram.fsm.context import FSMContext
+
+    ctx = FSMContext(storage=storage, key=key)
+    await ctx.set_state(manual_handler.AdminManualBookingStates.waiting_manual_client_info)
+    await ctx.update_data(master_id=1, service_id=1, date=target_date.isoformat(), time="10:00")
+
+    msg = SimpleNamespace(
+        from_user=SimpleNamespace(id=5568814893),
+        text="Анна +79992223344",
+        bot=SimpleNamespace(),
+        answer=AsyncMock(),
+    )
+    await manual_handler.handle_input_manual_client_info(msg, ctx)
+    assert await ctx.get_state() is None
+    assert "Не удалось создать запись" in msg.answer.await_args.args[0]
+
+    # Verify Dispatcher routes /manual_book instead of trapping in waiting_service_price
+    dp = Dispatcher(storage=storage)
+    dp.include_router(admin_handler.admin_router)
+    await ctx.set_state(admin_catalog_handler.CatalogAdminStates.waiting_service_price)
+    await ctx.update_data(service_id=1)
+
+    sent_payloads = []
+
+    class StubBot:
+        id = 1
+
+        async def __call__(self, method, request_timeout=None):
+            sent_payloads.append(method)
+            return SimpleNamespace(message_id=1)
+
+    update = Update.model_validate(
+        {
+            "update_id": 1,
+            "message": {
+                "message_id": 10,
+                "date": 1700000000,
+                "chat": {"id": 5568814893, "type": "private"},
+                "from": {"id": 5568814893, "is_bot": False, "first_name": "Admin"},
+                "text": "/manual_book",
+                "entities": [{"offset": 0, "length": 12, "type": "bot_command"}],
+            },
+        }
+    )
+    try:
+        await dp.feed_update(StubBot(), update)
+    finally:
+        admin_handler.admin_router._parent_router = None
+    assert any("РУЧНАЯ ЗАПИСЬ КЛИЕНТА" in str(getattr(m, "text", "")) for m in sent_payloads)
+    assert await ctx.get_state() is None

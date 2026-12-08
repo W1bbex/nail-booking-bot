@@ -4,12 +4,17 @@ from aiogram import F, Router
 from aiogram.types import CallbackQuery
 
 from core import booking_assignment_service
+from core.booking_service import get_booking_with_relations
 from core.database import get_session
 from core.logger import setup_logger
-from handlers.telegram_utils import safe_edit_text
+from handlers.telegram_utils import message_sync_skip_keys, parse_callback_int, safe_edit_text
 from notifiers.booking_notifier import notify_master_claimed, notify_master_declined
 from ui.dashboards import master_assigned_card
-from ui.keyboards import back_to_menu_keyboard, master_assigned_keyboard
+from ui.keyboards import (
+    back_to_menu_keyboard,
+    master_assigned_keyboard,
+    master_decline_confirmation_keyboard,
+)
 
 logger = setup_logger("handlers.master")
 master_router = Router(name="master")
@@ -20,7 +25,10 @@ async def cb_master_claim(call: CallbackQuery) -> None:
     if not call.data:
         return
     parts = call.data.split(":")
-    booking_id = int(parts[1])
+    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     async with get_session() as session:
         try:
             result = await booking_assignment_service.claim_booking_by_master(
@@ -29,8 +37,8 @@ async def cb_master_claim(call: CallbackQuery) -> None:
             booking = result.booking
             msg = result.message
             if not result.ok or not booking:
-                await call.answer(msg, show_alert=True)
-                if "уже" in msg.lower() or "отменена" in msg.lower() or "отказались" in msg.lower():
+                await call.answer(msg[:195], show_alert=True)
+                if result.stale_card:
                     await safe_edit_text(
                         call.message,
                         f"<b>Заявка #{booking_id}</b>\n\n{html.escape(msg)}",
@@ -49,6 +57,7 @@ async def cb_master_claim(call: CallbackQuery) -> None:
                     booking,
                     claimer_telegram_id=call.from_user.id,
                     outbox_id=result.outbox_id,
+                    skip_keys=message_sync_skip_keys(call.message),
                 )
 
             await call.answer("Заказ успешно взят в работу!", show_alert=False)
@@ -64,12 +73,55 @@ async def cb_master_claim(call: CallbackQuery) -> None:
             await call.answer("Не удалось принять заказ. Попробуйте позже.", show_alert=True)
 
 
-@master_router.callback_query(F.data.startswith("master_decline:"))
+@master_router.callback_query(F.data.regexp(r"^master_decline:\d+$"))
+async def cb_master_decline_prompt(call: CallbackQuery) -> None:
+    if not call.data:
+        return
+    booking_id = parse_callback_int(call.data.split(":")[1])
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
+    await safe_edit_text(
+        call.message,
+        f"<b>Отказаться от заказа #{booking_id}?</b>\n\nЗаявка будет передана другому мастеру или клиенту на выбор.",
+        reply_markup=master_decline_confirmation_keyboard(booking_id),
+    )
+    await call.answer()
+
+
+@master_router.callback_query(F.data.regexp(r"^master_decline:\d+:back$"))
+async def cb_master_decline_back(call: CallbackQuery) -> None:
+    if not call.data:
+        return
+    booking_id = parse_callback_int(call.data.split(":")[1])
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
+    async with get_session() as session:
+        booking = await get_booking_with_relations(session, booking_id)
+    if booking and booking.status in ("pending", "confirmed"):
+        await safe_edit_text(
+            call.message,
+            master_assigned_card(booking, is_auto=False),
+            reply_markup=master_assigned_keyboard(booking.id),
+        )
+    else:
+        await safe_edit_text(
+            call.message,
+            f"<b>Заявка #{booking_id} больше не активна.</b>",
+            reply_markup=back_to_menu_keyboard(),
+        )
+    await call.answer()
+
+
+@master_router.callback_query(F.data.regexp(r"^master_decline:\d+:confirm$"))
 async def cb_master_decline(call: CallbackQuery) -> None:
     if not call.data:
         return
-    parts = call.data.split(":")
-    booking_id = int(parts[1])
+    booking_id = parse_callback_int(call.data.split(":")[1])
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     async with get_session() as session:
         try:
             result = await booking_assignment_service.decline_booking_by_master(
@@ -78,8 +130,8 @@ async def cb_master_decline(call: CallbackQuery) -> None:
             booking = result.booking
             flow_status = result.message
             if not result.ok or not booking:
-                await call.answer(flow_status[:180], show_alert=True)
-                if "статусе" in flow_status.lower() or "не найдена" in flow_status.lower():
+                await call.answer(flow_status[:195], show_alert=True)
+                if result.stale_card:
                     await safe_edit_text(
                         call.message,
                         f"<b>Заявка #{booking_id}</b>\n\n{html.escape(flow_status)}",
@@ -103,6 +155,7 @@ async def cb_master_decline(call: CallbackQuery) -> None:
                     flow_status=flow_status,
                     master_name=master_name,
                     outbox_id=result.outbox_id,
+                    skip_keys=message_sync_skip_keys(call.message),
                 )
 
         except Exception as e:

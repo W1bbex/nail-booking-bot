@@ -101,8 +101,65 @@ def client_my_bookings_keyboard(bookings: list) -> InlineKeyboardMarkup:
 
 def client_cancel_confirmation_keyboard(booking_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Да, отменить запись", callback_data=f"client_cancel:{booking_id}:confirm", style="danger", icon_custom_emoji_id=ICONS["inactive"])],
+        [InlineKeyboardButton(text="Да, отменить запись", callback_data=f"client_cancel:{booking_id}:confirm", style="danger")],
         [InlineKeyboardButton(text="Оставить запись", callback_data="nav:my_bookings", style="primary", icon_custom_emoji_id=ICONS["back"])],
+    ])
+
+
+def admin_cancel_confirmation_keyboard(booking_id: int, back_target: str = "today") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="Да, уверен — отменить",
+                callback_data=f"admin_cancel:{booking_id}:{back_target}:confirm",
+                style="danger",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="Назад к записи",
+                callback_data=f"admin_card:{booking_id}:{back_target}",
+                style="primary",
+            )
+        ],
+    ])
+
+
+def master_decline_confirmation_keyboard(booking_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="Да, уверен — отказаться",
+                callback_data=f"master_decline:{booking_id}:confirm",
+                style="danger",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="Оставить заказ себе",
+                callback_data=f"master_decline:{booking_id}:back",
+                style="primary",
+            )
+        ],
+    ])
+
+
+def admin_unblock_confirmation_keyboard(block_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="Да, уверен — снять блокировку",
+                callback_data=f"admin_unblock:{block_id}:confirm",
+                style="danger",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="Назад к блокировкам",
+                callback_data="admin:unblock_list",
+                style="primary",
+            )
+        ],
     ])
 
 

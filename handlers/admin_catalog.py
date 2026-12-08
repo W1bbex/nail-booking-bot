@@ -23,12 +23,13 @@ from core.schedule_service import (
     get_blocked_intervals,
     unblock_time_interval,
 )
-from handlers.telegram_utils import safe_edit_text
+from handlers.telegram_utils import parse_callback_int, safe_edit_text
 from ui.formatters import escape, format_date, format_money, format_short_weekday_date
 from ui.keyboards import (
     admin_main_keyboard,
     admin_service_item_keyboard,
     admin_services_keyboard,
+    admin_unblock_confirmation_keyboard,
     admin_unblock_list_keyboard,
 )
 
@@ -92,8 +93,12 @@ async def cb_block_choose_master(call: CallbackQuery) -> None:
         return
     if not call.data:
         return
+    parts = call.data.split(":")
+    master_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if master_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     await call.answer()
-    master_id = int(call.data.split(":")[1])
     today = get_salon_now().date()
     dates = [today + timedelta(days=offset) for offset in range(14)]
     rows = [[InlineKeyboardButton(text=format_short_weekday_date(d), callback_data=f"admin_blk_d:{master_id}:{d.isoformat()}", style="primary") for d in dates[i:i + 3]] for i in range(0, len(dates), 3)]
@@ -112,10 +117,18 @@ async def cb_block_choose_date(call: CallbackQuery) -> None:
         return
     if not call.data:
         return
-    await call.answer()
     parts = call.data.split(":")
-    master_id = int(parts[1])
-    target_date_str = parts[2]
+    master_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if master_id is None or len(parts) < 3:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
+    try:
+        target_date = date.fromisoformat(parts[2])
+    except ValueError:
+        await call.answer("Некорректная дата", show_alert=True)
+        return
+    await call.answer()
+    target_date_str = target_date.isoformat()
 
     presets = [
         ("Обед (13:00 — 14:00)", "13:00", "14:00", "Обед"),
@@ -139,7 +152,7 @@ async def cb_block_choose_date(call: CallbackQuery) -> None:
     ])
 
     text = (
-        f"<b>БЛОКИРОВКА ВРЕМЕНИ (Мастер #{master_id}, {target_date_str})</b>\n\n"
+        f"<b>БЛОКИРОВКА ВРЕМЕНИ (Мастер #{master_id}, {escape(format_date(target_date))})</b>\n\n"
         "Выберите готовый интервал для закрытия записи:"
     )
     await safe_edit_text(call.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
@@ -154,12 +167,17 @@ async def cb_block_apply(call: CallbackQuery) -> None:
         return
 
     parts = call.data.split(":")
-    master_id = int(parts[1])
-    block_date = date.fromisoformat(parts[2])
-    st_p = [int(parts[3][:2]), int(parts[3][2:])]
-    et_p = [int(parts[4][:2]), int(parts[4][2:])]
-    start_time = time(st_p[0], st_p[1])
-    end_time = time(et_p[0], et_p[1])
+    master_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if master_id is None or len(parts) < 5 or len(parts[3]) != 4 or len(parts[4]) != 4:
+        await call.answer("Некорректные данные интервала", show_alert=True)
+        return
+    try:
+        block_date = date.fromisoformat(parts[2])
+        start_time = time(int(parts[3][:2]), int(parts[3][2:]))
+        end_time = time(int(parts[4][:2]), int(parts[4][2:]))
+    except ValueError:
+        await call.answer("Некорректные дата или время", show_alert=True)
+        return
     reason = parts[5] if len(parts) > 5 else "Перерыв"
 
     async with get_session() as session:
@@ -296,7 +314,26 @@ async def handle_unblock_list(event: Message | CallbackQuery, state: FSMContext 
         await event.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
-@admin_catalog_router.callback_query(F.data.startswith("admin_unblock:"))
+@admin_catalog_router.callback_query(F.data.regexp(r"^admin_unblock:\d+$"))
+async def cb_admin_unblock_prompt(call: CallbackQuery) -> None:
+    if not check_admin(call.from_user.id):
+        await call.answer("Доступ ограничен", show_alert=True)
+        return
+    if not call.data:
+        return
+    block_id = parse_callback_int(call.data.split(":")[1])
+    if block_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
+    await safe_edit_text(
+        call.message,
+        f"<b>Снять блокировку #{block_id}?</b>\n\nОкна снова станут доступны для онлайн-записи.",
+        reply_markup=admin_unblock_confirmation_keyboard(block_id),
+    )
+    await call.answer()
+
+
+@admin_catalog_router.callback_query(F.data.regexp(r"^admin_unblock:\d+:confirm$"))
 async def cb_admin_unblock_item(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
@@ -304,7 +341,10 @@ async def cb_admin_unblock_item(call: CallbackQuery) -> None:
     if not call.data:
         return
 
-    block_id = int(call.data.split(":")[1])
+    block_id = parse_callback_int(call.data.split(":")[1])
+    if block_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     async with get_session() as session:
         try:
             await unblock_time_interval(session, block_id, call.from_user.id)
@@ -401,8 +441,12 @@ async def cb_service_card(call: CallbackQuery, state: FSMContext) -> None:
         return
     if not call.data:
         return
+    parts = call.data.split(":")
+    service_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if service_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     await state.clear()
-    service_id = int(call.data.split(":")[1])
 
     async with get_session() as session:
         s = await get_service_by_id(session, service_id)
@@ -435,7 +479,11 @@ async def cb_service_toggle(call: CallbackQuery) -> None:
     if not call.data:
         return
 
-    service_id = int(call.data.split(":")[1])
+    parts = call.data.split(":")
+    service_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if service_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     async with get_session() as session:
         try:
             s = await toggle_service_active(session, service_id, call.from_user.id)
@@ -469,7 +517,11 @@ async def cb_service_price_prompt(call: CallbackQuery, state: FSMContext) -> Non
     if not call.data:
         return
 
-    service_id = int(call.data.split(":")[1])
+    parts = call.data.split(":")
+    service_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if service_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     async with get_session() as session:
         s = await get_service_by_id(session, service_id)
 
@@ -494,7 +546,11 @@ async def cb_service_price_prompt(call: CallbackQuery, state: FSMContext) -> Non
     await safe_edit_text(call.message, text, reply_markup=kb)
 
 
-@admin_catalog_router.message(StateFilter(CatalogAdminStates.waiting_service_price), F.text)
+@admin_catalog_router.message(
+    StateFilter(CatalogAdminStates.waiting_service_price),
+    F.text,
+    ~F.text.startswith("/"),
+)
 async def handle_input_service_price(message: Message, state: FSMContext) -> None:
     if not message.from_user or not check_admin(message.from_user.id):
         await state.clear()
@@ -546,7 +602,20 @@ async def handle_input_service_price(message: Message, state: FSMContext) -> Non
             await message.answer(text, reply_markup=kb, parse_mode="HTML")
         except (ValueError, LookupError) as e:
             await state.clear()
-            await message.answer(f"Ошибка обновления цены: {escape(str(e))}", parse_mode="HTML")
+            err_kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="К списку услуг", callback_data="admin:services", style="primary")],
+            ])
+            await message.answer(
+                f"Ошибка обновления цены: {escape(str(e))}",
+                reply_markup=err_kb,
+                parse_mode="HTML",
+            )
         except Exception as e:
             logger.error(f"Error in handle_input_service_price: {e}", exc_info=True)
-            await message.answer("Не удалось обновить цену услуги. Попробуйте ещё раз или нажмите Отмена.")
+            retry_kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Отмена", callback_data=f"admin_srv:{service_id}", style="primary")],
+            ])
+            await message.answer(
+                "Не удалось обновить цену услуги. Попробуйте ещё раз или нажмите Отмена.",
+                reply_markup=retry_kb,
+            )

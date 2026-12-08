@@ -9,7 +9,7 @@ from core.catalog_service import bind_master_by_telegram, get_all_services, get_
 from core.config import settings
 from core.database import get_session
 from core.logger import setup_logger
-from handlers.telegram_utils import safe_edit_text
+from handlers.telegram_utils import parse_callback_int, safe_edit_text
 from notifiers.booking_notifier import (
     notify_booking_cancelled,
     notify_client_accepted_any_master,
@@ -198,7 +198,10 @@ async def cb_contact(call: CallbackQuery, state: FSMContext | None = None) -> No
 async def cb_client_cancel(call: CallbackQuery) -> None:
     if not call.data:
         return
-    booking_id = int(call.data.split(":")[1])
+    booking_id = parse_callback_int(call.data.split(":")[1])
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     await safe_edit_text(
         call.message,
         f"<b>Отменить запись #{booking_id}?</b>\n\nДействие освободит выбранное время для других клиентов.",
@@ -211,7 +214,10 @@ async def cb_client_cancel(call: CallbackQuery) -> None:
 async def cb_client_cancel_confirm(call: CallbackQuery) -> None:
     if not call.data:
         return
-    booking_id = int(call.data.split(":")[1])
+    booking_id = parse_callback_int(call.data.split(":")[1])
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     async with get_session() as session:
         try:
             result = await cancel_booking(
@@ -246,6 +252,8 @@ async def cb_client_cancel_confirm(call: CallbackQuery) -> None:
             kb = back_to_menu_keyboard()
             await safe_edit_text(call.message, text, reply_markup=kb)
             await call.answer("Запись отменена")
+        except PermissionError as perm_err:
+            await call.answer(str(perm_err)[:180], show_alert=True)
         except (ValueError, LookupError) as val_err:
             if "уже была отменена" in str(val_err).lower():
                 await call.answer("Запись уже отменена")
@@ -266,7 +274,10 @@ async def cb_client_accept_any(call: CallbackQuery) -> None:
     if not call.data:
         return
     parts = call.data.split(":")
-    booking_id = int(parts[1])
+    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
     async with get_session() as session:
         try:
             result = await client_accept_any_master(session, booking_id, call.from_user.id)
