@@ -25,8 +25,11 @@ async def test_admin_block_invalid_time_returns_400_not_500(client: AsyncClient)
 
 
 @pytest.mark.asyncio
-async def test_complete_booking_flow(client: AsyncClient, db_session: AsyncSession):
-    target_date = (date.today() + timedelta(days=5)).strftime("%Y-%m-%d")
+async def test_complete_booking_flow(client: AsyncClient, db_session: AsyncSession, monkeypatch):
+    from datetime import datetime, time
+
+    target_dt = date.today() + timedelta(days=5)
+    target_date = target_dt.strftime("%Y-%m-%d")
     res = await client.post(
         "/api/bookings",
         json={
@@ -44,6 +47,7 @@ async def test_complete_booking_flow(client: AsyncClient, db_session: AsyncSessi
 
     await client.post(f"/api/admin/bookings/{booking_id}/confirm", headers={"X-Dev-User-Id": "5568814893"})
 
+    monkeypatch.setattr("core.booking_service.get_salon_now", lambda: datetime.combine(target_dt, time(15, 30)))
     res_complete = await client.post(
         f"/api/admin/bookings/{booking_id}/complete",
         headers={"X-Dev-User-Id": "5568814893"},

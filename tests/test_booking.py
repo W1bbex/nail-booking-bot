@@ -251,7 +251,7 @@ async def test_admin_profile_not_overwritten_by_manual_booking(db_session: Async
 
 
 @pytest.mark.asyncio
-async def test_cannot_decline_or_cancel_completed_booking(db_session: AsyncSession):
+async def test_cannot_decline_or_cancel_completed_booking(db_session: AsyncSession, monkeypatch):
     from sqlalchemy import select
 
     from core.models import Master
@@ -269,7 +269,9 @@ async def test_cannot_decline_or_cancel_completed_booking(db_session: AsyncSessi
             start_time=time(11, 0),
         )
     ).booking
-    booking = (await complete_booking(db_session, booking.id, admin_telegram_id=5568814893)).booking
+    with monkeypatch.context() as mp:
+        mp.setattr("core.booking_service.get_salon_now", lambda: datetime.combine(target_date, time(11, 30)))
+        booking = (await complete_booking(db_session, booking.id, admin_telegram_id=5568814893)).booking
     assert booking.status == "completed"
 
     res_m = await db_session.execute(select(Master).where(Master.id == 1))
@@ -415,6 +417,66 @@ async def test_manual_booking_isolates_virtual_profiles_by_formatted_phone(db_se
 
     legacy_resolved = await resolve_manual_client_telegram_id(db_session, "89997654321")
     assert legacy_resolved == -9997654321
+
+
+@pytest.mark.asyncio
+async def test_cannot_complete_future_booking_or_confirm_past_direct_booking(db_session: AsyncSession):
+    from core.exceptions import BookingConflictError
+
+    now_m = get_salon_now()
+    future_date = now_m.date() + timedelta(days=2)
+    future_booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Будущая Клиентка",
+            client_phone="+79990001122",
+            master_id=1,
+            service_id=1,
+            booking_date=future_date,
+            start_time=time(14, 0),
+            auto_confirm=True,
+        )
+    ).booking
+
+    with pytest.raises(ValueError, match="раньше времени его начала"):
+        await complete_booking(db_session, future_booking.id, admin_telegram_id=5568814893)
+
+    await db_session.refresh(future_booking)
+    assert future_booking.status == "confirmed"
+
+    with pytest.raises(BookingConflictError):
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000202,
+            client_name="Вторая Клиентка",
+            client_phone="+79990002233",
+            master_id=1,
+            service_id=1,
+            booking_date=future_date,
+            start_time=time(14, 0),
+        )
+
+    # Past pending direct-master booking (no deadline) cannot be confirmed retroactively
+    past_date = now_m.date() - timedelta(days=1)
+    stale_pending = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Просроченная Заявка",
+            client_phone="+79990001122",
+            master_id=1,
+            service_id=1,
+            booking_date=future_date,
+            start_time=time(17, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    stale_pending.booking_date = past_date
+    await db_session.commit()
+
+    with pytest.raises(ValueError, match="просроченную запись"):
+        await confirm_booking(db_session, stale_pending.id, admin_telegram_id=5568814893)
 
 
 @pytest.mark.asyncio

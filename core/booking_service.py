@@ -711,6 +711,9 @@ async def complete_booking(
         if booking.status not in ("confirmed", "pending"):
             raise ValueError(f"Невозможно завершить запись в статусе '{booking.status}'")
 
+        if datetime.combine(booking.booking_date, booking.start_time) > get_salon_now():
+            raise ValueError("Нельзя завершить визит раньше времени его начала")
+
         booking.status = "completed"
         outbox_entry: Optional[NotificationOutbox] = None
         if enqueue_outbox:

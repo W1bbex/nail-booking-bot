@@ -295,7 +295,9 @@ async def test_remaining_status_transitions_enqueue_outbox_and_deliver_via_outbo
             masters[0].id, 2, base_day, time(10), outbox_event_type=None,
         )
     ).booking
-    comp_res = await complete_booking(db_session, b_comp.id, 9001)
+    with monkeypatch.context() as mp:
+        mp.setattr("core.booking_service.get_salon_now", lambda: datetime.combine(base_day, time(10, 30)))
+        comp_res = await complete_booking(db_session, b_comp.id, 9001)
     comp_outbox_id = comp_res.outbox_id
     assert isinstance(comp_outbox_id, int)
     healthy_bot = SimpleNamespace(
