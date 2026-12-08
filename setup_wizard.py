@@ -133,11 +133,24 @@ def read_token() -> str | None:
             refresh()
 
 
+def parse_server_port(raw_port: object, default: int = 8080) -> int:
+    """Validate and return TCP port from server configuration."""
+    if raw_port is None:
+        return default
+    if isinstance(raw_port, bool):
+        raise ValueError("Порт сервера должен быть целым числом")
+    if isinstance(raw_port, (int, str)):
+        port = int(raw_port)
+        if 1 <= port <= 65535:
+            return port
+    raise ValueError("Порт сервера должен быть в диапазоне от 1 до 65535")
+
+
 def normalize_app_url(value: str) -> str:
     value = value.strip()
     if "://" not in value:
         value = "https://" + value
-    if value.startswith("http://"):
+    if value.lower().startswith("http://"):
         value = "https://" + value[7:]
     try:
         parsed = urlsplit(value)
@@ -203,7 +216,12 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
         if choice == "0":
             return False
         if choice == "1":
-            port = int(server.get("port", 8080))
+            try:
+                port = parse_server_port(server.get("port"))
+            except ValueError as err:
+                panel("Ошибка в config.json", (str(err),))
+                field("Enter — назад")
+                return False
             server.update(host="127.0.0.1", dev_mode=True, public_url=f"http://127.0.0.1:{port}")
             _atomic_write_text(config_path, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
             return True

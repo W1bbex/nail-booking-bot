@@ -3,7 +3,14 @@ import sys
 
 import pytest
 
-from setup_wizard import configure, normalize_app_url, read_token, token_display, token_hint
+from setup_wizard import (
+    configure,
+    normalize_app_url,
+    parse_server_port,
+    read_token,
+    token_display,
+    token_hint,
+)
 
 
 @pytest.mark.parametrize("value", ["example.org/demo/", "https://example.org/demo/miniapp/", "http://example.org/demo"])
@@ -189,3 +196,12 @@ def test_preview_uses_local_demo_without_changing_configuration(tmp_path, monkey
     assert settings.host == "127.0.0.1"
     assert settings.port == 9090
     assert settings.public_url == f"http://127.0.0.1:{settings.port}"
+
+
+def test_normalize_app_url_accepts_uppercase_http_and_parse_server_port():
+    assert normalize_app_url("HTTP://example.org/app/") == "https://example.org/app"
+    assert parse_server_port(None) == 8080
+    assert parse_server_port("9090") == 9090
+    for invalid in (True, False, 0, 70000, "not-a-port"):
+        with pytest.raises(ValueError):
+            parse_server_port(invalid)

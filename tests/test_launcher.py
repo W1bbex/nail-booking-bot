@@ -258,3 +258,56 @@ def test_register_shutdown_signals_registers_sigbreak_on_win32(monkeypatch):
     registered[21](21, None)
     assert called == ["stopped"]
     assert len(fake_loop.scheduled) == 1
+
+
+def test_launcher_preview_defaults_null_port_and_rejects_bool_port(tmp_path, monkeypatch, capsys):
+    (tmp_path / "config.json").write_text(json.dumps({"server": {"port": True}}), encoding="utf-8")
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+
+    def fail_popen(*args, **kwargs):
+        raise AssertionError("Popen must not run on invalid port")
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", fail_popen)
+    launcher.preview()
+    out = capsys.readouterr().out
+    assert "Ошибка в config.json" in out
+
+    (tmp_path / "config.json").write_text(json.dumps({"server": {"port": None}}), encoding="utf-8")
+    import io
+    import threading
+
+    captured_urls: list[str] = []
+    opened = threading.Event()
+
+    class FakeProc:
+        def poll(self):
+            return None
+
+        def send_signal(self, _sig):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    class FakeResponse(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+            return False
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda *a, **kw: FakeProc())
+    monkeypatch.setattr(
+        launcher.urllib.request,
+        "urlopen",
+        lambda *a, **kw: FakeResponse(json.dumps({"service": "nail-booking-bot", "dev_mode": True}).encode("utf-8")),
+    )
+    monkeypatch.setattr(
+        launcher.webbrowser,
+        "open",
+        lambda url: (captured_urls.append(url), opened.set(), True)[-1],
+    )
+    monkeypatch.setattr("builtins.input", lambda _p="": opened.wait(timeout=2) and "" or "")
+    launcher.preview()
+    assert captured_urls == ["http://127.0.0.1:8080/miniapp/"]

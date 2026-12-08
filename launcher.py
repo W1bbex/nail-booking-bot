@@ -167,7 +167,9 @@ def preview() -> None:
             server = {}
         elif not isinstance(server, dict):
             raise ValueError("Поле server должно быть объектом")
-        port = int(server.get("port", 8080))
+        from setup_wizard import parse_server_port
+
+        port = parse_server_port(server.get("port"))
     except (json.JSONDecodeError, ValueError, TypeError, OSError) as err:
         panel("Ошибка в config.json", (f"Не удалось прочитать параметры сервера: {err}",))
         return
