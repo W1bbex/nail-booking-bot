@@ -274,11 +274,16 @@
         .map((b) => {
           const st = statusMap[b.status] || { label: escapeHtml(b.status), cls: "" };
           let actionsHtml = "";
-          if (b.status === "pending" || b.status === "awaiting_client_choice") {
+          if (b.status === "pending") {
             actionsHtml = `
               <div class="admin-booking-actions">
                 <button class="btn-action success" onclick="app.adminConfirmBooking(${b.id}, this)">✓ Подтвердить</button>
                 <button class="btn-action danger" onclick="app.adminCancelBooking(${b.id}, this)">Отклонить</button>
+              </div>`;
+          } else if (b.status === "awaiting_client_choice") {
+            actionsHtml = `
+              <div class="admin-booking-actions">
+                <button class="btn-action danger" onclick="app.adminCancelBooking(${b.id}, this)">Отменить</button>
               </div>`;
           } else if (b.status === "confirmed") {
             actionsHtml = `

@@ -579,3 +579,41 @@ globalThis.document = {
     assert payload["putRequest"]["path"] == "/api/admin/services/15"
     assert payload["putRequest"]["body"]["clear_description"] is True
     assert payload["putRequest"]["body"]["description"] is None
+
+
+def test_miniapp_admin_hides_confirm_button_for_awaiting_client_choice():
+    preamble = """
+const elementsById = {
+  adminBookingsList: { innerHTML: "" },
+};
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "", hash: "" },
+  addEventListener() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) { return elementsById[id] || null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+app.state.admin.statusFilter = "all";
+app.state.admin.masterFilter = "all";
+app.state.admin.searchQuery = "";
+app.state.admin.scheduleRaw = {
+  bookings: [
+    { id: 101, status: "awaiting_client_choice", client_name: "Алина", start_time: "10:00", end_time: "11:00", master_id: 1, master_name: "Анна", service_name: "Маникюр", service_price: 2000 },
+    { id: 102, status: "pending", client_name: "Мария", start_time: "12:00", end_time: "13:00", master_id: 1, master_name: "Анна", service_name: "Педикюр", service_price: 2500 },
+  ],
+};
+app.renderAdminBookings();
+console.log(JSON.stringify({ html: elementsById.adminBookingsList.innerHTML }));
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("admin.js",))
+    html = payload["html"]
+    assert "adminConfirmBooking(101" not in html
+    assert "adminCancelBooking(101" in html
+    assert "adminConfirmBooking(102" in html
+    assert "adminCancelBooking(102" in html
+
