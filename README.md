@@ -52,7 +52,7 @@
 nail-booking-bot/
 ├── core/
 │   ├── config.py           # Двухуровневая конфигурация (.env + config.json) с ленивой загрузкой
-│   ├── container_config.py # Управление конфигом и статусом сервисов в контейнере
+│   ├── container_config.py # Настройка server.host и dev_mode в config.json для контейнера
 │   ├── database.py         # aiosqlite + SQLAlchemy 2.0 движок, сессии и WAL-закрытие
 │   ├── models.py           # Модели User, Master, Service, Booking, BlockedInterval
 │   ├── booking_lock.py     # Единый асинхронный мьютекс операций расписания и каталога
@@ -115,14 +115,33 @@ nail-booking-bot/
 │   └── versions/           # Версионные ревизии схемы SQLite
 ├── tests/                  # Регрессионные тесты pytest
 │   ├── conftest.py         # Изолированная временная БД и тестовый клиент
-│   ├── test_slots.py       # Расчёт слотов, учёт длительности, вытеснение занятых
-│   ├── test_booking.py     # Жизненный цикл заявки, дедлайны отмены
-│   ├── test_master_assignment.py # Назначение мастеров, отказы, автоназначение
-│   ├── test_concurrency.py # Конкурентная защита от двойной брони
-│   ├── test_rbac.py        # RBAC и HMAC-SHA256 валидация initData
 │   ├── test_admin_api.py   # Админские API-эндпоинты и OpenAPI-контракты
+│   ├── test_admin_permissions.py # Дениал-по-умолчанию, RBAC и защита /api/admin/*
+│   ├── test_analytics.py   # Аналитика, статистика мастеров и нагрузка слотов
+│   ├── test_api_flow.py    # Полный E2E-сценарий API
+│   ├── test_api_infrastructure.py # Инфраструктура FastAPI, CORS, бэкапы и заголовки
+│   ├── test_booking.py     # Жизненный цикл заявки, дедлайны отмены
+│   ├── test_booking_integrity_and_validation.py # Валидация заявок, денег и ограничений БД
+│   ├── test_booking_notifications.py # Сценарии уведомлений и переназначений
+│   ├── test_bot_handlers.py # Telegram-обработчики, подтверждения действий и FSM
+│   ├── test_catalog_and_ui.py # CRUD каталога, фильтры админки и шаблоны
+│   ├── test_concurrency.py # Конкурентная защита от двойной брони
 │   ├── test_config.py      # Изолированные тесты ленивой загрузки конфигурации
-│   └── test_api_flow.py    # Полный E2E-сценарий API
+│   ├── test_container.py   # Проверка контейнерной конфигурации
+│   ├── test_hardening.py   # Граничные случаи и защита от сбоев
+│   ├── test_launcher.py    # Меню лаунчера, превью и завершение по сигналам
+│   ├── test_lock_atomic.py # Атомарный lock-файл единичного экземпляра
+│   ├── test_master_assignment.py # Назначение мастеров, отказы, автоназначение
+│   ├── test_miniapp_ui.py  # Поведенческие Node.js-тесты логики Mini App
+│   ├── test_neutral_demo.py # Стартовый демо-каталог при пустом запуске
+│   ├── test_notification_outbox.py # Транзакционный outbox, lease и retry_after
+│   ├── test_notification_templates.py # Форматирование уведомлений и экранирование
+│   ├── test_owner_setup.py # Автопривязка владельца через Telegram API
+│   ├── test_rbac.py        # RBAC и HMAC-SHA256 валидация initData
+│   ├── test_setup_wizard.py # Пошаговый мастер настройки и валидация URL/порта
+│   ├── test_slots.py       # Расчёт слотов, учёт длительности, вытеснение занятых
+│   ├── test_timezone.py    # Расчёты дат и слотов в часовых поясах
+│   └── test_ui_custom_emoji.py # Адаптивные кастомные иконки Telegram UI
 ├── bot.py                  # Точка входа (FastAPI + aiogram polling)
 ├── launcher.py             # Интерактивный терминальный лаунчер студии
 ├── setup_wizard.py         # Пошаговый мастер первоначальной настройки
