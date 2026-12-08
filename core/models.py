@@ -35,7 +35,10 @@ def to_money(value: Decimal | float | int | str | None) -> Decimal:
         raise ValueError("Некорректное числовое значение суммы") from exc
     if not dec.is_finite():
         raise ValueError("Сумма должна быть конечным числом")
-    return dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    try:
+        return dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise ValueError("Сумма слишком велика или некорректна") from exc
 
 
 def utc_now() -> datetime:

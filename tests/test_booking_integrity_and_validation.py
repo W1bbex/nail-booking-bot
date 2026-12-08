@@ -818,3 +818,10 @@ def test_alembic_upgrade_preserves_app_root_logger_and_file_handler(tmp_path):
 
     assert root_logger.level == logging.INFO
     assert any(isinstance(h, RotatingFileHandler) for h in root_logger.handlers)
+
+
+def test_to_money_rejects_huge_finite_float_with_value_error():
+    from core.models import to_money
+
+    with pytest.raises(ValueError):
+        to_money(1e200)
