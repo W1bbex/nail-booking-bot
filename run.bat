@@ -11,7 +11,10 @@ set "VENV_DIR=%~dp0.venv"
 set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
 set "DEPS_STAMP=%VENV_DIR%\.deps_installed"
 
-if exist "%VENV_PY%" if exist "%DEPS_STAMP%" goto :RUN
+if exist "%VENV_PY%" if exist "%DEPS_STAMP%" (
+    "%VENV_PY%" -c "import hashlib,pathlib,sys; h=hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); sys.exit(0 if pathlib.Path(sys.argv[2]).read_text(encoding='utf-8').strip()==h else 1)" "%~dp0requirements.txt" "%DEPS_STAMP%" >nul 2>nul
+    if not errorlevel 1 goto :RUN
+)
 if exist "%VENV_PY%" goto :INSTALL_DEPS
 
 echo Preparing Python environment, please wait...
@@ -52,7 +55,8 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
->"%DEPS_STAMP%" echo ok
+"%VENV_PY%" -c "import hashlib,pathlib,sys; pathlib.Path(sys.argv[2]).write_text(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(), encoding='utf-8')" "%~dp0requirements.txt" "%DEPS_STAMP%"
+if errorlevel 1 >"%DEPS_STAMP%" echo ok
 
 :RUN
 "%VENV_PY%" -u "%~dp0launcher.py"
