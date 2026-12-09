@@ -666,3 +666,120 @@ console.log(JSON.stringify({ fullTwoHourDay, twoShortVisits }));
     payload = _run_miniapp_node(preamble, script_body, modules=("admin_analytics.js",))
     assert payload["fullTwoHourDay"] == "100%"
     assert payload["twoShortVisits"] == "50%"
+
+
+def test_miniapp_admin_analytics_resets_stale_data_on_date_change_error():
+    preamble = """
+const elementsById = {
+  adminDateInput: { value: "" },
+  adminSelectedDateLabel: { textContent: "" },
+  analyticsDateLabel: { textContent: "" },
+  adminKpiRevenueLabel: { textContent: "" },
+  adminKpiRevenue: { textContent: "" },
+  adminKpiTotal: { textContent: "" },
+  adminKpiPending: { textContent: "" },
+  adminBookingsList: { innerHTML: "" },
+  adminBlocksList: { innerHTML: "" },
+  adminMasterStatsList: { innerHTML: "" },
+  analyticsRevenue: { textContent: "" },
+  analyticsAvgCheck: { textContent: "" },
+  analyticsCompleted: { textContent: "" },
+  analyticsOccupancy: { textContent: "" },
+};
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "", hash: "" },
+  addEventListener() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) {
+    return elementsById[id] || { classList: { add() {}, remove() {}, toggle() {} }, innerHTML: "", textContent: "" };
+  },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+console.error = () => {};
+"""
+    script_body = """
+(async () => {
+  app.state.masters = [{ id: 1, full_name: "Анна", is_active: true }];
+  app.state.salonInfo = { booking_rules: { work_start_hour: 10, work_end_hour: 12 } };
+
+  let mode = "ok";
+  let rejectSecond = null;
+  app.apiRequest = () => {
+    if (mode === "ok") {
+      return Promise.resolve({
+        date: "2026-12-10",
+        stats: { completed: 1, confirmed: 0, pending: 0, total: 1, revenue: 3000, avg_check: 3000 },
+        bookings: [
+          { id: 1, master_id: 1, master_name: "Анна", client_name: "Ольга", service_name: "Маникюр", service_price: 3000, start_time: "10:00", end_time: "11:00", status: "completed" },
+        ],
+        blocked_intervals: [],
+      });
+    }
+    return new Promise((_resolve, reject) => {
+      rejectSecond = reject;
+    });
+  };
+
+  app.state.admin.date = "2026-12-10";
+  await app.loadAdminSchedule();
+  const initialAnalyticsRevenue = elementsById.analyticsRevenue.textContent;
+  const initialMasterStatsHtml = elementsById.adminMasterStatsList.innerHTML;
+
+  mode = "defer_error";
+  app.setAdminDate("2026-12-11");
+  const loadingState = {
+    rev: elementsById.analyticsRevenue.textContent,
+    avg: elementsById.analyticsAvgCheck.textContent,
+    comp: elementsById.analyticsCompleted.textContent,
+    occ: elementsById.analyticsOccupancy.textContent,
+    html: elementsById.adminMasterStatsList.innerHTML,
+  };
+
+  rejectSecond(new Error("Network offline"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  app.switchAdminSubtab("analytics");
+
+  console.log(JSON.stringify({
+    initialAnalyticsRevenue,
+    initialMasterStatsHtml,
+    loadingState,
+    errorState: {
+      analyticsRevenue: elementsById.analyticsRevenue.textContent,
+      analyticsAvgCheck: elementsById.analyticsAvgCheck.textContent,
+      analyticsCompleted: elementsById.analyticsCompleted.textContent,
+      analyticsOccupancy: elementsById.analyticsOccupancy.textContent,
+      kpiRevenue: elementsById.adminKpiRevenue.textContent,
+      kpiTotal: elementsById.adminKpiTotal.textContent,
+      kpiPending: elementsById.adminKpiPending.textContent,
+      html: elementsById.adminMasterStatsList.innerHTML,
+      analyticsDateLabel: elementsById.analyticsDateLabel.textContent,
+    },
+  }));
+})();
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("admin.js", "admin_analytics.js"))
+    assert "3" in payload["initialAnalyticsRevenue"]
+    assert "Анна" in payload["initialMasterStatsHtml"]
+
+    assert payload["loadingState"]["rev"] == "—"
+    assert payload["loadingState"]["avg"] == "—"
+    assert payload["loadingState"]["comp"] == "—"
+    assert payload["loadingState"]["occ"] == "—"
+    assert "Загружаем аналитику" in payload["loadingState"]["html"]
+
+    err = payload["errorState"]
+    assert err["analyticsDateLabel"] == "11.12.2026"
+    assert err["analyticsRevenue"] == "—"
+    assert err["analyticsAvgCheck"] == "—"
+    assert err["analyticsCompleted"] == "—"
+    assert err["analyticsOccupancy"] == "—"
+    assert err["kpiRevenue"] == "—"
+    assert err["kpiTotal"] == "—"
+    assert err["kpiPending"] == "—"
+    assert "Ошибка загрузки" in err["html"]
+    assert "Network offline" in err["html"]
+    assert "Анна" not in err["html"]
+    assert "3 000" not in err["html"]

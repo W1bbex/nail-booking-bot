@@ -116,6 +116,18 @@
       this._adminScheduleSeq = (this._adminScheduleSeq || 0) + 1;
       const reqSeq = this._adminScheduleSeq;
 
+      this.state.admin.scheduleRaw = null;
+      this.state.admin.scheduleStatus = "loading";
+      this.state.admin.scheduleError = "";
+
+      const kpiRevEl = document.getElementById("adminKpiRevenue");
+      const kpiTotalEl = document.getElementById("adminKpiTotal");
+      const kpiPendingEl = document.getElementById("adminKpiPending");
+      if (kpiRevEl) kpiRevEl.textContent = "—";
+      if (kpiTotalEl) kpiTotalEl.textContent = "—";
+      if (kpiPendingEl) kpiPendingEl.textContent = "—";
+      this.renderAdminAnalytics?.();
+
       const listEl = document.getElementById("adminBookingsList");
       if (listEl) listEl.innerHTML = `<div class="slots-loading">Загружаем расписание...</div>`;
 
@@ -125,6 +137,8 @@
         });
         if (reqSeq !== this._adminScheduleSeq) return;
         this.state.admin.scheduleRaw = data;
+        this.state.admin.scheduleStatus = "ready";
+        this.state.admin.scheduleError = "";
 
         const stats = data.stats || {};
         const revLabelEl = document.getElementById("adminKpiRevenueLabel");
@@ -192,8 +206,12 @@
         if (err?.name === "AbortError" || reqSeq !== this._adminScheduleSeq) {
           return;
         }
+        this.state.admin.scheduleRaw = null;
+        this.state.admin.scheduleStatus = "error";
+        this.state.admin.scheduleError = err?.message || "Не удалось загрузить расписание";
         console.error("Admin schedule load failed:", err);
-        if (listEl) listEl.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${escapeHtml(err.message)}</div>`;
+        if (listEl) listEl.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${escapeHtml(this.state.admin.scheduleError)}</div>`;
+        this.renderAdminAnalytics?.();
       }
     },
 

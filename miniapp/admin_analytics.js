@@ -30,17 +30,39 @@
   const AdminAnalyticsModule = {
     renderAdminAnalytics() {
       const raw = this.state.admin.scheduleRaw;
-      if (!raw) return;
-      const stats = raw.stats || {};
-      const rev = stats.revenue || 0;
-      const comp = stats.completed || 0;
-      const conf = stats.confirmed || 0;
-      const avg = stats.avg_check || 0;
+      const selectedDate = this.state.admin.date;
+      const scheduleStatus = this.state.admin.scheduleStatus || "idle";
+      const isDateMismatch = Boolean(selectedDate && raw && raw.date && raw.date !== selectedDate);
 
       const revEl = document.getElementById("analyticsRevenue");
       const avgEl = document.getElementById("analyticsAvgCheck");
       const compEl = document.getElementById("analyticsCompleted");
       const occEl = document.getElementById("analyticsOccupancy");
+      const masterStatsEl = document.getElementById("adminMasterStatsList");
+
+      if (!raw || isDateMismatch || scheduleStatus === "loading" || scheduleStatus === "error") {
+        if (revEl) revEl.textContent = "—";
+        if (avgEl) avgEl.textContent = "—";
+        if (compEl) compEl.textContent = "—";
+        if (occEl) occEl.textContent = "—";
+        if (masterStatsEl) {
+          if (scheduleStatus === "error") {
+            const errText = this.state.admin.scheduleError || "Не удалось загрузить данные";
+            masterStatsEl.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${escapeHtml(errText)}</div>`;
+          } else if (scheduleStatus === "loading" || isDateMismatch) {
+            masterStatsEl.innerHTML = `<div class="slots-loading">Загружаем аналитику...</div>`;
+          } else {
+            masterStatsEl.innerHTML = `<div class="slots-empty">Нет данных за выбранную дату</div>`;
+          }
+        }
+        return;
+      }
+
+      const stats = raw.stats || {};
+      const rev = stats.revenue || 0;
+      const comp = stats.completed || 0;
+      const conf = stats.confirmed || 0;
+      const avg = stats.avg_check || 0;
 
       if (revEl) revEl.textContent = `${rev.toLocaleString("ru-RU")} ₽`;
       if (avgEl) avgEl.textContent = `${avg.toLocaleString("ru-RU")} ₽`;
@@ -65,7 +87,6 @@
         : 0;
       if (occEl) occEl.textContent = `${occupancy}%`;
 
-      const masterStatsEl = document.getElementById("adminMasterStatsList");
       if (masterStatsEl) {
         const masterMap = new Map();
         (this.state.masters || []).forEach((m) => {

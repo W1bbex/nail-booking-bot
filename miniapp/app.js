@@ -108,6 +108,8 @@ const app = {
       masterFilter: "all",
       searchQuery: "",
       scheduleRaw: null,
+      scheduleStatus: "idle",
+      scheduleError: "",
       servicesRaw: null,
       mastersRaw: null,
     },
