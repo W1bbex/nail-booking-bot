@@ -668,6 +668,87 @@ console.log(JSON.stringify({ fullTwoHourDay, twoShortVisits }));
     assert payload["twoShortVisits"] == "50%"
 
 
+def test_miniapp_admin_analytics_accounts_for_blocked_intervals_and_deactivated_masters():
+    preamble = """
+const elementsById = {
+  adminMasterStatsList: { innerHTML: "" },
+  analyticsRevenue: { textContent: "" },
+  analyticsAvgCheck: { textContent: "" },
+  analyticsCompleted: { textContent: "" },
+  analyticsOccupancy: { textContent: "" },
+};
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "", hash: "" },
+  addEventListener() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) { return elementsById[id] || null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+app.state.salonInfo = { booking_rules: { work_start_hour: 10, work_end_hour: 12 } };
+app.state.masters = [{ id: 1, full_name: "Анна", is_active: true }];
+app.state.admin.scheduleRaw = {
+  stats: { completed: 0, confirmed: 1, revenue: 2000, avg_check: 2000 },
+  bookings: [
+    { id: 1, master_id: 1, status: "confirmed", start_time: "10:00", end_time: "11:00", service_price: 2000 },
+  ],
+  blocked_intervals: [
+    { id: 10, master_id: 1, start_time: "11:00", end_time: "12:00", reason: "Обед" },
+  ],
+};
+app.renderAdminAnalytics();
+const fullAvailableAfterBreak = elementsById.analyticsOccupancy.textContent;
+
+app.state.salonInfo = { booking_rules: { work_start_hour: 10, work_end_hour: 14 } };
+app.state.admin.scheduleRaw = {
+  stats: { completed: 1, confirmed: 0, revenue: 1500, avg_check: 1500 },
+  bookings: [
+    { id: 2, master_id: 1, status: "completed", start_time: "12:00", end_time: "13:00", service_price: 1500 },
+  ],
+  blocked_intervals: [
+    { id: 11, master_id: 1, start_time: "09:00", end_time: "11:00", reason: "Утро" },
+    { id: 12, master_id: 1, start_time: "10:30", end_time: "12:00", reason: "Перерыв" },
+  ],
+};
+app.renderAdminAnalytics();
+const overlappingClampedBreaks = elementsById.analyticsOccupancy.textContent;
+
+app.state.salonInfo = { booking_rules: { work_start_hour: 10, work_end_hour: 12 } };
+app.state.masters = [];
+app.state.admin.scheduleRaw = {
+  stats: { completed: 1, confirmed: 0, revenue: 2500, avg_check: 2500 },
+  bookings: [
+    { id: 3, master_id: 7, master_name: "Скрытый мастер", status: "completed", start_time: "10:00", end_time: "11:00", service_price: 2500 },
+  ],
+  blocked_intervals: [],
+};
+app.renderAdminAnalytics();
+const deactivatedWithoutBreaks = elementsById.analyticsOccupancy.textContent;
+
+app.state.admin.scheduleRaw.blocked_intervals = [
+  { id: 13, master_id: 7, start_time: "11:00", end_time: "12:00", reason: "Перерыв" },
+];
+app.renderAdminAnalytics();
+const deactivatedWithBreak = elementsById.analyticsOccupancy.textContent;
+
+console.log(JSON.stringify({
+  fullAvailableAfterBreak,
+  overlappingClampedBreaks,
+  deactivatedWithoutBreaks,
+  deactivatedWithBreak,
+}));
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("admin_analytics.js",))
+    assert payload["fullAvailableAfterBreak"] == "100%"
+    assert payload["overlappingClampedBreaks"] == "50%"
+    assert payload["deactivatedWithoutBreaks"] == "50%"
+    assert payload["deactivatedWithBreak"] == "100%"
+
+
 def test_miniapp_admin_analytics_resets_stale_data_on_date_change_error():
     preamble = """
 const elementsById = {

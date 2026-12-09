@@ -8,10 +8,56 @@
     if (!match) return null;
     const hours = Number(match[1]);
     const mins = Number(match[2]);
-    if (!Number.isInteger(hours) || !Number.isInteger(mins) || hours < 0 || hours > 23 || mins < 0 || mins > 59) {
+    if (
+      !Number.isInteger(hours) ||
+      !Number.isInteger(mins) ||
+      mins < 0 ||
+      mins > 59 ||
+      hours < 0 ||
+      hours > 24 ||
+      (hours === 24 && mins !== 0)
+    ) {
       return null;
     }
     return hours * 60 + mins;
+  }
+
+  function sumMergedIntervals(intervals) {
+    if (!Array.isArray(intervals) || intervals.length === 0) return 0;
+    const sorted = intervals
+      .filter((pair) => Array.isArray(pair) && pair.length === 2 && pair[1] > pair[0])
+      .sort((a, b) => a[0] - b[0]);
+    if (sorted.length === 0) return 0;
+    let total = 0;
+    let [curStart, curEnd] = sorted[0];
+    for (let i = 1; i < sorted.length; i += 1) {
+      const [nextStart, nextEnd] = sorted[i];
+      if (nextStart <= curEnd) {
+        curEnd = Math.max(curEnd, nextEnd);
+      } else {
+        total += curEnd - curStart;
+        curStart = nextStart;
+        curEnd = nextEnd;
+      }
+    }
+    return total + (curEnd - curStart);
+  }
+
+  function getBlockedMinutesInWindow(blockedIntervals, masterId, windowStart, windowEnd) {
+    if (!Array.isArray(blockedIntervals) || blockedIntervals.length === 0) return 0;
+    const clamped = [];
+    for (const blk of blockedIntervals) {
+      if (!blk || blk.master_id !== masterId) continue;
+      const rawStart = parseTimeMinutes(blk.start_time);
+      const rawEnd = parseTimeMinutes(blk.end_time);
+      if (rawStart === null || rawEnd === null || rawEnd <= rawStart) continue;
+      const start = Math.max(windowStart, rawStart);
+      const end = Math.min(windowEnd, rawEnd);
+      if (end > start) {
+        clamped.push([start, end]);
+      }
+    }
+    return sumMergedIntervals(clamped);
   }
 
   function getBookingDurationMinutes(booking) {
@@ -71,9 +117,27 @@
       const rules = this.state.salonInfo?.booking_rules || {};
       const workStart = Number.isFinite(Number(rules.work_start_hour)) ? Number(rules.work_start_hour) : 10;
       const workEnd = Number.isFinite(Number(rules.work_end_hour)) ? Number(rules.work_end_hour) : 21;
-      const slotsPerMaster = Math.max(1, workEnd - workStart);
-      const masterCount = this.state.masters?.length || 0;
-      const totalPossibleMinutes = masterCount * slotsPerMaster * 60;
+      const workDayMinutes = Math.max(1, workEnd - workStart) * 60;
+      const windowStart = workStart * 60;
+      const windowEnd = windowStart + workDayMinutes;
+
+      const rosterMasterIds = new Set();
+      (this.state.masters || []).forEach((m) => {
+        if (m && m.id != null) rosterMasterIds.add(m.id);
+      });
+      (raw.bookings || []).forEach((b) => {
+        if (b && b.master_id != null && ["confirmed", "completed"].includes(b.status)) {
+          rosterMasterIds.add(b.master_id);
+        }
+      });
+
+      const blockedIntervals = Array.isArray(raw.blocked_intervals) ? raw.blocked_intervals : [];
+      let totalAvailableMinutes = 0;
+      rosterMasterIds.forEach((masterId) => {
+        const blockedMins = getBlockedMinutesInWindow(blockedIntervals, masterId, windowStart, windowEnd);
+        totalAvailableMinutes += Math.max(0, workDayMinutes - blockedMins);
+      });
+
       const occupiedMinutes = Array.isArray(raw.bookings)
         ? raw.bookings.reduce((sum, b) => {
             if (b && ["confirmed", "completed"].includes(b.status)) {
@@ -82,9 +146,9 @@
             return sum;
           }, 0)
         : (comp + conf) * 60;
-      const occupancy = totalPossibleMinutes > 0
-        ? Math.min(100, Math.round((occupiedMinutes / totalPossibleMinutes) * 100))
-        : 0;
+      const occupancy = totalAvailableMinutes > 0
+        ? Math.min(100, Math.round((occupiedMinutes / totalAvailableMinutes) * 100))
+        : (occupiedMinutes > 0 ? 100 : 0);
       if (occEl) occEl.textContent = `${occupancy}%`;
 
       if (masterStatsEl) {
