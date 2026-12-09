@@ -25,16 +25,36 @@ MAX_AUTH_AGE_SECONDS = 86400  # 24 hours
 TRUSTED_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
 
 
+def _extract_host_name(raw_host: str) -> str:
+    cleaned = raw_host.strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("["):
+        end_bracket = cleaned.find("]")
+        if end_bracket > 1:
+            return cleaned[1:end_bracket]
+        return cleaned
+    if cleaned.count(":") == 1:
+        host_part, _ = cleaned.rsplit(":", 1)
+        return host_part.strip()
+    return cleaned
+
+
 def _is_proxied_external(
     request: Optional[Request] = None,
     x_forwarded_for: Optional[str] = None,
     x_real_ip: Optional[str] = None,
 ) -> bool:
     """Detects whether the incoming request originated from an external network."""
-    # 1. Direct socket peer check
-    if request and request.client and request.client.host:
-        if request.client.host.strip().lower() not in TRUSTED_LOCAL_HOSTS:
-            return True
+    # 1. Direct socket peer and Host header checks
+    if request is not None:
+        if request.client and request.client.host:
+            if request.client.host.strip().lower() not in TRUSTED_LOCAL_HOSTS:
+                return True
+        raw_host = request.headers.get("host") if hasattr(request, "headers") else None
+        if isinstance(raw_host, str) and raw_host.strip():
+            if _extract_host_name(raw_host) not in TRUSTED_LOCAL_HOSTS:
+                return True
 
     # 2. X-Real-IP check
     if isinstance(x_real_ip, str) and x_real_ip.strip():

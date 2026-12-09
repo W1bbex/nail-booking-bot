@@ -4,6 +4,7 @@ import json
 import sqlite3
 import time
 from datetime import date, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlencode
 
@@ -318,3 +319,37 @@ async def test_api_me_exposes_master_details_for_owner_master(client, db_session
     assert data["telegram_id"] == master_tg_id
     assert data["is_master"] is True
     assert data["master_id"] == master.id
+
+
+@pytest.mark.asyncio
+async def test_external_host_header_blocks_dev_mode_without_forwarded_headers(client: AsyncClient, monkeypatch):
+    from core.security import _is_proxied_external
+
+    for external_host in ("salon.example.com", "salon.example.com:443"):
+        req = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            headers={"host": external_host},
+        )
+        assert _is_proxied_external(request=req) is True
+
+    for local_host in ("127.0.0.1:8080", "[::1]:8080", "localhost:8080"):
+        req = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            headers={"host": local_host},
+        )
+        assert _is_proxied_external(request=req) is False
+
+    monkeypatch.setattr(settings, "dev_mode", True)
+    monkeypatch.setattr(settings, "bot_token", "987654321:ValidLookingBotTokenSecret")
+
+    blocked = await client.get(
+        "/api/me",
+        headers={"Host": "salon.example.com", "X-Dev-User-Id": "5568814893"},
+    )
+    assert blocked.status_code == 401
+
+    allowed = await client.get(
+        "/api/me",
+        headers={"Host": "127.0.0.1:8080", "X-Dev-User-Id": "5568814893"},
+    )
+    assert allowed.status_code == 200

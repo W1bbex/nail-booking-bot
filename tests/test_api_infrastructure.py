@@ -50,7 +50,7 @@ async def test_global_exception_handlers():
         raise ValueError("Некорректный формат времени")
 
     transport = ASGITransport(app=test_app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         r_perm = await client.get("/test-permission-error")
         assert r_perm.status_code == 403
         assert r_perm.json()["detail"] == "Доступ запрещен"
