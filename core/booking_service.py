@@ -79,6 +79,26 @@ def _mask_phone(phone: str) -> str:
     return "***"
 
 
+def _normalize_utc_datetime(value: datetime) -> datetime:
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def _next_confirmed_at(previous: Optional[datetime]) -> datetime:
+    now_utc = datetime.now(timezone.utc)
+    if previous is not None:
+        prev_naive = _normalize_utc_datetime(previous)
+        now_naive = _normalize_utc_datetime(now_utc)
+        if now_naive <= prev_naive:
+            return (prev_naive + timedelta(microseconds=1)).replace(tzinfo=timezone.utc)
+    return now_utc
+
+
+def _format_utc_iso(value: datetime) -> str:
+    return _normalize_utc_datetime(value).isoformat(timespec="microseconds")
+
+
 def _add_outbox_event(
     session: AsyncSession,
     event_type: str,
@@ -541,6 +561,9 @@ async def create_booking(
                 outbox_payload: Dict[str, Any] = {"client_telegram_id": client_telegram_id}
                 if actor_admin_id is not None:
                     outbox_payload["actor_admin_id"] = actor_admin_id
+                if auto_confirm:
+                    outbox_payload["master_id"] = master.id
+                    outbox_payload["confirmed_at"] = _format_utc_iso(now_utc)
                 outbox_entry = _add_outbox_event(session, outbox_event_type, booking.id, outbox_payload)
             if idempotency_key:
                 if existing_idem is not None:
@@ -682,13 +705,23 @@ async def confirm_booking(
         if datetime.combine(booking.booking_date, booking.start_time) <= get_salon_now():
             raise ValueError("Нельзя подтвердить просроченную запись после времени её начала")
 
+        confirmed_at = _next_confirmed_at(booking.confirmed_at)
         booking.status = "confirmed"
-        booking.confirmed_at = datetime.now(timezone.utc)
+        booking.confirmed_at = confirmed_at
         booking.assignment_deadline = None
         booking.client_reassign_deadline = None
         outbox_entry: Optional[NotificationOutbox] = None
         if enqueue_outbox:
-            outbox_entry = _add_outbox_event(session, "booking_confirmed", booking.id, {"sync_cards": sync_cards})
+            outbox_entry = _add_outbox_event(
+                session,
+                "booking_confirmed",
+                booking.id,
+                {
+                    "master_id": booking.master_id,
+                    "confirmed_at": _format_utc_iso(confirmed_at),
+                    "sync_cards": sync_cards,
+                },
+            )
         await session.commit()
         await session.refresh(booking, attribute_names=["status", "confirmed_at", "assignment_deadline", "client_reassign_deadline"])
         logger.info(f"Booking #{booking.id} confirmed by admin {admin_telegram_id}")

@@ -1,5 +1,6 @@
 import json
-from typing import Any, Dict, Set
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional, Set
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,13 +23,42 @@ from notifiers.booking_notifier import (
 )
 from notifiers.outbox_store import claim_outbox_with_lease, fetch_due_outbox_entries
 
+_CONFIRMED_ASSIGNMENT_EVENTS = {
+    "manual_booking_created",
+    "booking_confirmed",
+    "booking_claimed",
+    "booking_auto_assigned",
+    "booking_reassigned",
+}
+
+
+def _normalize_utc_iso(value: Any) -> Optional[str]:
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt.isoformat(timespec="microseconds")
+
 
 def _is_outbox_event_stale(
     event_type: str,
     payload: Dict[str, Any],
     booking_status: str,
+    *,
+    booking_master_id: Optional[int] = None,
+    booking_confirmed_at: Optional[datetime] = None,
 ) -> bool:
-    """Return True when a queued transitional notification has been superseded by a newer booking status."""
+    """Return True when a queued transitional notification has been superseded by a newer status or assignment."""
     expected_by_event = {
         "booking_created": {"pending"},
         "manual_booking_created": {"confirmed"},
@@ -55,7 +85,23 @@ def _is_outbox_event_stale(
     allowed = expected_by_event.get(event_type)
     if allowed is None:
         return False
-    return booking_status not in allowed
+    if booking_status not in allowed:
+        return True
+
+    if event_type in _CONFIRMED_ASSIGNMENT_EVENTS:
+        expected_master_id = payload.get("master_id")
+        if (
+            type(expected_master_id) is int
+            and booking_master_id is not None
+            and expected_master_id != booking_master_id
+        ):
+            return True
+        expected_confirmed_at = _normalize_utc_iso(payload.get("confirmed_at"))
+        if expected_confirmed_at is not None:
+            actual_confirmed_at = _normalize_utc_iso(booking_confirmed_at)
+            if actual_confirmed_at is None or expected_confirmed_at != actual_confirmed_at:
+                return True
+    return False
 
 
 async def process_notification_outbox(
@@ -99,10 +145,18 @@ async def process_notification_outbox(
         except ValueError:
             payload = {}
 
-        if _is_outbox_event_stale(entry.event_type, payload, booking.status):
+        if _is_outbox_event_stale(
+            entry.event_type,
+            payload,
+            booking.status,
+            booking_master_id=booking.master_id,
+            booking_confirmed_at=booking.confirmed_at,
+        ):
             entry.status = "skipped"
             entry.next_attempt_at = None
-            entry.last_error = f"Superseded: booking status is '{booking.status}'"
+            entry.last_error = (
+                f"Superseded: booking status is '{booking.status}', master_id={booking.master_id}"
+            )
             await session.commit()
             processed += 1
             continue

@@ -520,13 +520,14 @@ async def test_admin_transitions_enqueue_outbox_atomically_and_retry_on_tg_failu
         edit_message_text=AsyncMock(),
     )
     assert await process_notification_outbox(db_session, retry_bot) == 2
-    for row in tg_rows:
-        await db_session.refresh(row)
-        assert row.status == "sent"
+    await db_session.refresh(tg_rows[0])
+    await db_session.refresh(tg_rows[1])
+    assert tg_rows[0].status == "skipped"
+    assert tg_rows[1].status == "sent"
 
     sent_ids = [c.kwargs.get("chat_id") or c.args[0] for c in retry_bot.send_message.await_args_list]
     assert 602 not in sent_ids
-    assert sent_ids.count(999000101) == 2
+    assert sent_ids.count(999000101) == 1
 
     # cancel fails on first send -> retry delivers cancellation
     call_cancel = SimpleNamespace(

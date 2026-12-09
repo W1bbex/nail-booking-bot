@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import and_, or_, select
@@ -8,6 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.booking_lock import booking_lock
 from core.booking_service import (
     _add_outbox_event,
+    _format_utc_iso,
+    _next_confirmed_at,
     _parse_declined_master_ids,
     calculate_assignment_deadline,
     get_booking_with_relations,
@@ -135,10 +137,11 @@ async def _process_expired_pending_booking(
 
         if not visit_started and auto_assign_enabled and other_free:
             best_master = other_free[0]
+            confirmed_at = _next_confirmed_at(booking.confirmed_at)
             booking.master_id = best_master.id
             booking.master = best_master
             booking.status = "confirmed"
-            booking.confirmed_at = datetime.now(timezone.utc)
+            booking.confirmed_at = confirmed_at
             booking.assignment_deadline = None
             client_tg_id = booking.client_user.telegram_id if booking.client_user else None
             outbox_entry = _add_outbox_event(
@@ -149,6 +152,7 @@ async def _process_expired_pending_booking(
                     "client_telegram_id": client_tg_id,
                     "master_id": best_master.id,
                     "master_name": best_master.full_name,
+                    "confirmed_at": _format_utc_iso(confirmed_at),
                     "sync_cards": True,
                 },
             )

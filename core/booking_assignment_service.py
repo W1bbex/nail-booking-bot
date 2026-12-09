@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Optional, Tuple
 
 from sqlalchemy import select
@@ -11,7 +11,9 @@ from core.booking_service import (
     BookingMutationResult,
     MasterActionResult,
     _add_outbox_event,
+    _format_utc_iso,
     _is_active_slot_integrity_error,
+    _next_confirmed_at,
     _parse_declined_master_ids,
     calculate_assignment_deadline,
 )
@@ -160,10 +162,11 @@ async def claim_booking_by_master(
                 booking=booking,
             )
 
+        confirmed_at = _next_confirmed_at(booking.confirmed_at)
         booking.master_id = master.id
         booking.master = master
         booking.status = "confirmed"
-        booking.confirmed_at = datetime.now(timezone.utc)
+        booking.confirmed_at = confirmed_at
         booking.assignment_deadline = None
         booking.client_reassign_deadline = None
         outbox_entry: Optional[NotificationOutbox] = None
@@ -172,7 +175,12 @@ async def claim_booking_by_master(
                 session,
                 "booking_claimed",
                 booking.id,
-                {"claimer_telegram_id": master_telegram_id, "sync_cards": True},
+                {
+                    "claimer_telegram_id": master_telegram_id,
+                    "master_id": master.id,
+                    "confirmed_at": _format_utc_iso(confirmed_at),
+                    "sync_cards": True,
+                },
             )
         try:
             await session.commit()
@@ -538,17 +546,27 @@ async def admin_reassign_booking(
             )
 
         master_name = master.full_name
+        confirmed_at = _next_confirmed_at(booking.confirmed_at)
         booking.master_id = master.id
         booking.master = master
         booking.status = "confirmed"
-        booking.confirmed_at = datetime.now(timezone.utc)
+        booking.confirmed_at = confirmed_at
         booking.client_reassign_deadline = None
         booking.assignment_deadline = None
 
         outbox_entry: Optional[NotificationOutbox] = None
         try:
             if enqueue_outbox:
-                outbox_entry = _add_outbox_event(session, "booking_reassigned", booking.id, {"sync_cards": True})
+                outbox_entry = _add_outbox_event(
+                    session,
+                    "booking_reassigned",
+                    booking.id,
+                    {
+                        "master_id": master.id,
+                        "confirmed_at": _format_utc_iso(confirmed_at),
+                        "sync_cards": True,
+                    },
+                )
             await session.commit()
         except IntegrityError as e:
             await session.rollback()

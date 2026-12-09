@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from core.booking_assignment_service import (
+    admin_reassign_booking,
     claim_booking_by_master,
     client_accept_any_master,
     decline_booking_by_master,
@@ -711,3 +712,124 @@ async def test_outbox_worker_skips_stale_booking_created_after_confirmation(db_s
     await db_session.refresh(outbox_row)
     assert outbox_row.status == "skipped"
     bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_outbox_skips_stale_auto_assigned_after_manual_reassign(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    b_auto = (
+        await create_booking(
+            db_session,
+            999000101,
+            "Auto Client",
+            "+79990004401",
+            0,
+            1,
+            target_date,
+            time(11, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    b_auto.assignment_deadline = get_salon_now() - timedelta(minutes=5)
+    await db_session.commit()
+
+    failing_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=RuntimeError("Transient Telegram failure")),
+        edit_message_text=AsyncMock(),
+    )
+    processed = await process_expired_bookings(db_session, failing_bot)
+    assert processed == 1
+
+    outbox_row = (
+        await db_session.execute(
+            select(NotificationOutbox).where(
+                NotificationOutbox.booking_id == b_auto.id,
+                NotificationOutbox.event_type == "booking_auto_assigned",
+            )
+        )
+    ).scalar_one()
+    assert outbox_row.status == "pending" and outbox_row.attempts == 1
+
+    await db_session.refresh(b_auto)
+    other_master = masters[1] if b_auto.master_id == masters[0].id else masters[0]
+    await admin_reassign_booking(db_session, b_auto.id, other_master.id, 9001, enqueue_outbox=False)
+
+    outbox_row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    retry_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=701)),
+        edit_message_text=AsyncMock(),
+    )
+    await process_notification_outbox(db_session, retry_bot)
+    await db_session.refresh(outbox_row)
+    assert outbox_row.status == "skipped"
+    retry_bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_outbox_skips_stale_auto_assigned_after_circular_reassign_to_same_master(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=6)
+    b_auto = (
+        await create_booking(
+            db_session,
+            999000102,
+            "Circular Auto Client",
+            "+79990004402",
+            0,
+            1,
+            target_date,
+            time(12, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    b_auto.assignment_deadline = get_salon_now() - timedelta(minutes=5)
+    await db_session.commit()
+
+    failing_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=RuntimeError("Transient Telegram failure")),
+        edit_message_text=AsyncMock(),
+    )
+    assert await process_expired_bookings(db_session, failing_bot) == 1
+
+    outbox_row = (
+        await db_session.execute(
+            select(NotificationOutbox).where(
+                NotificationOutbox.booking_id == b_auto.id,
+                NotificationOutbox.event_type == "booking_auto_assigned",
+            )
+        )
+    ).scalar_one()
+
+    await db_session.refresh(b_auto)
+    initial_master_id = b_auto.master_id
+    other_master = masters[1] if initial_master_id == masters[0].id else masters[0]
+    await admin_reassign_booking(db_session, b_auto.id, other_master.id, 9001, enqueue_outbox=False)
+    await admin_reassign_booking(db_session, b_auto.id, initial_master_id, 9001, enqueue_outbox=False)
+
+    await db_session.refresh(b_auto)
+    assert b_auto.master_id == initial_master_id
+
+    outbox_row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    retry_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=702)),
+        edit_message_text=AsyncMock(),
+    )
+    await process_notification_outbox(db_session, retry_bot)
+    await db_session.refresh(outbox_row)
+    assert outbox_row.status == "skipped"
+    retry_bot.send_message.assert_not_awaited()
