@@ -141,6 +141,14 @@ class Settings:
             self.server: Dict[str, Any] = raw_server if isinstance(raw_server, dict) else {}
             raw_booking = raw_config.get("booking")
             self.booking: Dict[str, Any] = raw_booking if isinstance(raw_booking, dict) else {}
+            raw_start = self.booking.get("work_start_hour", 10)
+            raw_end = self.booking.get("work_end_hour", 21)
+            if type(raw_start) is not int or type(raw_end) is not int:
+                raise ValueError("work_start_hour и work_end_hour должны быть целыми числами")
+            if not (0 <= raw_start <= 22) or not (1 <= raw_end <= 23) or raw_start >= raw_end:
+                raise ValueError(
+                    "Некорректные рабочие часы в booking: требуется 0 <= work_start_hour < work_end_hour <= 23"
+                )
 
             raw_admin_ids = raw_config.get("admin_telegram_ids", [])
             if not isinstance(raw_admin_ids, list):

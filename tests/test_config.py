@@ -123,3 +123,43 @@ async def test_init_db_seeds_master_telegram_bindings(tmp_path, monkeypatch):
             assert master.telegram_id == 123456789
     finally:
         await temp_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "booking_cfg",
+    [
+        {"work_start_hour": 10, "work_end_hour": 24},
+        {"work_start_hour": 18, "work_end_hour": 18},
+        {"work_start_hour": True, "work_end_hour": 21},
+        {"work_start_hour": 10, "work_end_hour": None},
+    ],
+)
+def test_settings_load_rejects_invalid_work_hours(tmp_path: Path, booking_cfg: dict):
+    from core.config import Settings
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps({"salon": {"name": "Studio", "timezone": "Europe/Moscow"}, "booking": booking_cfg}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc:
+        Settings(lazy=True).load(config_path=cfg_path)
+    assert exc.value.code == 1
+
+
+def test_settings_load_accepts_boundary_work_hours(tmp_path: Path):
+    from core.config import Settings
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "salon": {"name": "Studio", "timezone": "Europe/Moscow"},
+                "booking": {"work_start_hour": 0, "work_end_hour": 23},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = Settings(lazy=True).load(config_path=cfg_path)
+    assert loaded.booking["work_start_hour"] == 0
+    assert loaded.booking["work_end_hour"] == 23
