@@ -962,3 +962,149 @@ async def test_process_expired_bookings_cancels_past_direct_master_pending(db_se
     assert processed >= 1
     await db_session.refresh(direct_pending)
     assert direct_pending.status == "cancelled_by_admin"
+
+
+@pytest.mark.asyncio
+async def test_claim_booking_by_master_rejects_started_pending_booking(db_session: AsyncSession):
+    m1 = await db_session.get(Master, 1)
+    m2 = await db_session.get(Master, 2)
+    assert m1 is not None and m2 is not None
+    m1.telegram_id = 777001
+    m2.telegram_id = 777002
+    await db_session.commit()
+
+    now_m = get_salon_now()
+    future_date = now_m.date() + timedelta(days=3)
+    direct = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Конкретный Просрочен",
+            client_phone="+79990001123",
+            master_id=m1.id,
+            service_id=1,
+            booking_date=future_date,
+            start_time=time(11, 0),
+        )
+    ).booking
+    broadcast = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000102,
+            client_name="Любой Просрочен",
+            client_phone="+79990001124",
+            master_id=0,
+            service_id=1,
+            booking_date=future_date,
+            start_time=time(14, 0),
+        )
+    ).booking
+
+    past_date = now_m.date() - timedelta(days=1)
+    direct.booking_date = past_date
+    broadcast.booking_date = past_date
+    await db_session.commit()
+
+    res_direct = await claim_booking_by_master(db_session, direct.id, m1.telegram_id)
+    assert res_direct.ok is False
+    assert res_direct.stale_card is True
+    assert "просрочен" in res_direct.message.lower()
+
+    res_broadcast = await claim_booking_by_master(db_session, broadcast.id, m2.telegram_id)
+    assert res_broadcast.ok is False
+    assert res_broadcast.stale_card is True
+    assert "просрочен" in res_broadcast.message.lower()
+
+    await db_session.refresh(direct)
+    await db_session.refresh(broadcast)
+    assert direct.status == "pending"
+    assert broadcast.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_admin_reassign_rejects_overdue_pending_and_ended_confirmed(
+    db_session: AsyncSession,
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    now_m = get_salon_now()
+    future_date = now_m.date() + timedelta(days=3)
+    past_date = now_m.date() - timedelta(days=1)
+
+    b_pending = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000201,
+            client_name="Просроченный Pending",
+            client_phone="+79990002201",
+            master_id=1,
+            service_id=1,
+            booking_date=future_date,
+            start_time=time(11, 0),
+        )
+    ).booking
+    b_awaiting = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000202,
+            client_name="Просроченный Awaiting",
+            client_phone="+79990002202",
+            master_id=1,
+            service_id=1,
+            booking_date=future_date,
+            start_time=time(13, 0),
+        )
+    ).booking
+    b_ended = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000203,
+            client_name="Завершённый По Времени",
+            client_phone="+79990002203",
+            master_id=1,
+            service_id=1,
+            booking_date=future_date,
+            start_time=time(15, 0),
+            auto_confirm=True,
+        )
+    ).booking
+    b_ongoing = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000204,
+            client_name="Идёт Сейчас",
+            client_phone="+79990002204",
+            master_id=1,
+            service_id=1,
+            booking_date=future_date + timedelta(days=1),
+            start_time=time(12, 0),
+            auto_confirm=True,
+        )
+    ).booking
+
+    b_pending.booking_date = past_date
+    b_awaiting.status = "awaiting_client_choice"
+    b_awaiting.booking_date = past_date
+    b_ended.booking_date = past_date
+    await db_session.commit()
+
+    with pytest.raises(ValueError, match="просрочен"):
+        await admin_reassign_booking(db_session, b_pending.id, new_master_id=2, admin_telegram_id=9001)
+    with pytest.raises(ValueError, match="просрочен"):
+        await admin_reassign_booking(db_session, b_awaiting.id, new_master_id=2, admin_telegram_id=9001)
+    with pytest.raises(ValueError, match="окончания"):
+        await admin_reassign_booking(db_session, b_ended.id, new_master_id=2, admin_telegram_id=9001)
+
+    await db_session.refresh(b_pending)
+    await db_session.refresh(b_awaiting)
+    await db_session.refresh(b_ended)
+    assert b_pending.status == "pending" and b_pending.master_id == 1
+    assert b_awaiting.status == "awaiting_client_choice" and b_awaiting.master_id == 1
+    assert b_ended.status == "confirmed" and b_ended.master_id == 1
+
+    # Emergency reassignment remains allowed while an already-confirmed visit is in progress
+    mid_visit_now = datetime.combine(b_ongoing.booking_date, b_ongoing.start_time) + timedelta(minutes=1)
+    monkeypatch.setattr("core.booking_assignment_service.get_salon_now", lambda: mid_visit_now)
+    reassigned = await admin_reassign_booking(db_session, b_ongoing.id, new_master_id=2, admin_telegram_id=9001)
+    assert reassigned.booking.master_id == 2
+    assert reassigned.booking.status == "confirmed"

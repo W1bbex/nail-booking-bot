@@ -122,6 +122,14 @@ async def claim_booking_by_master(
                 stale_card=True,
             )
 
+        if datetime.combine(booking.booking_date, booking.start_time) <= get_salon_now():
+            return MasterActionResult(
+                ok=False,
+                message="Нельзя принять просроченную заявку после времени её начала",
+                booking=booking,
+                stale_card=True,
+            )
+
         if not booking.is_any_master and booking.master_id != master.id:
             return MasterActionResult(
                 ok=False,
@@ -499,6 +507,13 @@ async def admin_reassign_booking(
 
         if booking.status not in ("pending", "confirmed", "awaiting_client_choice"):
             raise ValueError(f"Невозможно переназначить запись в статусе '{booking.status}'")
+
+        now_salon = get_salon_now()
+        if booking.status in ("pending", "awaiting_client_choice"):
+            if datetime.combine(booking.booking_date, booking.start_time) <= now_salon:
+                raise ValueError("Нельзя подтвердить и переназначить просроченную заявку после времени её начала")
+        elif datetime.combine(booking.booking_date, booking.end_time) <= now_salon:
+            raise ValueError("Нельзя переназначить визит после времени его окончания")
 
         master = (
             await session.execute(
