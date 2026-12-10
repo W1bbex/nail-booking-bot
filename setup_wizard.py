@@ -157,7 +157,7 @@ def normalize_app_url(value: str) -> str:
         if (parsed.scheme != "https" or not parsed.hostname or parsed.username
                 or parsed.password or parsed.query or parsed.fragment or any(c.isspace() for c in value)):
             raise ValueError("Некорректный адрес")
-        parsed.port
+        _ = parsed.port
         path = parsed.path.rstrip("/")
         if path.endswith("/miniapp"):
             path = path[:-8]

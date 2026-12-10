@@ -428,7 +428,7 @@ async def test_backup_closes_source_on_dest_error(tmp_path, monkeypatch):
     res = backup_sqlite_database(db_path=db, backup_dir=tmp_path / "backups")
     assert res is None
     # Verify src_conn was closed despite dest_conn error
-    for path, conn in calls:
+    for _path, conn in calls:
         with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
             conn.execute("SELECT 1")
 

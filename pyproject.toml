@@ -53,8 +53,8 @@ exclude = [
 ]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I"]
-ignore = ["E501"]
+select = ["E", "F", "W", "I", "B", "PIE"]
+ignore = ["E501", "B008", "B904"]
 
 [tool.mypy]
 python_version = "3.11"
