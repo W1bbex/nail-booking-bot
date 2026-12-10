@@ -417,6 +417,7 @@ async def test_fsm_manual_booking_clears_state_and_price_fsm_yields_to_slash_com
     assert any("РУЧНАЯ ЗАПИСЬ КЛИЕНТА" in str(getattr(m, "text", "")) for m in sent_payloads)
     assert await ctx.get_state() is None
 
+
 @pytest.mark.asyncio
 async def test_admin_block_preset_uses_ascii_callback_and_resolves_reason(db_session, monkeypatch):
     import core.schedule_service  # noqa: F401
@@ -469,3 +470,27 @@ async def test_admin_block_preset_uses_ascii_callback_and_resolves_reason(db_ses
     ).scalar_one()
     assert block_row.reason == "Выходной"
 
+
+@pytest.mark.asyncio
+async def test_cmd_admin_backup_outputs_clean_html_without_raw_emojis(monkeypatch, tmp_path):
+    import core.backup as backup_mod
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+    fake_backup = tmp_path / "studio_2026.db"
+    fake_backup.write_bytes(b"sqlite-backup")
+    monkeypatch.setattr(backup_mod, "backup_sqlite_database", lambda: fake_backup)
+    monkeypatch.setattr(backup_mod, "get_backup_stats", lambda: {"count": 1, "total_kb": 12.5})
+
+    status_msg = SimpleNamespace(edit_text=AsyncMock())
+    msg = SimpleNamespace(
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(return_value=status_msg),
+    )
+    await admin_handler.cmd_admin_backup(msg)
+
+    init_text = msg.answer.await_args.args[0]
+    done_text = status_msg.edit_text.await_args.args[0]
+    for txt in (init_text, done_text):
+        assert "🔄" not in txt and "💾" not in txt and "❌" not in txt
+    assert "РЕЗЕРВНОЕ КОПИРОВАНИЕ ЗАВЕРШЕНО" in done_text
+    assert "studio_2026.db" in done_text

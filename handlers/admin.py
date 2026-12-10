@@ -37,6 +37,7 @@ from ui.dashboards import (
     admin_schedule_dashboard,
 )
 from ui.formatters import escape
+from ui.icons import tg_icon
 from ui.keyboards import (
     admin_booking_keyboard,
     admin_cancel_confirmation_keyboard,
@@ -495,14 +496,17 @@ async def cmd_admin_backup(message: Message, state: FSMContext | None = None) ->
 
     from core.backup import backup_sqlite_database, get_backup_stats
 
-    status_msg = await message.answer("🔄 Выполняю безопасный онлайн-снапшот базы данных SQLite...")
+    status_msg = await message.answer(
+        f"{tg_icon('clock')} Выполняю безопасный онлайн-снапшот базы данных SQLite...",
+        parse_mode="HTML",
+    )
     backup_file = await asyncio.to_thread(backup_sqlite_database)
     stats = await asyncio.to_thread(get_backup_stats)
     size_kb = await asyncio.to_thread(_read_backup_size_kb, backup_file)
 
     if backup_file is not None and size_kb is not None:
         lines = [
-            "<b>💾 РЕЗЕРВНОЕ КОПИРОВАНИЕ ЗАВЕРШЕНО</b>",
+            "<b>РЕЗЕРВНОЕ КОПИРОВАНИЕ ЗАВЕРШЕНО</b>",
             "",
             f" ├ Создан файл: <code>{backup_file.name}</code>",
             f" ├ Размер копии: <b>{size_kb:.1f} КБ</b>",
@@ -513,4 +517,4 @@ async def cmd_admin_backup(message: Message, state: FSMContext | None = None) ->
         ]
         await status_msg.edit_text("\n".join(lines), parse_mode="HTML")
     else:
-        await status_msg.edit_text("❌ Ошибка при создании резервной копии базы данных.")
+        await status_msg.edit_text("Ошибка при создании резервной копии базы данных.")
