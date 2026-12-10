@@ -180,24 +180,44 @@ async def sync_outbox_delivery(
         if row.status != "processing" or cur_lease != exp_lease:
             return False
 
-    if handled_keys:
-        try:
-            payload = json.loads(row.payload_json or "{}")
-            if not isinstance(payload, dict):
-                payload = {}
-        except ValueError:
+    payload_changed = False
+    try:
+        payload = json.loads(row.payload_json or "{}")
+        if not isinstance(payload, dict):
             payload = {}
+    except ValueError:
+        payload = {}
+
+    if handled_keys:
         prev_keys = {str(x) for x in payload.get("handled_keys", []) if isinstance(x, str)}
-        payload["handled_keys"] = sorted(prev_keys | handled_keys)
+        merged_keys = sorted(prev_keys | handled_keys)
+        if merged_keys != payload.get("handled_keys"):
+            payload["handled_keys"] = merged_keys
+            payload_changed = True
+
+    stored_perm = [str(x) for x in payload.get("permanent_errors", []) if isinstance(x, str)]
+    if permanent_errors:
+        for err_msg in permanent_errors:
+            if err_msg not in stored_perm:
+                stored_perm.append(err_msg)
+        stored_perm = stored_perm[-20:]
+        payload["permanent_errors"] = stored_perm
+        payload_changed = True
+
+    if payload_changed:
         row.payload_json = json.dumps(payload, ensure_ascii=False)
 
     now = utc_now()
-    all_errors = list(errors) + list(permanent_errors or [])
+    all_errors = list(errors) + stored_perm
     if not errors and not permanent_errors:
         row.status = "sent"
         row.sent_at = now
         row.next_attempt_at = None
-        row.last_error = None
+        row.last_error = (
+            f"Partial permanent errors: {'; '.join(stored_perm)}"[:500]
+            if stored_perm
+            else None
+        )
     elif not errors and permanent_errors:
         row.attempts = int(row.attempts or 0) + 1
         row.last_error = "; ".join(all_errors)[:500]

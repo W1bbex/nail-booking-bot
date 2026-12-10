@@ -833,3 +833,64 @@ async def test_outbox_skips_stale_auto_assigned_after_circular_reassign_to_same_
     await db_session.refresh(outbox_row)
     assert outbox_row.status == "skipped"
     retry_bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_outbox_preserves_partial_permanent_error_history_across_retries(db_session, monkeypatch):
+    import json
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001, 9002])
+    booking = (
+        await create_booking(
+            db_session,
+            999000103,
+            "Audit Client",
+            "+79990004403",
+            1,
+            1,
+            get_salon_now().date() + timedelta(days=7),
+            time(14, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    booking.status = "cancelled_by_client"
+    await db_session.commit()
+
+    entry = await enqueue_notification(
+        db_session,
+        "booking_cancelled",
+        booking.id,
+        {"actor_role": "client", "alert_admins": True, "alert_client": False, "sync_cards": False},
+    )
+
+    async def mixed_send(*args, **kwargs):
+        cid = kwargs.get("chat_id") if "chat_id" in kwargs else args[0]
+        if cid == 9001:
+            raise RuntimeError("Forbidden: bot was blocked by the user")
+        raise RuntimeError("Temporary timeout")
+
+    first_bot = SimpleNamespace(send_message=AsyncMock(side_effect=mixed_send), edit_message_text=AsyncMock())
+    await process_notification_outbox(db_session, first_bot, limit=1)
+    await db_session.refresh(entry)
+    assert entry.status == "pending"
+    payload_after_first = json.loads(entry.payload_json)
+    assert "admin:9001" in payload_after_first.get("handled_keys", [])
+    assert len(payload_after_first.get("permanent_errors", [])) == 1
+    assert "9001" in (entry.last_error or "")
+
+    entry.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+
+    retry_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=801)),
+        edit_message_text=AsyncMock(),
+    )
+    await process_notification_outbox(db_session, retry_bot, limit=1)
+    await db_session.refresh(entry)
+    assert entry.status == "sent"
+    assert entry.sent_at is not None
+    assert entry.last_error is not None
+    assert "Partial permanent errors" in entry.last_error
+    assert "9001" in entry.last_error
+    sent_targets = [c.kwargs.get("chat_id") or c.args[0] for c in retry_bot.send_message.await_args_list]
+    assert sent_targets == [9002]
