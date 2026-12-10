@@ -45,6 +45,16 @@ def check_admin(user_id: int) -> bool:
     return settings.is_admin(user_id)
 
 
+def _parse_list_page(event: Message | CallbackQuery) -> int:
+    if not isinstance(event, CallbackQuery) or not event.data:
+        return 0
+    parts = event.data.split(":")
+    if len(parts) > 2:
+        parsed = parse_callback_int(parts[2])
+        return parsed if parsed is not None else 0
+    return 0
+
+
 # ---------------------------------------------------------
 # Block Time Intervals (Interactive & Command)
 # ---------------------------------------------------------
@@ -274,6 +284,7 @@ async def handle_cmd_block(message: Message, state: FSMContext | None = None) ->
 
 @admin_catalog_router.message(Command("unblock"))
 @admin_catalog_router.callback_query(F.data == "admin:unblock_list")
+@admin_catalog_router.callback_query(F.data.regexp(r"^admin:unblock_list:\d+$"))
 async def handle_unblock_list(event: Message | CallbackQuery, state: FSMContext | None = None) -> None:
     if not event.from_user:
         return
@@ -302,11 +313,12 @@ async def handle_unblock_list(event: Message | CallbackQuery, state: FSMContext 
         )
         kb = admin_main_keyboard()
     else:
+        page = _parse_list_page(event)
         text = (
             "<b>АКТИВНЫЕ БЛОКИРОВКИ ВРЕМЕНИ</b>\n\n"
             "Нажмите на интервал, чтобы разблокировать его:"
         )
-        kb = admin_unblock_list_keyboard(active_blocks)
+        kb = admin_unblock_list_keyboard(active_blocks, page=page)
 
     if isinstance(event, CallbackQuery):
         await safe_edit_text(event.message, text, reply_markup=kb)
@@ -402,6 +414,7 @@ async def handle_unblock_id_cmd(message: Message, state: FSMContext | None = Non
 
 @admin_catalog_router.message(Command("services_admin"))
 @admin_catalog_router.callback_query(F.data == "admin:services")
+@admin_catalog_router.callback_query(F.data.regexp(r"^admin:services:\d+$"))
 async def handle_services_admin(event: Message | CallbackQuery, state: FSMContext) -> None:
     if not event.from_user:
         return
@@ -426,7 +439,7 @@ async def handle_services_admin(event: Message | CallbackQuery, state: FSMContex
         " ├ [✓] — услуга активна и доступна клиентам\n"
         " └ [✗] — услуга скрыта из каталога"
     )
-    kb = admin_services_keyboard(services)
+    kb = admin_services_keyboard(services, page=_parse_list_page(event))
 
     if isinstance(event, CallbackQuery):
         await safe_edit_text(event.message, text, reply_markup=kb)

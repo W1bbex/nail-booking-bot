@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
@@ -438,9 +438,48 @@ def client_reassign_choice_keyboard(booking_id: int, webapp_url: Optional[str] =
     )
 
 
-def admin_unblock_list_keyboard(blocks: list) -> InlineKeyboardMarkup:
+def _build_pagination_row(
+    prefix: str, page: int, total_items: int, page_size: int
+) -> List[InlineKeyboardButton]:
+    total_pages = max(1, (total_items + page_size - 1) // page_size)
+    if total_pages <= 1:
+        return []
+    cur_page = max(0, min(page, total_pages - 1))
+    nav_row: List[InlineKeyboardButton] = []
+    if cur_page > 0:
+        nav_row.append(
+            InlineKeyboardButton(
+                text=f"← Стр. {cur_page}",
+                callback_data=f"{prefix}:{cur_page - 1}",
+                style="primary",
+            )
+        )
+    nav_row.append(
+        InlineKeyboardButton(
+            text=f"{cur_page + 1}/{total_pages}",
+            callback_data=f"{prefix}:{cur_page}",
+            style="primary",
+        )
+    )
+    if cur_page + 1 < total_pages:
+        nav_row.append(
+            InlineKeyboardButton(
+                text=f"Стр. {cur_page + 2} →",
+                callback_data=f"{prefix}:{cur_page + 1}",
+                style="primary",
+            )
+        )
+    return nav_row
+
+
+def admin_unblock_list_keyboard(
+    blocks: list, page: int = 0, page_size: int = 20
+) -> InlineKeyboardMarkup:
+    total_pages = max(1, (len(blocks) + page_size - 1) // page_size)
+    cur_page = max(0, min(page, total_pages - 1))
+    chunk = blocks[cur_page * page_size : (cur_page + 1) * page_size]
     rows = []
-    for blk in blocks[:40]:
+    for blk in chunk:
         m_name = blk.master.full_name.split()[0] if (blk.master and blk.master.full_name and blk.master.full_name.split()) else "Мастер"
         date_str = blk.booking_date.strftime("%d.%m")
         time_str = f"{blk.start_time.strftime('%H:%M')}-{blk.end_time.strftime('%H:%M')}"
@@ -451,6 +490,9 @@ def admin_unblock_list_keyboard(blocks: list) -> InlineKeyboardMarkup:
                 style="danger",
             )
         ])
+    nav_row = _build_pagination_row("admin:unblock_list", cur_page, len(blocks), page_size)
+    if nav_row:
+        rows.append(nav_row)
     rows.append([
         InlineKeyboardButton(
             text="Панель администратора",
@@ -461,9 +503,14 @@ def admin_unblock_list_keyboard(blocks: list) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def admin_services_keyboard(services: list) -> InlineKeyboardMarkup:
+def admin_services_keyboard(
+    services: list, page: int = 0, page_size: int = 20
+) -> InlineKeyboardMarkup:
+    total_pages = max(1, (len(services) + page_size - 1) // page_size)
+    cur_page = max(0, min(page, total_pages - 1))
+    chunk = services[cur_page * page_size : (cur_page + 1) * page_size]
     rows = []
-    for s in services[:40]:
+    for s in chunk:
         status_icon = "✓" if s.is_active else "✗"
         rows.append([
             InlineKeyboardButton(
@@ -472,6 +519,9 @@ def admin_services_keyboard(services: list) -> InlineKeyboardMarkup:
                 style="primary",
             )
         ])
+    nav_row = _build_pagination_row("admin:services", cur_page, len(services), page_size)
+    if nav_row:
+        rows.append(nav_row)
     rows.append([
         InlineKeyboardButton(
             text="Панель администратора",

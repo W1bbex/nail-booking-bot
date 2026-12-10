@@ -724,8 +724,8 @@ async def test_admin_unblock_cmd_with_botname_suffix(db_session, monkeypatch):
     msg.answer.assert_called_once()
     assert f"#{block.id} успешно разблокирован" in msg.answer.call_args[0][0]
 
-def test_clip_text_and_clamp_telegram_html_keep_valid_html_within_4096():
 
+def test_clip_text_and_clamp_telegram_html_keep_valid_html_within_4096():
     from datetime import date
     from types import SimpleNamespace
     from xml.etree import ElementTree
@@ -758,4 +758,44 @@ def test_clip_text_and_clamp_telegram_html_keep_valid_html_within_4096():
     rendered = admin_booking_card(huge_booking)
     assert len(rendered) <= 4096
     ElementTree.fromstring(f"<root>{rendered}</root>")
+
+
+def test_admin_keyboards_paginate_beyond_page_size():
+    from datetime import date
+    from types import SimpleNamespace
+
+    from ui.keyboards import admin_services_keyboard, admin_unblock_list_keyboard
+
+    services = [
+        SimpleNamespace(id=i, name=f"Услуга {i}", price=1000 + i, is_active=True)
+        for i in range(1, 26)
+    ]
+    kb_p0 = admin_services_keyboard(services, page=0, page_size=20)
+    callbacks_p0 = [btn.callback_data for row in kb_p0.inline_keyboard for btn in row]
+    assert "admin_srv:1" in callbacks_p0
+    assert "admin_srv:20" in callbacks_p0
+    assert "admin_srv:21" not in callbacks_p0
+    assert "admin:services:1" in callbacks_p0
+
+    kb_p1 = admin_services_keyboard(services, page=1, page_size=20)
+    callbacks_p1 = [btn.callback_data for row in kb_p1.inline_keyboard for btn in row]
+    assert "admin_srv:21" in callbacks_p1
+    assert "admin_srv:25" in callbacks_p1
+    assert "admin:services:0" in callbacks_p1
+
+    blocks = [
+        SimpleNamespace(
+            id=i,
+            booking_date=date(2026, 12, 20),
+            start_time=time(10, 0),
+            end_time=time(11, 0),
+            master=SimpleNamespace(full_name="Анна Иванова"),
+        )
+        for i in range(1, 26)
+    ]
+    blk_p1 = admin_unblock_list_keyboard(blocks, page=1, page_size=20)
+    blk_callbacks_p1 = [btn.callback_data for row in blk_p1.inline_keyboard for btn in row]
+    assert "admin_unblock:21" in blk_callbacks_p1
+    assert "admin_unblock:25" in blk_callbacks_p1
+    assert "admin:unblock_list:0" in blk_callbacks_p1
 
