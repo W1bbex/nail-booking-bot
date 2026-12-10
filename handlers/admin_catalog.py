@@ -45,6 +45,14 @@ def check_admin(user_id: int) -> bool:
     return settings.is_admin(user_id)
 
 
+_BLOCK_REASON_CODES = {
+    "lunch": "Обед",
+    "break": "Перерыв",
+    "dayoff": "Выходной",
+}
+_BLOCK_REASON_TO_CODE = {label: code for code, label in _BLOCK_REASON_CODES.items()}
+
+
 def _parse_list_page(event: Message | CallbackQuery) -> int:
     if not isinstance(event, CallbackQuery) or not event.data:
         return 0
@@ -150,10 +158,11 @@ async def cb_block_choose_date(call: CallbackQuery) -> None:
 
     rows = []
     for label, st, et, reason in presets:
+        reason_code = _BLOCK_REASON_TO_CODE.get(reason, reason)
         rows.append([
             InlineKeyboardButton(
                 text=label,
-                callback_data=f"admin_blk_set:{master_id}:{target_date_str}:{st.replace(':', '')}:{et.replace(':', '')}:{reason}",
+                callback_data=f"admin_blk_set:{master_id}:{target_date_str}:{st.replace(':', '')}:{et.replace(':', '')}:{reason_code}",
                 style="primary",
             )
         ])
@@ -188,7 +197,8 @@ async def cb_block_apply(call: CallbackQuery) -> None:
     except ValueError:
         await call.answer("Некорректные дата или время", show_alert=True)
         return
-    reason = parts[5] if len(parts) > 5 else "Перерыв"
+    raw_reason = parts[5] if len(parts) > 5 else "break"
+    reason = _BLOCK_REASON_CODES.get(raw_reason, raw_reason)
 
     async with get_session() as session:
         try:

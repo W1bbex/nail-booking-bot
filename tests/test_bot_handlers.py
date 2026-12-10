@@ -416,3 +416,56 @@ async def test_fsm_manual_booking_clears_state_and_price_fsm_yields_to_slash_com
         admin_handler.admin_router._parent_router = None
     assert any("РУЧНАЯ ЗАПИСЬ КЛИЕНТА" in str(getattr(m, "text", "")) for m in sent_payloads)
     assert await ctx.get_state() is None
+
+@pytest.mark.asyncio
+async def test_admin_block_preset_uses_ascii_callback_and_resolves_reason(db_session, monkeypatch):
+    import core.schedule_service  # noqa: F401
+    from core.models import BlockedInterval
+
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    choose_call = SimpleNamespace(
+        data=f"admin_blk_d:1:{target_date.isoformat()}",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_catalog_handler.cb_block_choose_date(choose_call)
+
+    kb = choose_call.message.edit_text.await_args.kwargs["reply_markup"]
+    preset_callbacks = [
+        btn.callback_data
+        for row in kb.inline_keyboard
+        for btn in row
+        if btn.callback_data and btn.callback_data.startswith("admin_blk_set:")
+    ]
+    assert len(preset_callbacks) == 5
+    for cb_data in preset_callbacks:
+        assert cb_data.isascii()
+        assert len(cb_data.encode("utf-8")) <= 64
+
+    dayoff_cb = next(cb for cb in preset_callbacks if cb.endswith(":dayoff"))
+    apply_call = SimpleNamespace(
+        data=dayoff_cb,
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_catalog_handler.cb_block_apply(apply_call)
+
+    block_row = (
+        await db_session.execute(
+            select(BlockedInterval).where(
+                BlockedInterval.master_id == 1,
+                BlockedInterval.booking_date == target_date,
+            )
+        )
+    ).scalar_one()
+    assert block_row.reason == "Выходной"
+
