@@ -3,7 +3,7 @@ from typing import Any, List, Optional
 
 from core.config import settings
 from core.models import ACTIVE_BOOKING_STATUSES, Booking, Service, get_booking_duration_minutes
-from ui.formatters import escape, format_date, format_money, format_status, format_time
+from ui.formatters import clip_text, escape, format_date, format_money, format_status, format_time
 from ui.icons import tg_icon
 
 
@@ -192,7 +192,10 @@ def admin_schedule_dashboard(bookings: List[Booking], target_date: date, blocks:
         lines.append("<b>Заблокированные интервалы:</b>")
         for blk in blocks:
             m_name = blk.master.full_name if blk.master else "Мастер"
-            lines.append(f" ├ {format_time(blk.start_time)}—{format_time(blk.end_time)} · {escape(m_name)} ({escape(blk.reason)}) · /unblock_{blk.id}")
+            lines.append(
+                f" ├ {format_time(blk.start_time)}—{format_time(blk.end_time)} · "
+                f"{escape(clip_text(m_name, 80))} ({escape(clip_text(blk.reason, 120))}) · /unblock_{blk.id}"
+            )
         lines.append("")
 
     if not bookings:
@@ -207,12 +210,12 @@ def admin_schedule_dashboard(bookings: List[Booking], target_date: date, blocks:
         entry_lines = [
             f"<b>{format_time(b.start_time)}—{format_time(b.end_time)}</b> · "
             f"Запись #{b.id} {format_status(b.status)}",
-            f" ├ Клиент: {escape(b.client_name)} · {escape(b.client_phone)}",
-            f" ├ Мастер: {escape(b.master.full_name if b.master else 'Мастер')}",
-            f" ├ Услуга: {escape(b.service.name if b.service else 'Услуга')} ({format_money(get_booking_price(b))})",
+            f" ├ Клиент: {escape(clip_text(b.client_name, 80))} · {escape(clip_text(b.client_phone, 32))}",
+            f" ├ Мастер: {escape(clip_text(b.master.full_name if b.master else 'Мастер', 80))}",
+            f" ├ Услуга: {escape(clip_text(b.service.name if b.service else 'Услуга', 80))} ({format_money(get_booking_price(b))})",
         ]
         if b.comment:
-            entry_lines.append(f" ├ Пожелания: <i>{escape(b.comment)}</i>")
+            entry_lines.append(f" ├ Пожелания: <i>{escape(clip_text(b.comment, 200))}</i>")
         entry_lines.append(f" └ Управление: /booking_{b.id}")
         if sum(len(ln) + 1 for ln in lines) + sum(len(ln) + 1 for ln in entry_lines) > 3800:
             lines.append(f"<i>Показаны первые {shown} из {len(bookings)} записей. Полный график — в Mini App.</i>")
@@ -238,14 +241,14 @@ def admin_booking_card(b: Booking) -> str:
         "<b>Параметры визита:</b>",
         f" ├ Дата: {format_date(b.booking_date)}",
         f" ├ Время: {format_time(b.start_time)} — {format_time(b.end_time)} ({get_booking_duration_minutes(b)} мин)",
-        f" ├ Мастер: {escape(b.master.full_name if b.master else 'Мастер')}",
-        f" └ Услуга: {escape(b.service.name if b.service else 'Услуга')}",
+        f" ├ Мастер: {escape(clip_text(b.master.full_name if b.master else 'Мастер', 80))}",
+        f" └ Услуга: {escape(clip_text(b.service.name if b.service else 'Услуга', 80))}",
         "",
         "<b>Данные клиента:</b>",
-        f" ├ Имя: {escape(b.client_name)}",
-        f" ├ Телефон: {escape(b.client_phone)}",
+        f" ├ Имя: {escape(clip_text(b.client_name, 100))}",
+        f" ├ Телефон: {escape(clip_text(b.client_phone, 32))}",
         f" ├ Telegram: {tg_link} (ID: <code>{b.client_user.telegram_id if b.client_user else '—'}</code>)",
-        f" └ Комментарий: {escape(b.comment) if b.comment else 'Без комментария'}",
+        f" └ Комментарий: {escape(clip_text(b.comment, 500)) if b.comment else 'Без комментария'}",
         "",
         f"Стоимость к оплате: <b>{format_money(get_booking_price(b))}</b>",
     ]
@@ -259,13 +262,13 @@ def notification_new_booking(b: Booking) -> str:
         "",
         "<b>Детали записи:</b>",
         f" ├ Дата: {format_date(b.booking_date)} · {format_time(b.start_time)}—{format_time(b.end_time)}",
-        f" ├ Мастер: {escape(b.master.full_name if b.master else 'Мастер')}",
-        f" ├ Услуга: {escape(b.service.name if b.service else 'Услуга')}",
+        f" ├ Мастер: {escape(clip_text(b.master.full_name if b.master else 'Мастер', 80))}",
+        f" ├ Услуга: {escape(clip_text(b.service.name if b.service else 'Услуга', 80))}",
         f" └ Стоимость: {format_money(get_booking_price(b))}",
         "",
         "<b>Клиент:</b>",
-        f" ├ {escape(b.client_name)} ({escape(b.client_phone)})",
-        f" └ Комментарий: {escape(b.comment) if b.comment else '—'}",
+        f" ├ {escape(clip_text(b.client_name, 100))} ({escape(clip_text(b.client_phone, 32))})",
+        f" └ Комментарий: {escape(clip_text(b.comment, 500)) if b.comment else '—'}",
         "",
         "Требуется действие администратора:",
     ]
@@ -281,11 +284,11 @@ def notification_client_booking_created(b: Booking) -> str:
         "<b>Детали визита:</b>",
         f" ├ Дата: {format_date(b.booking_date)}",
         f" ├ Время: {format_time(b.start_time)} — {format_time(b.end_time)}",
-        f" ├ Мастер: {escape(b.master.full_name if b.master else 'Мастер')}",
-        f" ├ Услуга: {escape(b.service.name if b.service else 'Услуга')}",
+        f" ├ Мастер: {escape(clip_text(b.master.full_name if b.master else 'Мастер', 80))}",
+        f" ├ Услуга: {escape(clip_text(b.service.name if b.service else 'Услуга', 80))}",
         f" └ Стоимость: {format_money(get_booking_price(b))}",
         "",
-        f"Адрес студии: {escape(salon.get('address', ''))}",
+        f"Адрес студии: {escape(clip_text(salon.get('address', ''), 160))}",
         "",
         "Мы сообщим вам, как только визит будет подтверждён администратором. "
         "Управлять визитом можно в разделе «Мои записи».",
@@ -301,9 +304,9 @@ def notification_booking_confirmed(b: Booking) -> str:
         "<b>Детали визита:</b>",
         f" ├ Дата: {format_date(b.booking_date)}",
         f" ├ Время: {format_time(b.start_time)} — {format_time(b.end_time)}",
-        f" ├ Мастер: {escape(b.master.full_name if b.master else 'Мастер')}",
-        f" ├ Услуга: {escape(b.service.name if b.service else 'Услуга')}",
-        f" └ Адрес: {escape(settings.salon.get('address', ''))}",
+        f" ├ Мастер: {escape(clip_text(b.master.full_name if b.master else 'Мастер', 80))}",
+        f" ├ Услуга: {escape(clip_text(b.service.name if b.service else 'Услуга', 80))}",
+        f" └ Адрес: {escape(clip_text(settings.salon.get('address', ''), 160))}",
         "",
         "Ждём вас в студии! Если ваши планы изменятся, пожалуйста, предупредите нас заранее.",
     ]
@@ -313,8 +316,8 @@ def notification_booking_confirmed(b: Booking) -> str:
 def master_start_dashboard(master_name: str) -> str:
     salon = settings.salon
     lines = [
-        f"<b>{tg_icon('user')} КАБИНЕТ МАСТЕРА · {escape(master_name.upper())}</b>",
-        f"<i>Студия {escape(salon.get('name', 'Nail Atelier'))}</i>",
+        f"<b>{tg_icon('user')} КАБИНЕТ МАСТЕРА · {escape(clip_text(master_name, 80).upper())}</b>",
+        f"<i>Студия {escape(clip_text(salon.get('name', 'Nail Atelier'), 80))}</i>",
         "",
         "<b>Статус авторизации:</b>",
         " ├ Аккаунт успешно синхронизирован с Telegram",
@@ -334,12 +337,12 @@ def master_order_broadcast_card(b: Booking) -> str:
         "<b>Параметры визита:</b>",
         f" ├ Дата: {format_date(b.booking_date)}",
         f" ├ Время: {format_time(b.start_time)} — {format_time(b.end_time)} ({get_booking_duration_minutes(b)} мин)",
-        f" ├ Услуга: {escape(b.service.name if b.service else 'Услуга')}",
+        f" ├ Услуга: {escape(clip_text(b.service.name if b.service else 'Услуга', 80))}",
         f" └ Стоимость: {format_money(get_booking_price(b))}",
         "",
         "<b>Данные клиента:</b>",
-        f" ├ Имя: {escape(b.client_name)}",
-        f" └ Пожелания: {escape(b.comment) if b.comment else 'Без комментария'}",
+        f" ├ Имя: {escape(clip_text(b.client_name, 100))}",
+        f" └ Пожелания: {escape(clip_text(b.comment, 500)) if b.comment else 'Без комментария'}",
         "",
         "Нажмите кнопку ниже, чтобы забрать заказ себе:",
     ]
@@ -355,12 +358,12 @@ def master_assigned_card(b: Booking, is_auto: bool = False) -> str:
         "<b>Параметры визита:</b>",
         f" ├ Дата: {format_date(b.booking_date)}",
         f" ├ Время: {format_time(b.start_time)} — {format_time(b.end_time)}",
-        f" ├ Услуга: {escape(b.service.name if b.service else 'Услуга')}",
+        f" ├ Услуга: {escape(clip_text(b.service.name if b.service else 'Услуга', 80))}",
         f" └ Стоимость: {format_money(get_booking_price(b))}",
         "",
         "<b>Клиент:</b>",
-        f" ├ {escape(b.client_name)} ({escape(b.client_phone)})",
-        f" └ Пожелания: {escape(b.comment) if b.comment else 'Без комментария'}",
+        f" ├ {escape(clip_text(b.client_name, 100))} ({escape(clip_text(b.client_phone, 32))})",
+        f" └ Пожелания: {escape(clip_text(b.comment, 500)) if b.comment else 'Без комментария'}",
         "",
         "Если у вас возник форс-мажор, вы можете отказаться от выполнения заказа:",
     ]

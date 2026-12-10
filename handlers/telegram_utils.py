@@ -3,6 +3,7 @@ from typing import Any, Optional, Set
 from aiogram.exceptions import TelegramBadRequest
 
 from core.logger import setup_logger
+from ui.formatters import clamp_telegram_html
 
 logger = setup_logger("handlers.telegram_utils")
 
@@ -41,8 +42,9 @@ async def safe_edit_text(
     """Edit message text, ignoring harmless Telegram edit errors and logging unexpected ones."""
     if message is None:
         return False
+    safe_text = clamp_telegram_html(text) if parse_mode == "HTML" else text
     try:
-        await message.edit_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+        await message.edit_text(safe_text, reply_markup=reply_markup, parse_mode=parse_mode)
         return True
     except TelegramBadRequest as err:
         err_text = str(err).lower()

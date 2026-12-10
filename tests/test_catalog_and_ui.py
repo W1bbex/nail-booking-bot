@@ -724,3 +724,38 @@ async def test_admin_unblock_cmd_with_botname_suffix(db_session, monkeypatch):
     msg.answer.assert_called_once()
     assert f"#{block.id} успешно разблокирован" in msg.answer.call_args[0][0]
 
+def test_clip_text_and_clamp_telegram_html_keep_valid_html_within_4096():
+
+    from datetime import date
+    from types import SimpleNamespace
+    from xml.etree import ElementTree
+
+    from ui.dashboards import admin_booking_card
+    from ui.formatters import clamp_telegram_html, clip_text
+
+    assert clip_text("Короткий", 20) == "Короткий"
+    assert clip_text("Длинный текст", 8) == "Длинный…"
+
+    raw_heavy = "<b>" + ("&<>" * 1500) + "</b>"
+    clamped = clamp_telegram_html(raw_heavy, limit=4096)
+    assert len(clamped) <= 4096
+    ElementTree.fromstring(f"<root>{clamped}</root>")
+
+    huge_booking = SimpleNamespace(
+        id=42,
+        status="pending",
+        booking_date=date(2026, 12, 20),
+        start_time=time(10, 0),
+        end_time=time(11, 0),
+        price=2500,
+        master=SimpleNamespace(full_name="Анна " * 40),
+        service=SimpleNamespace(name="Маникюр & уход " * 30, duration_minutes=60, price=2500),
+        client_name="Клиент " * 50,
+        client_phone="+79990001122",
+        client_user=SimpleNamespace(telegram_id=123456),
+        comment=("Очень длинный <тег> & комментарий " * 120),
+    )
+    rendered = admin_booking_card(huge_booking)
+    assert len(rendered) <= 4096
+    ElementTree.fromstring(f"<root>{rendered}</root>")
+

@@ -3,27 +3,27 @@ from typing import Optional, Tuple
 
 from core.models import Booking, get_booking_duration_minutes
 from ui.dashboards import admin_booking_card, get_booking_price
-from ui.formatters import escape, format_date, format_money, format_time
+from ui.formatters import clip_text, escape, format_date, format_money, format_time
 
 
 def master_claim_summary(booking: Booking) -> str:
     """Format compact booking summary used in master claim broadcast cards."""
-    srv_name = escape(booking.service.name if booking.service else "Услуга")
+    srv_name = escape(clip_text(booking.service.name if booking.service else "Услуга", 80))
     dur = get_booking_duration_minutes(booking)
-    comment = escape(booking.comment) if booking.comment else "Без комментария"
+    comment = escape(clip_text(booking.comment, 400)) if booking.comment else "Без комментария"
     return (
         f" ├ Дата: {format_date(booking.booking_date)}\n"
         f" ├ Время: {format_time(booking.start_time)} — {format_time(booking.end_time)} ({dur} мин)\n"
         f" ├ Услуга: {srv_name}\n"
         f" ├ Стоимость: {format_money(get_booking_price(booking))}\n"
-        f" ├ Клиент: {escape(booking.client_name)}\n"
+        f" ├ Клиент: {escape(clip_text(booking.client_name, 100))}\n"
         f" └ Пожелания: {comment}"
     )
 
 
 def format_booking_summary_fields(booking: Booking) -> Tuple[str, str, str, str, str]:
     """Escape master, client, phone, date, and time fields for HTML messages."""
-    master_name = html.escape(booking.master.full_name) if booking.master else "Мастер"
+    master_name = html.escape(clip_text(booking.master.full_name, 80)) if booking.master else "Мастер"
     raw_name = (
         (booking.client_name or "").strip()
         or ((booking.client_user.full_name or "").strip() if booking.client_user else "")
@@ -33,8 +33,8 @@ def format_booking_summary_fields(booking: Booking) -> Tuple[str, str, str, str,
         (booking.client_phone or "").strip()
         or ((booking.client_user.phone or "").strip() if booking.client_user else "")
     )
-    client_name = html.escape(raw_name)
-    client_phone = html.escape(raw_phone)
+    client_name = html.escape(clip_text(raw_name, 100))
+    client_phone = html.escape(clip_text(raw_phone, 32))
     date_str = booking.booking_date.strftime("%d.%m.%Y")
     time_str = booking.start_time.strftime("%H:%M")
     return master_name, client_name, client_phone, date_str, time_str

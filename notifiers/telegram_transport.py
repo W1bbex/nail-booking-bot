@@ -13,6 +13,7 @@ from core.logger import setup_logger
 from core.models import Booking, BookingMessage, Master
 from core.schedule_service import get_free_active_masters
 from ui.dashboards import master_assigned_card, master_order_broadcast_card
+from ui.formatters import clamp_telegram_html
 from ui.keyboards import admin_booking_keyboard, master_assigned_keyboard, master_claim_keyboard
 from ui.notifications import (
     master_claim_summary,
@@ -119,12 +120,13 @@ async def send_telegram_message(
     reply_markup: Any = None,
     positional: bool = False,
 ) -> Any:
+    safe_text = clamp_telegram_html(text)
     kwargs: dict[str, Any] = {"parse_mode": "HTML"}
     if reply_markup is not None:
         kwargs["reply_markup"] = reply_markup
     if positional:
-        return await bot.send_message(chat_id, text, **kwargs)
-    return await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+        return await bot.send_message(chat_id, safe_text, **kwargs)
+    return await bot.send_message(chat_id=chat_id, text=safe_text, **kwargs)
 
 
 async def record_booking_message(
@@ -459,7 +461,7 @@ async def sync_booking_messages(
     if not tracked_msgs:
         return []
 
-    card_text = render_admin_card_text(booking)
+    card_text = clamp_telegram_html(render_admin_card_text(booking))
     claim_summary = master_claim_summary(booking)
 
     declined_ids = [
@@ -513,10 +515,12 @@ async def sync_booking_messages(
                 card_kb: Optional[InlineKeyboardMarkup] = (
                     master_assigned_keyboard(booking.id) if is_assigned and is_actionable else None
                 )
-                text = render_master_card_text(
-                    booking,
-                    is_assigned=is_assigned,
-                    is_actionable=is_actionable,
+                text = clamp_telegram_html(
+                    render_master_card_text(
+                        booking,
+                        is_assigned=is_assigned,
+                        is_actionable=is_actionable,
+                    )
                 )
                 await bot.edit_message_text(
                     chat_id=tm.chat_id,
@@ -532,6 +536,7 @@ async def sync_booking_messages(
                     is_assigned_chat=is_assigned_chat,
                     claim_summary=claim_summary,
                 )
+                text = clamp_telegram_html(text)
                 if kb_kind == "assigned":
                     kb = master_assigned_keyboard(booking.id)
                 elif kb_kind == "claim":

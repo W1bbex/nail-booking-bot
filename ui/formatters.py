@@ -1,9 +1,40 @@
 import html
+import re
 from datetime import date, time
 from decimal import Decimal
 from typing import Optional
 
 from ui.icons import STATUS_BADGES
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def clip_text(text: Optional[str], max_len: int) -> str:
+    """Slice plain text cleanly before HTML escaping."""
+    if not text or max_len <= 0:
+        return ""
+    cleaned = str(text)
+    if len(cleaned) <= max_len:
+        return cleaned
+    if max_len == 1:
+        return cleaned[:1]
+    return f"{cleaned[: max_len - 1].rstrip()}…"
+
+
+def clamp_telegram_html(text: str, limit: int = 4096) -> str:
+    """Keep rendered Telegram HTML within Telegram's message cap without broken entities."""
+    if len(text) <= limit:
+        return text
+    plain = html.unescape(_HTML_TAG_RE.sub("", text))
+    step_limit = min(len(plain), max(1, limit))
+    while step_limit > 1:
+        candidate = clip_text(plain, step_limit)
+        escaped = html.escape(candidate, quote=False)
+        if len(escaped) <= limit:
+            return escaped
+        excess = len(escaped) - limit
+        step_limit = max(1, step_limit - max(1, excess))
+    return html.escape(plain[:1], quote=False)[:limit]
 
 
 def escape(text: Optional[str]) -> str:
