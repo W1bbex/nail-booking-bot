@@ -16,7 +16,14 @@ logger = logging.getLogger("nail_studio.config")
 BASE_DIR = Path(os.environ.get("NAIL_BASE_DIR") or Path(__file__).resolve().parent.parent).resolve()
 ENV_PATH = BASE_DIR / ".env"
 DATA_DIR = BASE_DIR / "data"
-DB_PATH = DATA_DIR / "studio.db"
+PREVIEW_ADMIN_TELEGRAM_ID = 999000999
+
+
+def is_local_preview_enabled() -> bool:
+    return os.getenv("NAIL_LOCAL_PREVIEW") == "1"
+
+
+DB_PATH = DATA_DIR / ("preview.db" if is_local_preview_enabled() else "studio.db")
 BUNDLED_CONFIG_PATH = BASE_DIR / "config.json"
 
 _env_loaded = False
@@ -25,6 +32,8 @@ _env_loaded = False
 def resolve_config_path(base_dir: Path = BASE_DIR, override: str | None = None) -> Path:
     raw = (os.getenv("NAIL_CONFIG_PATH", "") if override is None else override).strip()
     if not raw:
+        if is_local_preview_enabled() and not os.getenv("NAIL_BASE_DIR"):
+            return base_dir / "data" / "preview_config.json"
         return base_dir / "config.json"
     candidate = Path(raw)
     return candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
@@ -182,10 +191,13 @@ class Settings:
                 else f"http://{self.host}:{self.port}"
             )
             self.dev_mode: bool = bool(self.server.get("dev_mode", False))
-            if os.getenv("NAIL_LOCAL_PREVIEW") == "1":
+            is_preview = is_local_preview_enabled()
+            if is_preview:
                 self.host = "127.0.0.1"
                 self.dev_mode = True
                 self.public_url = f"http://127.0.0.1:{self.port}"
+                if PREVIEW_ADMIN_TELEGRAM_ID not in self.admin_telegram_ids:
+                    self.admin_telegram_ids = [*self.admin_telegram_ids, PREVIEW_ADMIN_TELEGRAM_ID]
             if self.dev_mode and self.host not in ("127.0.0.1", "::1", "localhost"):
                 raise ValueError("dev_mode разрешён только на локальном интерфейсе")
 
@@ -213,7 +225,9 @@ class Settings:
             sys.exit(1)
 
         # Database connection URL
-        self.database_url: str = f"sqlite+aiosqlite:///{DB_PATH.as_posix()}"
+        effective_db_path = (DATA_DIR / "preview.db") if is_preview else DB_PATH
+        self.db_path: Path = effective_db_path
+        self.database_url: str = f"sqlite+aiosqlite:///{effective_db_path.as_posix()}"
         self._loaded = True
         return self
 

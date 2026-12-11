@@ -163,3 +163,98 @@ def test_settings_load_accepts_boundary_work_hours(tmp_path: Path):
     loaded = Settings(lazy=True).load(config_path=cfg_path)
     assert loaded.booking["work_start_hour"] == 0
     assert loaded.booking["work_end_hour"] == 23
+
+
+def test_local_preview_isolates_database_config_and_enables_demo_admin(tmp_path: Path):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "salon": {"name": "Live Studio", "timezone": "Europe/Moscow"},
+                "admin_telegram_ids": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text("", encoding="utf-8")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    live_db = data_dir / "studio.db"
+    live_db.write_bytes(b"live-db-sentinel")
+
+    preview_env = _subprocess_env(tmp_path)
+    preview_env["NAIL_LOCAL_PREVIEW"] = "1"
+    preview_code = (
+        "import json; from core.config import PREVIEW_ADMIN_TELEGRAM_ID, init_config; "
+        "s = init_config(); "
+        "print(json.dumps({'db': str(s.db_path), 'url': s.database_url, 'dev': s.dev_mode, "
+        "'demo_admin': s.is_admin(PREVIEW_ADMIN_TELEGRAM_ID)}))"
+    )
+    res_preview = subprocess.run(
+        [sys.executable, "-u", "-c", preview_code],
+        cwd=str(ROOT),
+        env=preview_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert res_preview.returncode == 0, res_preview.stderr
+    preview_payload = json.loads(res_preview.stdout.strip())
+    assert preview_payload["db"].endswith("preview.db")
+    assert preview_payload["url"].endswith("/data/preview.db")
+    assert preview_payload["dev"] is True
+    assert preview_payload["demo_admin"] is True
+    assert live_db.read_bytes() == b"live-db-sentinel"
+
+    # Without NAIL_BASE_DIR, direct NAIL_LOCAL_PREVIEW=1 launch also redirects config & DB away from live root files
+    direct_env = os.environ.copy()
+    direct_env["PYTHONPATH"] = str(ROOT)
+    direct_env["NAIL_LOCAL_PREVIEW"] = "1"
+    direct_env.pop("NAIL_BASE_DIR", None)
+    direct_env.pop("NAIL_CONFIG_PATH", None)
+    res_direct = subprocess.run(
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            (
+                "import json; from core import config as c; "
+                "print(json.dumps({'cfg': str(c.CONFIG_PATH), 'db': str(c.DB_PATH)}))"
+            ),
+        ],
+        cwd=str(ROOT),
+        env=direct_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert res_direct.returncode == 0, res_direct.stderr
+    direct_payload = json.loads(res_direct.stdout.strip())
+    assert direct_payload["cfg"].replace("\\", "/").endswith("/data/preview_config.json")
+    assert direct_payload["db"].replace("\\", "/").endswith("/data/preview.db")
+
+    prod_env = _subprocess_env(tmp_path)
+    prod_env.pop("NAIL_LOCAL_PREVIEW", None)
+    res_prod = subprocess.run(
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            (
+                "import json; from core.config import PREVIEW_ADMIN_TELEGRAM_ID, init_config; "
+                "s = init_config(); "
+                "print(json.dumps({'url': s.database_url, 'demo_admin': s.is_admin(PREVIEW_ADMIN_TELEGRAM_ID)}))"
+            ),
+        ],
+        cwd=str(ROOT),
+        env=prod_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert res_prod.returncode == 0, res_prod.stderr
+    prod_payload = json.loads(res_prod.stdout.strip())
+    assert prod_payload["url"].endswith("/data/studio.db")
+    assert prod_payload["demo_admin"] is False

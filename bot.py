@@ -9,7 +9,7 @@ from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefaul
 
 from api.app import app, db_ready_event
 from core.backup import database_backup_loop
-from core.config import init_config, settings
+from core.config import init_config, is_local_preview_enabled, settings
 from core.database import close_db
 from core.lock import SingleInstanceLock
 from core.logger import setup_logger
@@ -197,11 +197,11 @@ async def main() -> None:
 
     stop_task = asyncio.create_task(stop_event.wait())
     watchdog_task = asyncio.create_task(booking_watchdog_loop(bot, stop_event))
-    backup_task = asyncio.create_task(database_backup_loop(stop_event))
+    backup_task = None if is_local_preview_enabled() else asyncio.create_task(database_backup_loop(stop_event))
     core_tasks = [server_task, stop_task]
     if bot_task:
         core_tasks.append(bot_task)
-    all_tasks = core_tasks + [watchdog_task, backup_task]
+    all_tasks = core_tasks + [watchdog_task] + ([backup_task] if backup_task else [])
 
     has_critical_error = False
     try:
