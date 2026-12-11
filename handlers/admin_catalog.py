@@ -148,12 +148,16 @@ async def cb_block_choose_date(call: CallbackQuery) -> None:
     await call.answer()
     target_date_str = target_date.isoformat()
 
+    start_hour = int(settings.booking.get("work_start_hour", 10))
+    end_hour = int(settings.booking.get("work_end_hour", 21))
+    full_day_start = f"{start_hour:02d}:00"
+    full_day_end = f"{end_hour:02d}:00"
     presets = [
         ("Обед (13:00 — 14:00)", "13:00", "14:00", "Обед"),
         ("Обед (14:00 — 15:00)", "14:00", "15:00", "Обед"),
         ("Утро (10:00 — 14:00)", "10:00", "14:00", "Перерыв"),
         ("Вечер (16:00 — 21:00)", "16:00", "21:00", "Перерыв"),
-        ("Весь день (10:00 — 21:00)", "10:00", "21:00", "Выходной"),
+        (f"Весь день ({full_day_start} — {full_day_end})", full_day_start, full_day_end, "Выходной"),
     ]
 
     rows = []

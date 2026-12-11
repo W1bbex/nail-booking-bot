@@ -669,3 +669,32 @@ def test_client_reassign_choice_keyboard_links_booking_id():
     web_btn = kb.inline_keyboard[1][0]
     assert web_btn.web_app is not None
     assert "reassign_booking_id=77" in web_btn.web_app.url
+
+
+@pytest.mark.asyncio
+async def test_admin_block_fullday_preset_uses_salon_work_hours(monkeypatch):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+    monkeypatch.setattr(
+        settings,
+        "booking",
+        {**settings.booking, "work_start_hour": 9, "work_end_hour": 22},
+    )
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    choose_call = SimpleNamespace(
+        data=f"admin_blk_d:1:{target_date.isoformat()}",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_catalog_handler.cb_block_choose_date(choose_call)
+    blk_kb = choose_call.message.edit_text.await_args.kwargs["reply_markup"]
+    fullday_btn = next(
+        btn
+        for row in blk_kb.inline_keyboard
+        for btn in row
+        if "Весь день" in (btn.text or "")
+    )
+    assert "09:00 — 22:00" in fullday_btn.text
+    assert ":0900:2200:dayoff" in (fullday_btn.callback_data or "")
+
