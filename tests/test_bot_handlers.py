@@ -730,3 +730,43 @@ async def test_admin_service_toggle_callback_is_idempotent(db_session, monkeypat
         reloaded = await get_service_by_id(db_session, srv.id)
         assert reloaded is not None and reloaded.is_active is False
 
+
+@pytest.mark.asyncio
+async def test_manual_booking_step2_preserves_kopeks_with_format_money(db_session, monkeypatch):
+    from decimal import Decimal
+
+    import handlers.admin_manual_booking as manual_handler
+    from core.models import Service
+
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(manual_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    svc_kopeks = Service(
+        category="Дизайн",
+        name="Слайдер",
+        duration_minutes=30,
+        price=Decimal("350.50"),
+        is_active=True,
+    )
+    db_session.add(svc_kopeks)
+    await db_session.commit()
+
+    mb_call = SimpleNamespace(
+        data="admin_mb_m:1",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await manual_handler.cb_manual_book_master(mb_call)
+    mb_kb = mb_call.message.edit_text.await_args.kwargs["reply_markup"]
+    slider_btn = next(
+        btn
+        for row in mb_kb.inline_keyboard
+        for btn in row
+        if "Слайдер" in (btn.text or "")
+    )
+    assert "350,50 ₽" in slider_btn.text

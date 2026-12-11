@@ -31,7 +31,7 @@ from core.slot_service import get_available_slots
 from handlers.telegram_utils import parse_callback_int, safe_edit_text
 from notifiers.booking_notifier import notify_manual_booking_created
 from ui.dashboards import admin_booking_card
-from ui.formatters import escape, format_date, format_short_weekday_date
+from ui.formatters import escape, format_date, format_money, format_short_weekday_date
 from ui.keyboards import admin_booking_keyboard, admin_main_keyboard
 
 logger = setup_logger("handlers.admin_manual_booking")
@@ -110,7 +110,11 @@ async def cb_manual_book_master(call: CallbackQuery) -> None:
     rows = []
     for s in services:
         rows.append([
-            InlineKeyboardButton(text=f"{s.name} ({int(s.price)} ₽)", callback_data=f"admin_mb_s:{master_id}:{s.id}", style="primary")
+            InlineKeyboardButton(
+                text=f"{s.name} ({format_money(s.price)})",
+                callback_data=f"admin_mb_s:{master_id}:{s.id}",
+                style="primary",
+            )
         ])
     rows.append([InlineKeyboardButton(text="Назад", callback_data="admin:manual_book", style="primary")])
 
