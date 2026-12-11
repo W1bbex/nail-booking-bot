@@ -496,6 +496,7 @@ async def test_cmd_admin_backup_outputs_clean_html_without_raw_emojis(monkeypatc
     assert "РЕЗЕРВНОЕ КОПИРОВАНИЕ ЗАВЕРШЕНО" in done_text
     assert "studio_2026.db" in done_text
 
+
 @pytest.mark.asyncio
 async def test_group_chat_cannot_receive_schedule_or_personal_bookings(db_session, monkeypatch):
     @asynccontextmanager
@@ -554,3 +555,51 @@ async def test_group_chat_cannot_receive_schedule_or_personal_bookings(db_sessio
     await client_handler.handle_cmd_bookings(grp_bookings_msg)
     grp_bookings_msg.answer.assert_not_awaited()
 
+
+@pytest.mark.asyncio
+async def test_master_decline_prompt_and_back_reject_unauthorized_user(db_session, monkeypatch):
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(master_handler, "get_session", session_ctx)
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Секретный Клиент",
+            client_phone="+79991112233",
+            master_id=masters[0].id,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(15, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+
+    for bad_user_id in (999888, 302):
+        prompt_call = SimpleNamespace(
+            data=f"master_decline:{booking.id}",
+            from_user=SimpleNamespace(id=bad_user_id),
+            answer=AsyncMock(),
+            message=SimpleNamespace(edit_text=AsyncMock(), chat=SimpleNamespace(id=bad_user_id, type="private")),
+        )
+        await master_handler.cb_master_decline_prompt(prompt_call)
+        assert prompt_call.answer.await_args.kwargs.get("show_alert") is True
+        prompt_call.message.edit_text.assert_not_awaited()
+
+        back_call = SimpleNamespace(
+            data=f"master_decline:{booking.id}:back",
+            from_user=SimpleNamespace(id=bad_user_id),
+            answer=AsyncMock(),
+            message=SimpleNamespace(edit_text=AsyncMock(), chat=SimpleNamespace(id=bad_user_id, type="private")),
+        )
+        await master_handler.cb_master_decline_back(back_call)
+        assert back_call.answer.await_args.kwargs.get("show_alert") is True
+        back_call.message.edit_text.assert_not_awaited()

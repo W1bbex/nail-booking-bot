@@ -1,4 +1,5 @@
 import html
+from typing import Any
 
 from aiogram import F, Router
 from aiogram.types import CallbackQuery
@@ -23,6 +24,15 @@ from ui.keyboards import (
 
 logger = setup_logger("handlers.master")
 master_router = Router(name="master")
+
+
+def _is_assigned_master_for_booking(booking: Any, user_id: int) -> bool:
+    return bool(
+        booking
+        and booking.master is not None
+        and booking.master.telegram_id == user_id
+        and booking.master.archived_at is None
+    )
 
 
 @master_router.callback_query(F.data.startswith("master_claim:"))
@@ -86,11 +96,25 @@ async def cb_master_decline_prompt(call: CallbackQuery) -> None:
     if not is_private_chat_event(call):
         await call.answer("Доступно только в личном чате", show_alert=True)
         return
-    if not call.data:
+    if not call.data or not call.from_user:
         return
     booking_id = parse_callback_int(call.data.split(":")[1])
     if booking_id is None:
         await call.answer("Некорректные данные", show_alert=True)
+        return
+    async with get_session() as session:
+        booking = await get_booking_with_relations(session, booking_id)
+    if not _is_assigned_master_for_booking(booking, call.from_user.id):
+        await call.answer("Вы не являетесь назначенным мастером этой записи", show_alert=True)
+        return
+    assert booking is not None
+    if booking.status not in ("pending", "confirmed"):
+        await safe_edit_text(
+            call.message,
+            f"<b>Заявка #{booking_id} больше не активна.</b>",
+            reply_markup=back_to_menu_keyboard(),
+        )
+        await call.answer()
         return
     await safe_edit_text(
         call.message,
@@ -105,7 +129,7 @@ async def cb_master_decline_back(call: CallbackQuery) -> None:
     if not is_private_chat_event(call):
         await call.answer("Доступно только в личном чате", show_alert=True)
         return
-    if not call.data:
+    if not call.data or not call.from_user:
         return
     booking_id = parse_callback_int(call.data.split(":")[1])
     if booking_id is None:
@@ -113,7 +137,11 @@ async def cb_master_decline_back(call: CallbackQuery) -> None:
         return
     async with get_session() as session:
         booking = await get_booking_with_relations(session, booking_id)
-    if booking and booking.status in ("pending", "confirmed"):
+    if not _is_assigned_master_for_booking(booking, call.from_user.id):
+        await call.answer("Вы не являетесь назначенным мастером этой записи", show_alert=True)
+        return
+    assert booking is not None
+    if booking.status in ("pending", "confirmed"):
         await safe_edit_text(
             call.message,
             master_assigned_card(booking, is_auto=False),
