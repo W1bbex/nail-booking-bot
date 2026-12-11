@@ -350,10 +350,21 @@ def master_order_broadcast_card(b: Booking) -> str:
 
 
 def master_assigned_card(b: Booking, is_auto: bool = False) -> str:
-    title = "ВАМ АВТОМАТИЧЕСКИ НАЗНАЧЕН ЗАКАЗ" if is_auto else "ВЫ ЗАКРЕПЛЕНЫ ЗА ЗАКАЗОМ"
+    if is_auto:
+        icon = tg_icon("check")
+        title = "ВАМ АВТОМАТИЧЕСКИ НАЗНАЧЕН ЗАКАЗ"
+        subtitle = "Назначен по правилу наименьшей дневной нагрузки"
+    elif b.status == "pending":
+        icon = tg_icon("clock")
+        title = "НОВАЯ ЗАЯВКА К ВАМ"
+        subtitle = "Ожидает подтверждения администратора"
+    else:
+        icon = tg_icon("check")
+        title = "ВЫ ЗАКРЕПЛЕНЫ ЗА ЗАКАЗОМ"
+        subtitle = "Заказ успешно подтверждён"
     lines = [
-        f"<b>{tg_icon('check')} {title} #{b.id}</b>",
-        f"<i>{'Назначен по правилу наименьшей дневной нагрузки' if is_auto else 'Заказ успешно подтверждён'}</i>",
+        f"<b>{icon} {title} #{b.id}</b>",
+        f"<i>{subtitle}</i>",
         "",
         "<b>Параметры визита:</b>",
         f" ├ Дата: {format_date(b.booking_date)}",

@@ -799,3 +799,33 @@ def test_admin_keyboards_paginate_beyond_page_size():
     assert "admin_unblock:25" in blk_callbacks_p1
     assert "admin:unblock_list:0" in blk_callbacks_p1
 
+def test_master_assigned_card_reflects_actual_pending_vs_confirmed_status():
+    from datetime import date
+    from types import SimpleNamespace
+
+    from ui.dashboards import master_assigned_card
+
+    def _make_booking(status: str):
+        return SimpleNamespace(
+            id=55,
+            status=status,
+            booking_date=date(2026, 12, 20),
+            start_time=time(11, 0),
+            end_time=time(12, 0),
+            price=1500,
+            service=SimpleNamespace(name="Маникюр", duration_minutes=60, price=1500),
+            client_name="Анна",
+            client_phone="+79991112233",
+            comment=None,
+        )
+
+    pending_card = master_assigned_card(_make_booking("pending"), is_auto=False)
+    assert "Ожидает подтверждения администратора" in pending_card
+    assert "Заказ успешно подтверждён" not in pending_card
+
+    confirmed_card = master_assigned_card(_make_booking("confirmed"), is_auto=False)
+    assert "Заказ успешно подтверждён" in confirmed_card
+
+    auto_card = master_assigned_card(_make_booking("confirmed"), is_auto=True)
+    assert "ВАМ АВТОМАТИЧЕСКИ НАЗНАЧЕН ЗАКАЗ" in auto_card
+
