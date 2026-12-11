@@ -17,6 +17,7 @@ from core.schedule_service import block_time_interval
 from handlers import admin as admin_handler
 from handlers import admin_catalog as admin_catalog_handler
 from handlers import admin_manual_booking as manual_handler
+from handlers import client as client_handler
 from handlers import master as master_handler
 from ui.notifications import admin_master_claimed_message
 
@@ -494,3 +495,62 @@ async def test_cmd_admin_backup_outputs_clean_html_without_raw_emojis(monkeypatc
         assert "🔄" not in txt and "💾" not in txt and "❌" not in txt
     assert "РЕЗЕРВНОЕ КОПИРОВАНИЕ ЗАВЕРШЕНО" in done_text
     assert "studio_2026.db" in done_text
+
+@pytest.mark.asyncio
+async def test_group_chat_cannot_receive_schedule_or_personal_bookings(db_session, monkeypatch):
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(admin_handler, "get_session", session_ctx)
+    monkeypatch.setattr(client_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    sent_payloads = []
+
+    class StubBot:
+        id = 1
+
+        async def __call__(self, method, request_timeout=None):
+            sent_payloads.append(method)
+            return SimpleNamespace(message_id=1)
+
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(client_handler.client_router)
+    dp.include_router(admin_handler.admin_router)
+    group_update = Update.model_validate(
+        {
+            "update_id": 10,
+            "message": {
+                "message_id": 20,
+                "date": 1700000000,
+                "chat": {"id": -100123456, "type": "group", "title": "Salon Chat"},
+                "from": {"id": 5568814893, "is_bot": False, "first_name": "Admin"},
+                "text": "/schedule",
+                "entities": [{"offset": 0, "length": 9, "type": "bot_command"}],
+            },
+        }
+    )
+    try:
+        await dp.feed_update(StubBot(), group_update)
+    finally:
+        client_handler.client_router._parent_router = None
+        admin_handler.admin_router._parent_router = None
+    assert sent_payloads == []
+
+    grp_schedule_msg = SimpleNamespace(
+        from_user=SimpleNamespace(id=5568814893),
+        chat=SimpleNamespace(id=-100123456, type="supergroup"),
+        answer=AsyncMock(),
+    )
+    await admin_handler.handle_cmd_schedule(grp_schedule_msg)
+    grp_schedule_msg.answer.assert_not_awaited()
+
+    grp_bookings_msg = SimpleNamespace(
+        from_user=SimpleNamespace(id=999000101),
+        chat=SimpleNamespace(id=-100123456, type="group"),
+        answer=AsyncMock(),
+    )
+    await client_handler.handle_cmd_bookings(grp_bookings_msg)
+    grp_bookings_msg.answer.assert_not_awaited()
+

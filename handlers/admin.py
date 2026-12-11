@@ -25,7 +25,12 @@ from core.schedule_service import get_blocked_intervals
 from handlers.admin_catalog import admin_catalog_router
 from handlers.admin_manual_booking import admin_manual_booking_router
 from handlers.master import master_router
-from handlers.telegram_utils import message_sync_skip_keys, parse_callback_int, safe_edit_text
+from handlers.telegram_utils import (
+    is_private_chat_event,
+    message_sync_skip_keys,
+    parse_callback_int,
+    safe_edit_text,
+)
 from notifiers.booking_notifier import (
     notify_booking_cancelled,
     notify_booking_completed,
@@ -48,6 +53,8 @@ from ui.keyboards import (
 
 logger = setup_logger("handlers.admin")
 admin_router = Router(name="admin")
+admin_router.message.filter(F.chat.type == "private")
+admin_router.callback_query.filter(F.message.chat.type == "private")
 
 # Include sub-routers for master callbacks, catalog management, and manual booking FSM
 admin_router.include_router(master_router)
@@ -65,6 +72,8 @@ def check_admin(user_id: int) -> bool:
 
 @admin_router.message(Command("admin"))
 async def handle_cmd_admin(message: Message, state: FSMContext) -> None:
+    if not is_private_chat_event(message):
+        return
     if not message.from_user or not check_admin(message.from_user.id):
         await message.answer("Доступ ограничен. Раздел только для администраторов.")
         return
@@ -79,6 +88,9 @@ async def handle_cmd_admin(message: Message, state: FSMContext) -> None:
 
 @admin_router.callback_query(F.data == "admin:menu")
 async def cb_admin_menu(call: CallbackQuery, state: FSMContext) -> None:
+    if not is_private_chat_event(call):
+        await call.answer("Доступно только в личном чате", show_alert=True)
+        return
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
         return
@@ -108,6 +120,8 @@ async def _render_schedule_view(target_date: date) -> tuple[str, InlineKeyboardM
 
 @admin_router.message(Command("schedule"))
 async def handle_cmd_schedule(message: Message, state: FSMContext | None = None) -> None:
+    if not is_private_chat_event(message):
+        return
     if not message.from_user or not check_admin(message.from_user.id):
         await message.answer("Доступ ограничен.")
         return
@@ -121,6 +135,9 @@ async def handle_cmd_schedule(message: Message, state: FSMContext | None = None)
 
 @admin_router.callback_query(F.data == "admin:schedule_today")
 async def cb_schedule_today(call: CallbackQuery, state: FSMContext) -> None:
+    if not is_private_chat_event(call):
+        await call.answer("Доступно только в личном чате", show_alert=True)
+        return
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
         return
@@ -133,6 +150,9 @@ async def cb_schedule_today(call: CallbackQuery, state: FSMContext) -> None:
 
 @admin_router.callback_query(F.data == "admin:schedule_tomorrow")
 async def cb_schedule_tomorrow(call: CallbackQuery, state: FSMContext) -> None:
+    if not is_private_chat_event(call):
+        await call.answer("Доступно только в личном чате", show_alert=True)
+        return
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
         return
@@ -145,6 +165,9 @@ async def cb_schedule_tomorrow(call: CallbackQuery, state: FSMContext) -> None:
 
 @admin_router.callback_query(F.data.startswith("admin:schedule_date:"))
 async def cb_schedule_date(call: CallbackQuery, state: FSMContext) -> None:
+    if not is_private_chat_event(call):
+        await call.answer("Доступно только в личном чате", show_alert=True)
+        return
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
         return
@@ -168,6 +191,8 @@ async def cb_schedule_date(call: CallbackQuery, state: FSMContext) -> None:
 
 @admin_router.message(F.text.regexp(r"^/booking_(\d+)(?:@\w+)?$"))
 async def handle_booking_id_cmd(message: Message, state: FSMContext | None = None) -> None:
+    if not is_private_chat_event(message):
+        return
     if not message.from_user or not check_admin(message.from_user.id):
         await message.answer("Доступ ограничен.")
         return
@@ -195,6 +220,9 @@ async def handle_booking_id_cmd(message: Message, state: FSMContext | None = Non
 
 @admin_router.callback_query(F.data.startswith("admin_card:"))
 async def cb_admin_card(call: CallbackQuery) -> None:
+    if not is_private_chat_event(call):
+        await call.answer("Доступно только в личном чате", show_alert=True)
+        return
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
         return
@@ -489,6 +517,8 @@ def _read_backup_size_kb(path: Optional[Path]) -> Optional[float]:
 
 @admin_router.message(Command("backup"))
 async def cmd_admin_backup(message: Message, state: FSMContext | None = None) -> None:
+    if not is_private_chat_event(message):
+        return
     if not message.from_user or not check_admin(message.from_user.id):
         return
     if state is not None:

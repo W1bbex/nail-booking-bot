@@ -7,7 +7,12 @@ from core import booking_assignment_service
 from core.booking_service import get_booking_with_relations
 from core.database import get_session
 from core.logger import setup_logger
-from handlers.telegram_utils import message_sync_skip_keys, parse_callback_int, safe_edit_text
+from handlers.telegram_utils import (
+    is_private_chat_event,
+    message_sync_skip_keys,
+    parse_callback_int,
+    safe_edit_text,
+)
 from notifiers.booking_notifier import notify_master_claimed, notify_master_declined
 from ui.dashboards import master_assigned_card
 from ui.keyboards import (
@@ -22,6 +27,9 @@ master_router = Router(name="master")
 
 @master_router.callback_query(F.data.startswith("master_claim:"))
 async def cb_master_claim(call: CallbackQuery) -> None:
+    if not is_private_chat_event(call):
+        await call.answer("Доступно только в личном чате", show_alert=True)
+        return
     if not call.data:
         return
     parts = call.data.split(":")
@@ -75,6 +83,9 @@ async def cb_master_claim(call: CallbackQuery) -> None:
 
 @master_router.callback_query(F.data.regexp(r"^master_decline:\d+$"))
 async def cb_master_decline_prompt(call: CallbackQuery) -> None:
+    if not is_private_chat_event(call):
+        await call.answer("Доступно только в личном чате", show_alert=True)
+        return
     if not call.data:
         return
     booking_id = parse_callback_int(call.data.split(":")[1])
@@ -91,6 +102,9 @@ async def cb_master_decline_prompt(call: CallbackQuery) -> None:
 
 @master_router.callback_query(F.data.regexp(r"^master_decline:\d+:back$"))
 async def cb_master_decline_back(call: CallbackQuery) -> None:
+    if not is_private_chat_event(call):
+        await call.answer("Доступно только в личном чате", show_alert=True)
+        return
     if not call.data:
         return
     booking_id = parse_callback_int(call.data.split(":")[1])
@@ -116,6 +130,9 @@ async def cb_master_decline_back(call: CallbackQuery) -> None:
 
 @master_router.callback_query(F.data.regexp(r"^master_decline:\d+:confirm$"))
 async def cb_master_decline(call: CallbackQuery) -> None:
+    if not is_private_chat_event(call):
+        await call.answer("Доступно только в личном чате", show_alert=True)
+        return
     if not call.data:
         return
     booking_id = parse_callback_int(call.data.split(":")[1])

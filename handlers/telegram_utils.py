@@ -22,6 +22,18 @@ def parse_callback_int(raw: str) -> Optional[int]:
     return None
 
 
+def is_private_chat_event(event: Any) -> bool:
+    """Return False when a Telegram message or callback originates from a non-private chat."""
+    chat = getattr(event, "chat", None)
+    if chat is None:
+        msg = getattr(event, "message", None)
+        chat = getattr(msg, "chat", None)
+    chat_type = getattr(chat, "type", None)
+    if isinstance(chat_type, str):
+        return chat_type == "private"
+    return True
+
+
 def message_sync_skip_keys(message: Any) -> Optional[Set[Any]]:
     """Build sync_booking_messages skip_keys for an already-updated callback message."""
     chat = getattr(message, "chat", None)

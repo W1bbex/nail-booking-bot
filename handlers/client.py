@@ -9,7 +9,7 @@ from core.catalog_service import bind_master_by_telegram, get_all_services, get_
 from core.config import settings
 from core.database import get_session
 from core.logger import setup_logger
-from handlers.telegram_utils import parse_callback_int, safe_edit_text
+from handlers.telegram_utils import is_private_chat_event, parse_callback_int, safe_edit_text
 from notifiers.booking_notifier import (
     notify_booking_cancelled,
     notify_client_accepted_any_master,
@@ -31,6 +31,8 @@ from ui.keyboards import (
 
 logger = setup_logger("handlers.client")
 client_router = Router(name="client")
+client_router.message.filter(F.chat.type == "private")
+client_router.callback_query.filter(F.message.chat.type == "private")
 
 
 async def _build_start_text(user_id: int, username: str | None) -> str:
@@ -90,6 +92,8 @@ async def handle_cmd_book(message: Message, state: FSMContext | None = None) -> 
 
 @client_router.message(Command("bookings"))
 async def handle_cmd_bookings(message: Message, state: FSMContext | None = None) -> None:
+    if not is_private_chat_event(message):
+        return
     if state is not None:
         await state.clear()
     if not message.from_user:
@@ -150,6 +154,9 @@ async def cb_main_menu(call: CallbackQuery, state: FSMContext | None = None) -> 
 
 @client_router.callback_query(F.data == "nav:my_bookings")
 async def cb_my_bookings(call: CallbackQuery, state: FSMContext | None = None) -> None:
+    if not is_private_chat_event(call):
+        await call.answer("Доступно только в личном чате", show_alert=True)
+        return
     if state is not None:
         await state.clear()
     async with get_session() as session:
