@@ -205,3 +205,63 @@ def test_normalize_app_url_accepts_uppercase_http_and_parse_server_port():
     for invalid in (True, False, 0, 70000, "not-a-port"):
         with pytest.raises(ValueError):
             parse_server_port(invalid)
+
+
+def test_local_demo_choice_writes_isolated_preview_config_without_mutating_live_config(
+    tmp_path, monkeypatch
+):
+    from core.config import PREVIEW_ADMIN_TELEGRAM_ID
+
+    live_config = {
+        "server": {"host": "0.0.0.0", "port": 8080, "dev_mode": False, "public_url": "https://prod.example.org"},
+        "admin_telegram_ids": [42],
+        "salon": {"name": "Live Salon"},
+    }
+    live_raw = json.dumps(live_config, ensure_ascii=False, indent=2)
+    (tmp_path / "config.json").write_text(live_raw, encoding="utf-8")
+
+    monkeypatch.setattr("wizard_ui.choose", lambda *args, **kwargs: "1")
+    monkeypatch.setattr("wizard_ui.clear", lambda: None)
+    monkeypatch.setattr("wizard_ui.panel", lambda *args, **kwargs: None)
+
+    assert configure(tmp_path, telegram_only=False) is True
+    assert (tmp_path / "config.json").read_text(encoding="utf-8") == live_raw
+
+    preview_cfg_path = tmp_path / "data" / "preview_config.json"
+    assert preview_cfg_path.is_file()
+    preview_cfg = json.loads(preview_cfg_path.read_text(encoding="utf-8"))
+    assert preview_cfg["server"]["dev_mode"] is True
+    assert preview_cfg["server"]["host"] == "127.0.0.1"
+    assert preview_cfg["server"]["public_url"] == "http://127.0.0.1:8080"
+    assert PREVIEW_ADMIN_TELEGRAM_ID in preview_cfg["admin_telegram_ids"]
+
+
+def test_configure_rolls_back_env_if_config_write_fails(tmp_path, monkeypatch):
+    import setup_wizard
+
+    orig_cfg = json.dumps({"server": {"host": "127.0.0.1", "dev_mode": True}, "admin_telegram_ids": []})
+    orig_env = "BOT_TOKEN=old_secret\nOTHER=1\n"
+    cfg_path = tmp_path / "config.json"
+    env_path = tmp_path / ".env"
+    cfg_path.write_text(orig_cfg, encoding="utf-8")
+    env_path.write_text(orig_env, encoding="utf-8")
+
+    answers = iter(["2", "42", "https://example.org"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
+    monkeypatch.setattr("setup_wizard.read_token", lambda: "123456:abcdef")
+    monkeypatch.setattr("setup_wizard.api_call", lambda *args: {"is_bot": True, "username": "example_bot"})
+    monkeypatch.setattr("setup_wizard.mini_app_status", lambda *args: ("Main App: статус", "Menu Button: статус"))
+
+    real_atomic_write = setup_wizard._atomic_write_text
+
+    def fail_on_config(target, content):
+        if target == cfg_path:
+            raise OSError("Simulated disk full")
+        real_atomic_write(target, content)
+
+    monkeypatch.setattr("setup_wizard._atomic_write_text", fail_on_config)
+    with pytest.raises(OSError, match="Simulated disk full"):
+        configure(tmp_path, telegram_only=True)
+
+    assert env_path.read_text(encoding="utf-8") == orig_env
+    assert cfg_path.read_text(encoding="utf-8") == orig_cfg

@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from core.config import PREVIEW_ADMIN_TELEGRAM_ID
 from core.lock import SingleInstanceLock
 from owner_setup import SetupError, api_call, identify_owner, mini_app_status
 
@@ -222,8 +223,26 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
                 panel("Ошибка в config.json", (str(err),))
                 field("Enter — назад")
                 return False
-            server.update(host="127.0.0.1", dev_mode=True, public_url=f"http://127.0.0.1:{port}")
-            _atomic_write_text(config_path, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
+            demo_config = dict(config)
+            demo_server = dict(server)
+            demo_server.update(host="127.0.0.1", dev_mode=True, public_url=f"http://127.0.0.1:{port}")
+            demo_config["server"] = demo_server
+            raw_admins = demo_config.get("admin_telegram_ids")
+            demo_admins = list(raw_admins) if isinstance(raw_admins, list) else []
+            if PREVIEW_ADMIN_TELEGRAM_ID not in demo_admins:
+                demo_admins.append(PREVIEW_ADMIN_TELEGRAM_ID)
+            demo_config["admin_telegram_ids"] = demo_admins
+            demo_config_path = root / "data" / "preview_config.json"
+            _atomic_write_text(demo_config_path, json.dumps(demo_config, ensure_ascii=False, indent=2) + "\n")
+            clear()
+            panel(
+                "Локальное демо подготовлено",
+                (
+                    f"Конфигурация демо сохранена в {demo_config_path.relative_to(root).as_posix()}.",
+                    "Рабочий config.json и база studio.db не изменены.",
+                    "Запуск: NAIL_LOCAL_PREVIEW=1 python bot.py или через launcher.py.",
+                ),
+            )
             return True
     clear()
     panel("1 / 3  ·  Подключаем бота", ("Вставьте токен из @BotFather.", "Enter — проверить. Esc / Ctrl+C — назад."))
@@ -297,15 +316,23 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
             except ValueError as exc:
                 show_error(f"  {exc}")
 
-        existing = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
-        lines = [line for line in existing.splitlines() if not re.match(r"\s*(?:export\s+)?BOT_TOKEN\s*=", line)]
+        had_env = env_path.exists()
+        prev_env = env_path.read_text(encoding="utf-8") if had_env else ""
+        lines = [line for line in prev_env.splitlines() if not re.match(r"\s*(?:export\s+)?BOT_TOKEN\s*=", line)]
         lines.append(f"BOT_TOKEN={token}")
         config["admin_telegram_ids"] = [admin]
         config["server"].update(public_url=url, dev_mode=False)
 
-        # Atomic writes with unique temporary files to avoid zero-byte corruption
+        # Atomic writes with rollback of .env if writing config.json fails
         _atomic_write_text(env_path, "\n".join(lines) + "\n")
-        _atomic_write_text(config_path, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
+        try:
+            _atomic_write_text(config_path, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
+        except Exception:
+            if had_env:
+                _atomic_write_text(env_path, prev_env)
+            else:
+                env_path.unlink(missing_ok=True)
+            raise
 
         clear()
         panel("ГОТОВО · настройки сохранены", (bot_label, f"Владелец: {owner_label}", f"Приложение: {url}/miniapp/"))
