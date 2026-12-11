@@ -13,7 +13,7 @@ def configure_container(config_path: Path) -> None:
     if not isinstance(server, dict):
         server = {}
         raw["server"] = server
-    server.update(host="0.0.0.0", dev_mode=False)
+    server.update(host="0.0.0.0", port=8080, dev_mode=False)
 
     fd, tmp_name = tempfile.mkstemp(dir=config_path.parent, prefix=".config_", suffix=".tmp")
     try:

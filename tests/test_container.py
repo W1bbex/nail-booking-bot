@@ -19,7 +19,7 @@ def test_docker_context_excludes_secrets_and_runtime_data():
 
 
 def test_container_configuration_preserves_salon_and_admins(tmp_path):
-    config = {"server": {"host": "127.0.0.1", "dev_mode": True, "port": 8080},
+    config = {"server": {"host": "127.0.0.1", "dev_mode": True, "port": 9090},
               "admin_telegram_ids": [123], "salon": {"name": "Synthetic salon"}}
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config), encoding="utf-8")
