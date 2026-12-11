@@ -301,6 +301,8 @@ async def unblock_time_interval(
     session: AsyncSession,
     interval_id: int,
     admin_telegram_id: Optional[int] = None,
+    *,
+    expected_date: Optional[date] = None,
 ) -> BlockedInterval:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Разблокировка времени доступна только администраторам")
@@ -314,6 +316,11 @@ async def unblock_time_interval(
         interval = res.scalar_one_or_none()
         if not interval:
             raise EntityNotFoundError(f"Заблокированный интервал #{interval_id} не найден")
+        if expected_date is not None and interval.booking_date != expected_date:
+            raise BookingConflictError(
+                f"Блокировка #{interval_id} относится к дате {interval.booking_date.isoformat()}, "
+                f"а не к {expected_date.isoformat()}"
+            )
 
         await session.delete(interval)
         await session.commit()

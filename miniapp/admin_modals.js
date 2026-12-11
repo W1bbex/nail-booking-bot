@@ -231,11 +231,16 @@
       }
     },
 
-    async adminDeleteBlock(blockId, btnEl = null) {
+    async adminDeleteBlock(blockId, btnEl = null, expectedDate = null) {
       if (btnEl?.disabled) return;
+      if (expectedDate && this.state.admin?.date && expectedDate !== this.state.admin.date) {
+        this.showToast("Список блокировок устарел для выбранной даты");
+        return;
+      }
       if (btnEl) btnEl.disabled = true;
       try {
-        await this.apiRequest(`/api/admin/block/${blockId}`, { method: "DELETE" });
+        const query = expectedDate ? `?expected_date=${encodeURIComponent(expectedDate)}` : "";
+        await this.apiRequest(`/api/admin/block/${blockId}${query}`, { method: "DELETE" });
         tg?.HapticFeedback?.notificationOccurred("success");
         this.showToast("Блокировка снята");
         await this.loadAdminSchedule();

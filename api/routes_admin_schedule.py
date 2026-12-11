@@ -82,11 +82,26 @@ async def get_admin_schedule(
 @router.delete("/block/{interval_id}", response_model=AdminUnblockResponse)
 async def api_admin_unblock(
     interval_id: int,
+    expected_date: Optional[str] = Query(default=None),
     admin_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    parsed_expected_date = None
+    if expected_date is not None and expected_date.strip():
+        try:
+            parsed_expected_date = parse_strict_date(expected_date.strip())
+        except (ValueError, TypeError) as parse_err:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Некорректный формат expected_date: {parse_err}",
+            )
     try:
-        interval = await unblock_time_interval(db, interval_id, admin_user.telegram_id)
+        interval = await unblock_time_interval(
+            db,
+            interval_id,
+            admin_user.telegram_id,
+            expected_date=parsed_expected_date,
+        )
         return {"success": True, "id": interval.id, "message": "Интервал успешно разблокирован"}
     except (DomainError, PermissionError, LookupError, ValueError) as e:
         raise handle_admin_service_error(e)

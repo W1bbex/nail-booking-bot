@@ -115,6 +115,7 @@
       this._adminScheduleAbort = new AbortController();
       this._adminScheduleSeq = (this._adminScheduleSeq || 0) + 1;
       const reqSeq = this._adminScheduleSeq;
+      const targetDate = this.state.admin.date;
 
       this.state.admin.scheduleRaw = null;
       this.state.admin.scheduleStatus = "loading";
@@ -130,9 +131,11 @@
 
       const listEl = document.getElementById("adminBookingsList");
       if (listEl) listEl.innerHTML = `<div class="slots-loading">Загружаем расписание...</div>`;
+      const blocksListEl = document.getElementById("adminBlocksList");
+      if (blocksListEl) blocksListEl.innerHTML = `<div class="slots-loading">Загружаем блокировки...</div>`;
 
       try {
-        const data = await this.apiRequest(`/api/admin/schedule?date=${this.state.admin.date}`, {
+        const data = await this.apiRequest(`/api/admin/schedule?date=${targetDate}`, {
           signal: this._adminScheduleAbort.signal,
         });
         if (reqSeq !== this._adminScheduleSeq) return;
@@ -181,6 +184,7 @@
 
         const blocksList = document.getElementById("adminBlocksList");
         if (blocksList) {
+          const snapshotDate = data.date || targetDate;
           if (!data.blocked_intervals || data.blocked_intervals.length === 0) {
             blocksList.innerHTML = `
               <div class="slots-empty" style="padding:14px;">
@@ -190,12 +194,12 @@
             blocksList.innerHTML = data.blocked_intervals
               .map(
                 (blk) => `
-              <div class="admin-block-card">
+              <div class="admin-block-card" data-date="${escapeHtml(snapshotDate)}">
                 <div>
                   <strong>${blk.start_time} — ${blk.end_time}</strong> · ${escapeHtml(blk.master_name)}<br>
                   <small style="color:var(--text-muted);">${escapeHtml(blk.reason || "Технический перерыв")}</small>
                 </div>
-                <button class="btn-danger-sm" onclick="app.adminDeleteBlock(${blk.id}, this)">Снять</button>
+                <button class="btn-danger-sm" onclick="app.adminDeleteBlock(${blk.id}, this, '${escapeHtml(snapshotDate)}')">Снять</button>
               </div>
             `
               )
@@ -211,6 +215,8 @@
         this.state.admin.scheduleError = err?.message || "Не удалось загрузить расписание";
         console.error("Admin schedule load failed:", err);
         if (listEl) listEl.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${escapeHtml(this.state.admin.scheduleError)}</div>`;
+        const blocksList = document.getElementById("adminBlocksList");
+        if (blocksList) blocksList.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${escapeHtml(this.state.admin.scheduleError)}</div>`;
         this.renderAdminAnalytics?.();
       }
     },

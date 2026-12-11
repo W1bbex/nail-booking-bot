@@ -282,3 +282,35 @@ async def test_update_service_clears_description_on_null_payload(client):
     )
     assert cleared.status_code == 200
     assert cleared.json()["description"] is None
+
+
+@pytest.mark.asyncio
+async def test_unblock_interval_rejects_mismatched_expected_date(client: AsyncClient):
+    day_a = (date.today() + timedelta(days=7)).strftime("%Y-%m-%d")
+    day_b = (date.today() + timedelta(days=8)).strftime("%Y-%m-%d")
+    res_blk = await client.post(
+        "/api/admin/block",
+        json={
+            "master_id": 1,
+            "date": day_a,
+            "start_time": "14:00",
+            "end_time": "15:00",
+            "reason": "Обучение",
+        },
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res_blk.status_code == 200
+    block_id = res_blk.json()["id"]
+
+    wrong_day_res = await client.delete(
+        f"/api/admin/block/{block_id}?expected_date={day_b}",
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert wrong_day_res.status_code == 409
+
+    right_day_res = await client.delete(
+        f"/api/admin/block/{block_id}?expected_date={day_a}",
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert right_day_res.status_code == 200
+    assert right_day_res.json()["success"] is True

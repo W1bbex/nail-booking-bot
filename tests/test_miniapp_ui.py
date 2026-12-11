@@ -1029,3 +1029,73 @@ globalThis.document = {
     assert "timezone" not in payload["firstPayload"]
     assert payload["secondPayload"]["timezone"] == "Asia/Vladivostok"
 
+
+def test_miniapp_blocks_list_clears_on_error_and_guards_stale_date():
+    preamble = """
+const elementsById = {
+  adminBookingsList: { innerHTML: "" },
+  adminBlocksList: { innerHTML: "" },
+  adminDateToday: { classList: { add() {}, remove() {} } },
+  adminDateTomorrow: { classList: { add() {}, remove() {} } },
+  adminDateInput: { value: "" },
+  adminSelectedDateLabel: { textContent: "" },
+  analyticsDateLabel: { textContent: "" },
+  adminKpiRevenue: { textContent: "" },
+  adminKpiTotal: { textContent: "" },
+  adminKpiPending: { textContent: "" },
+};
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "", hash: "" },
+  addEventListener() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) { return elementsById[id] || { classList: { add() {}, remove() {} }, innerHTML: "", textContent: "" }; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+(async () => {
+  const deleteCalls = [];
+  let failSecond = false;
+  app.showToast = () => {};
+  app.renderAdminBookings = () => {};
+  app.renderAdminAnalytics = () => {};
+  app.apiRequest = async (url, opts) => {
+    if (opts?.method === "DELETE") {
+      deleteCalls.push(url);
+      return { success: true };
+    }
+    if (failSecond) {
+      throw new Error("Offline");
+    }
+    return {
+      date: "2026-12-10",
+      stats: { revenue: 0, total: 0, pending: 0 },
+      bookings: [],
+      blocked_intervals: [{ id: 7, start_time: "12:00", end_time: "13:00", master_name: "Анна", reason: "Обед" }],
+    };
+  };
+
+  app.state.admin.date = "2026-12-10";
+  await app.loadAdminSchedule();
+  const initialBlocksHtml = elementsById.adminBlocksList.innerHTML;
+
+  failSecond = true;
+  app.setAdminDate("2026-12-11");
+  await new Promise((r) => setTimeout(r, 0));
+  const errorBlocksHtml = elementsById.adminBlocksList.innerHTML;
+
+  await app.adminDeleteBlock(7, null, "2026-12-10");
+  await app.adminDeleteBlock(8, null, "2026-12-11");
+
+  console.log(JSON.stringify({ initialBlocksHtml, errorBlocksHtml, deleteCalls }));
+})();
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("admin.js", "admin_modals.js"))
+    assert "adminDeleteBlock(7, this, '2026-12-10')" in payload["initialBlocksHtml"]
+    assert "adminDeleteBlock" not in payload["errorBlocksHtml"]
+    assert "Offline" in payload["errorBlocksHtml"]
+    assert payload["deleteCalls"] == ["/api/admin/block/8?expected_date=2026-12-11"]
+
