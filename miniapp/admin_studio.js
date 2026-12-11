@@ -15,11 +15,31 @@
       const landInput = document.getElementById("studioLandmarkInput");
       const descInput = document.getElementById("studioDescInput");
 
+      const currentTz = typeof salon.timezone === "string" ? salon.timezone.trim() : "";
+      this._loadedStudioTimezone = currentTz;
+
       if (nameInput) nameInput.value = salon.name || "";
       if (tagInput) tagInput.value = salon.tagline || "";
       if (addrInput) addrInput.value = salon.address || "";
       if (hoursInput) hoursInput.value = salon.working_hours || "";
-      if (tzInput) tzInput.value = salon.timezone || "Europe/Moscow";
+      if (tzInput) {
+        if (typeof tzInput.querySelectorAll === "function") {
+          tzInput.querySelectorAll('option[data-custom-tz="true"]').forEach((opt) => opt.remove?.());
+        }
+        const existingOpts = Array.from(tzInput.options || []);
+        if (currentTz && !existingOpts.some((opt) => opt.value === currentTz)) {
+          if (typeof document.createElement === "function" && typeof tzInput.appendChild === "function") {
+            const customOpt = document.createElement("option");
+            customOpt.value = currentTz;
+            customOpt.textContent = `${currentTz} (текущий)`;
+            if (typeof customOpt.setAttribute === "function") {
+              customOpt.setAttribute("data-custom-tz", "true");
+            }
+            tzInput.appendChild(customOpt);
+          }
+        }
+        tzInput.value = currentTz || "Europe/Moscow";
+      }
       if (phoneInput) phoneInput.value = salon.phone || "";
       if (contactInput) contactInput.value = salon.contact_telegram || salon.admin_contact || "";
       if (landInput) landInput.value = salon.landmark || "";
@@ -48,7 +68,9 @@
       const workEndRaw = document.getElementById("studioWorkEndInput")?.value;
       const workStartHour = workStartRaw !== undefined && workStartRaw !== "" ? parseInt(workStartRaw, 10) : null;
       const workEndHour = workEndRaw !== undefined && workEndRaw !== "" ? parseInt(workEndRaw, 10) : null;
-      const timezone = document.getElementById("studioTimezoneInput")?.value || "Europe/Moscow";
+      const tzSelect = document.getElementById("studioTimezoneInput");
+      const selectedTimezone = typeof tzSelect?.value === "string" ? tzSelect.value.trim() : "";
+      const loadedTimezone = typeof this._loadedStudioTimezone === "string" ? this._loadedStudioTimezone.trim() : "";
       const phone = document.getElementById("studioPhoneInput")?.value?.trim();
       const contactTelegram = document.getElementById("studioContactInput")?.value?.trim();
       const landmark = document.getElementById("studioLandmarkInput")?.value?.trim();
@@ -71,7 +93,6 @@
           tagline: tagline || "",
           address,
           working_hours: workingHours,
-          timezone,
           phone,
           contact_telegram: contactTelegram || "",
           landmark: landmark || "",
@@ -80,6 +101,9 @@
           timeout_future_minutes: timeoutFuture,
           auto_assign_on_timeout: autoAssign,
         };
+        if (selectedTimezone && selectedTimezone !== loadedTimezone) {
+          bodyPayload.timezone = selectedTimezone;
+        }
         if (Number.isInteger(workStartHour)) bodyPayload.work_start_hour = workStartHour;
         if (Number.isInteger(workEndHour)) bodyPayload.work_end_hour = workEndHour;
 
@@ -94,6 +118,9 @@
         if (res.salon) {
           if (!this.state.salonInfo) this.state.salonInfo = {};
           this.state.salonInfo.salon = res.salon;
+          if (typeof res.salon.timezone === "string" && res.salon.timezone.trim()) {
+            this._loadedStudioTimezone = res.salon.timezone.trim();
+          }
           if (res.booking_rules) {
             this.state.salonInfo.booking_rules = res.booking_rules;
           }

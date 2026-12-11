@@ -948,3 +948,84 @@ globalThis.document = {
     ]
     assert payload["remainingReassignId"] is None
 
+
+def test_miniapp_studio_settings_preserves_non_list_iana_timezone():
+    preamble = """
+const tzOptions = [{ value: "Europe/Moscow" }, { value: "Asia/Vladivostok" }];
+const tzSelect = {
+  value: "Europe/Moscow",
+  options: tzOptions,
+  querySelectorAll() { return []; },
+  appendChild(opt) { tzOptions.push(opt); },
+};
+const elementsById = {
+  studioNameInput: { value: "" },
+  studioTaglineInput: { value: "" },
+  studioAddressInput: { value: "" },
+  studioHoursInput: { value: "" },
+  studioTimezoneInput: tzSelect,
+  studioPhoneInput: { value: "" },
+  studioContactInput: { value: "" },
+  studioLandmarkInput: { value: "" },
+  studioDescInput: { value: "" },
+  studioTimeoutTodayInput: { value: "" },
+  studioTimeoutFutureInput: { value: "" },
+  studioAutoAssignInput: { checked: true },
+  studioWorkStartInput: { value: "" },
+  studioWorkEndInput: { value: "" },
+  studioSaveBtn: { disabled: false },
+};
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "", hash: "" },
+  addEventListener() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) { return elementsById[id] || { textContent: "" }; },
+  querySelectorAll() { return []; },
+  createElement() { return { value: "", textContent: "", setAttribute() {} }; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+(async () => {
+  const sentPayloads = [];
+  app.showToast = () => {};
+  app.apiRequest = async (_url, opts) => {
+    const parsed = JSON.parse(opts.body);
+    sentPayloads.push(parsed);
+    return { salon: { ...parsed, timezone: parsed.timezone || "Asia/Yakutsk" } };
+  };
+  app.state.salonInfo = {
+    salon: {
+      name: "Atelier",
+      address: "ул. Ленина 1",
+      working_hours: "10:00 - 21:00",
+      phone: "+79990000000",
+      timezone: "Asia/Yakutsk",
+    },
+    booking_rules: { work_start_hour: 10, work_end_hour: 21 },
+  };
+  app.loadAdminStudioSettings();
+  const loadedTz = elementsById.studioTimezoneInput.value;
+
+  elementsById.studioAddressInput.value = "ул. Ленина 2";
+  await app.submitStudioSettings();
+
+  elementsById.studioTimezoneInput.value = "Asia/Vladivostok";
+  await app.submitStudioSettings();
+
+  console.log(JSON.stringify({
+    loadedTz,
+    optionsCount: elementsById.studioTimezoneInput.options.length,
+    firstPayload: sentPayloads[0],
+    secondPayload: sentPayloads[1],
+  }));
+})();
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("admin_studio.js",))
+    assert payload["loadedTz"] == "Asia/Yakutsk"
+    assert payload["optionsCount"] == 3
+    assert "timezone" not in payload["firstPayload"]
+    assert payload["secondPayload"]["timezone"] == "Asia/Vladivostok"
+
