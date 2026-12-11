@@ -380,6 +380,8 @@ async def toggle_service_active(
     session: AsyncSession,
     service_id: int,
     admin_telegram_id: int,
+    *,
+    target_active: Optional[bool] = None,
 ) -> Service:
     if not settings.is_admin(admin_telegram_id):
         raise PermissionError("Действие разрешено только администраторам")
@@ -391,10 +393,13 @@ async def toggle_service_active(
     if not service:
         raise EntityNotFoundError("Услуга не найдена")
 
-    service.is_active = not service.is_active
+    if target_active is not None:
+        service.is_active = bool(target_active)
+    else:
+        service.is_active = not service.is_active
     await session.commit()
     await session.refresh(service)
-    logger.info(f"Service #{service.id} '{service.name}' active state toggled to {service.is_active}")
+    logger.info(f"Service #{service.id} '{service.name}' active state set to {service.is_active}")
     return service
 
 

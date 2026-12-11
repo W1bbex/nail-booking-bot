@@ -698,3 +698,35 @@ async def test_admin_block_fullday_preset_uses_salon_work_hours(monkeypatch):
     assert "09:00 — 22:00" in fullday_btn.text
     assert ":0900:2200:dayoff" in (fullday_btn.callback_data or "")
 
+
+@pytest.mark.asyncio
+async def test_admin_service_toggle_callback_is_idempotent(db_session, monkeypatch):
+    from core.catalog_service import get_service_by_id
+    from ui.keyboards import admin_service_item_keyboard
+
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    srv = await get_service_by_id(db_session, 1)
+    assert srv is not None
+    srv.is_active = True
+    await db_session.commit()
+    item_kb = admin_service_item_keyboard(srv.id, True)
+    toggle_cb = item_kb.inline_keyboard[1][0].callback_data
+    assert toggle_cb == f"admin_srv_toggle:{srv.id}:0"
+
+    for _ in range(2):
+        toggle_call = SimpleNamespace(
+            data=toggle_cb,
+            from_user=SimpleNamespace(id=5568814893),
+            answer=AsyncMock(),
+            message=SimpleNamespace(edit_text=AsyncMock()),
+        )
+        await admin_catalog_handler.cb_service_toggle(toggle_call)
+        reloaded = await get_service_by_id(db_session, srv.id)
+        assert reloaded is not None and reloaded.is_active is False
+

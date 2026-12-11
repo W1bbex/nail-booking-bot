@@ -536,6 +536,7 @@ def admin_services_keyboard(
 def admin_service_item_keyboard(service_id: int, is_active: bool) -> InlineKeyboardMarkup:
     toggle_text = "Скрыть из прайса" if is_active else "Активировать услугу"
     toggle_style = "danger" if is_active else "success"
+    target_state = 0 if is_active else 1
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -548,7 +549,7 @@ def admin_service_item_keyboard(service_id: int, is_active: bool) -> InlineKeybo
             [
                 InlineKeyboardButton(
                     text=toggle_text,
-                    callback_data=f"admin_srv_toggle:{service_id}",
+                    callback_data=f"admin_srv_toggle:{service_id}:{target_state}",
                     style=toggle_style,
                 )
             ],

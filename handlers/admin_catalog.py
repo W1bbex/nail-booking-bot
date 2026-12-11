@@ -511,9 +511,20 @@ async def cb_service_toggle(call: CallbackQuery) -> None:
     if service_id is None:
         await call.answer("Некорректные данные", show_alert=True)
         return
+    target_active: bool | None = None
+    if len(parts) > 2:
+        if parts[2] not in ("0", "1"):
+            await call.answer("Некорректные данные", show_alert=True)
+            return
+        target_active = parts[2] == "1"
     async with get_session() as session:
         try:
-            s = await toggle_service_active(session, service_id, call.from_user.id)
+            s = await toggle_service_active(
+                session,
+                service_id,
+                call.from_user.id,
+                target_active=target_active,
+            )
             state_msg = "активирована" if s.is_active else "скрыта"
             await call.answer(f"Услуга {state_msg}")
 
