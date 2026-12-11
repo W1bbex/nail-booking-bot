@@ -15,7 +15,7 @@ from api.routes_admin_salon import router as admin_salon_router
 from api.routes_admin_schedule import router as admin_schedule_router
 from api.routes_client import router as client_router
 from api.schemas import HealthCheckResponse
-from core.config import init_config, settings
+from core.config import init_config, is_configured_bot_token, settings
 from core.database import close_db, get_db, init_db
 from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.logger import setup_logger
@@ -106,8 +106,19 @@ async def root_redirect() -> RedirectResponse:
     return RedirectResponse(url="/miniapp/")
 
 
-@app.get("/api/health", response_model=HealthCheckResponse)
-async def health_check(db: AsyncSession = Depends(get_db)) -> JSONResponse:
+def _resolve_telegram_health(request: Request) -> tuple[str, bool]:
+    if settings.dev_mode:
+        return "disabled", True
+    if not is_configured_bot_token(settings.bot_token):
+        return "not_configured", False
+    if getattr(request.app.state, "telegram_ready", None) is False:
+        return "error", False
+    return "ok", True
+
+
+@app.get("/api/live", response_model=HealthCheckResponse)
+async def liveness_check(request: Request, db: AsyncSession = Depends(get_db)) -> JSONResponse:
+    telegram_status, _ = _resolve_telegram_health(request)
     try:
         await db.execute(text("SELECT 1"))
         return JSONResponse(
@@ -117,8 +128,28 @@ async def health_check(db: AsyncSession = Depends(get_db)) -> JSONResponse:
                 "service": "nail-booking-bot",
                 "dev_mode": settings.dev_mode,
                 "database": "ok",
+                "telegram": telegram_status,
             },
         )
+    except Exception as exc:
+        logger.error(f"Liveness database probe failed: {exc}")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "degraded",
+                "service": "nail-booking-bot",
+                "dev_mode": settings.dev_mode,
+                "database": "error",
+                "telegram": telegram_status,
+            },
+        )
+
+
+@app.get("/api/health", response_model=HealthCheckResponse)
+async def health_check(request: Request, db: AsyncSession = Depends(get_db)) -> JSONResponse:
+    telegram_status, telegram_ready = _resolve_telegram_health(request)
+    try:
+        await db.execute(text("SELECT 1"))
     except Exception as exc:
         logger.error(f"Healthcheck database probe failed: {exc}")
         return JSONResponse(
@@ -128,5 +159,17 @@ async def health_check(db: AsyncSession = Depends(get_db)) -> JSONResponse:
                 "service": "nail-booking-bot",
                 "dev_mode": settings.dev_mode,
                 "database": "error",
+                "telegram": telegram_status,
             },
         )
+    is_ready = settings.dev_mode or telegram_ready
+    return JSONResponse(
+        status_code=200 if is_ready else 503,
+        content={
+            "status": "ok" if is_ready else "degraded",
+            "service": "nail-booking-bot",
+            "dev_mode": settings.dev_mode,
+            "database": "ok",
+            "telegram": telegram_status,
+        },
+    )

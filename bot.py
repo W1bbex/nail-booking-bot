@@ -9,7 +9,7 @@ from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefaul
 
 from api.app import app, db_ready_event
 from core.backup import database_backup_loop
-from core.config import init_config, is_local_preview_enabled, settings
+from core.config import init_config, is_configured_bot_token, is_local_preview_enabled, settings
 from core.database import close_db
 from core.lock import SingleInstanceLock
 from core.logger import setup_logger
@@ -152,12 +152,9 @@ async def main() -> None:
     bot = None
     dp = None
 
-    is_dummy_token = (
-        settings.dev_mode
-        or not settings.bot_token
-        or "AAFakeToken" in settings.bot_token
-        or settings.bot_token.startswith("123456789:")
-    )
+    is_dummy_token = settings.dev_mode or not is_configured_bot_token(settings.bot_token)
+    app.state.bot = None
+    app.state.telegram_ready = None if settings.dev_mode else False
 
     if is_dummy_token:
         logger.warning(
@@ -183,7 +180,10 @@ async def main() -> None:
                     close_bot_session=False,
                 )
             )
+            app.state.telegram_ready = True
         except Exception as bot_err:
+            app.state.bot = None
+            app.state.telegram_ready = False
             logger.error(f"Failed to start Telegram Bot polling: {bot_err}")
 
     # 5. Handle Shutdown Signals
@@ -219,6 +219,9 @@ async def main() -> None:
     finally:
         logger.info("Shutting down services...")
         stop_event.set()
+        if not settings.dev_mode:
+            app.state.telegram_ready = False
+        app.state.bot = None
         server.should_exit = True
         if not server_task.done():
             try:

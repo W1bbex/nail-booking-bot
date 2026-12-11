@@ -147,6 +147,7 @@ class HealthCheckResponse(BaseModel):
     service: str
     dev_mode: bool
     database: str
+    telegram: str = "ok"
 
 
 class ServerPublicInfo(BaseModel):

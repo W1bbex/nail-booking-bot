@@ -23,6 +23,16 @@ def is_local_preview_enabled() -> bool:
     return os.getenv("NAIL_LOCAL_PREVIEW") == "1"
 
 
+def is_configured_bot_token(token: str | None) -> bool:
+    """Return True when BOT_TOKEN looks like a real Telegram token rather than a demo placeholder."""
+    cleaned = (token or "").strip()
+    return bool(
+        cleaned
+        and "AAFakeToken" not in cleaned
+        and not cleaned.startswith("123456789:")
+    )
+
+
 DB_PATH = DATA_DIR / ("preview.db" if is_local_preview_enabled() else "studio.db")
 BUNDLED_CONFIG_PATH = BASE_DIR / "config.json"
 

@@ -326,6 +326,39 @@ async def test_healthcheck_verifies_database_and_reports_503_on_failure(client: 
             app.dependency_overrides.pop(get_db, None)
 
 
+@pytest.mark.asyncio
+async def test_healthcheck_reports_503_in_prod_when_telegram_not_ready_while_live_is_200(
+    client: AsyncClient, monkeypatch
+):
+    monkeypatch.setattr(settings, "dev_mode", False)
+    monkeypatch.setattr(settings, "bot_token", "123456789:AAFakeTestToken")
+    prev_ready = getattr(app.state, "telegram_ready", None)
+    try:
+        res_not_conf = await client.get("/api/health")
+        assert res_not_conf.status_code == 503
+        assert res_not_conf.json()["status"] == "degraded"
+        assert res_not_conf.json()["telegram"] == "not_configured"
+
+        res_live = await client.get("/api/live")
+        assert res_live.status_code == 200
+        assert res_live.json()["status"] == "ok"
+        assert res_live.json()["database"] == "ok"
+
+        monkeypatch.setattr(settings, "bot_token", "987654321:RealLookingBotTokenForTestOnly")
+        app.state.telegram_ready = False
+        res_err = await client.get("/api/health")
+        assert res_err.status_code == 503
+        assert res_err.json()["telegram"] == "error"
+
+        app.state.telegram_ready = True
+        res_ready = await client.get("/api/health")
+        assert res_ready.status_code == 200
+        assert res_ready.json()["status"] == "ok"
+        assert res_ready.json()["telegram"] == "ok"
+    finally:
+        app.state.telegram_ready = prev_ready
+
+
 def test_alembic_upgrade_head_from_scratch_enforces_schema_and_triggers(tmp_path: Path):
     db_file = tmp_path / "migrated_from_scratch.db"
     db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"

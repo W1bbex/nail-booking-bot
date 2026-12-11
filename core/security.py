@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.config import settings
+from core.config import is_configured_bot_token, settings
 from core.database import get_db
 from core.logger import setup_logger
 from core.models import Master, User
@@ -130,8 +130,7 @@ async def get_current_user(
             full_name = "Тестовый администратор (Dev)"
     else:
         # 2. Production cryptographic verification
-        if (not settings.bot_token or "AAFakeToken" in settings.bot_token
-                or settings.bot_token.startswith("123456789:")):
+        if not is_configured_bot_token(settings.bot_token):
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Бот ещё не подключён к Telegram",
