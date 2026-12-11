@@ -228,6 +228,8 @@ class ClientBookingItem(BaseModel):
     master_id: Optional[int] = None
     master_name: str
     comment: Optional[str]
+    can_cancel: bool = True
+    cancel_disabled_reason: Optional[str] = None
 
 
 class BookingActionMessageResponse(BaseModel):

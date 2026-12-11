@@ -618,6 +618,27 @@ async def create_booking(
         )
 
 
+def get_client_cancel_block_reason(
+    booking: Booking,
+    *,
+    now_salon: Optional[datetime] = None,
+) -> Optional[str]:
+    """Return a Russian reason when a client cannot cancel the booking right now, else None."""
+    if booking.status in ("cancelled_by_client", "cancelled_by_admin"):
+        return "Запись уже была отменена ранее"
+    if booking.status == "completed":
+        return "Нельзя отменить уже завершённый визит"
+    if booking.status not in ACTIVE_BOOKING_STATUSES:
+        return f"Нельзя отменить запись в статусе '{booking.status}'"
+
+    allow_hours = int(settings.booking.get("allow_client_cancel_hours", 2))
+    booking_dt = datetime.combine(booking.booking_date, booking.start_time)
+    current = now_salon or get_salon_now()
+    if (booking_dt - current) < timedelta(hours=allow_hours):
+        return f"Самостоятельная отмена записи возможна не позднее чем за {allow_hours} ч. до визита"
+    return None
+
+
 async def cancel_booking(
     session: AsyncSession,
     booking_id: int,
@@ -651,13 +672,9 @@ async def cancel_booking(
                 raise DomainPermissionError("Вы можете отменять только свои собственные записи")
 
             # Cancellation deadline check
-            allow_hours = int(settings.booking.get("allow_client_cancel_hours", 2))
-            booking_dt = datetime.combine(booking.booking_date, booking.start_time)
-            now_moscow = get_salon_now()
-            if (booking_dt - now_moscow) < timedelta(hours=allow_hours):
-                raise ValueError(
-                    f"Самостоятельная отмена записи возможна не позднее чем за {allow_hours} ч. до визита"
-                )
+            cancel_block_reason = get_client_cancel_block_reason(booking)
+            if cancel_block_reason is not None:
+                raise ValueError(cancel_block_reason)
 
             booking.status = "cancelled_by_client"
 

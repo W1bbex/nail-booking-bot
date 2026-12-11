@@ -24,6 +24,7 @@ from core.booking_service import (
     cancel_booking,
     create_booking,
     get_booking_with_relations,
+    get_client_cancel_block_reason,
     list_client_bookings,
 )
 from core.catalog_service import (
@@ -31,11 +32,11 @@ from core.catalog_service import (
     get_all_services,
     get_master_by_telegram_id,
 )
-from core.config import settings
+from core.config import get_salon_now, settings
 from core.database import get_db
 from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
-from core.models import User, get_booking_duration_minutes
+from core.models import ACTIVE_BOOKING_STATUSES, User, get_booking_duration_minutes
 from core.security import get_current_user
 from core.slot_service import get_available_slots
 from notifiers.booking_notifier import (
@@ -280,23 +281,29 @@ async def list_my_bookings(
     db: AsyncSession = Depends(get_db),
 ) -> list[dict]:
     bookings = await list_client_bookings(db, current_user.id)
-    return [
-        {
-            "id": b.id,
-            "date": b.booking_date.strftime("%Y-%m-%d"),
-            "start_time": b.start_time.strftime("%H:%M"),
-            "end_time": b.end_time.strftime("%H:%M"),
-            "status": b.status,
-            "service_id": b.service_id,
-            "service_name": b.service.name if b.service else "",
-            "service_duration": get_booking_duration_minutes(b),
-            "service_price": float(b.price if b.price is not None else (b.service.price if b.service else 0.0)),
-            "master_id": b.master_id,
-            "master_name": b.master.full_name if b.master else "",
-            "comment": b.comment,
-        }
-        for b in bookings
-    ]
+    now_salon = get_salon_now()
+    items = []
+    for b in bookings:
+        cancel_reason = get_client_cancel_block_reason(b, now_salon=now_salon)
+        items.append(
+            {
+                "id": b.id,
+                "date": b.booking_date.strftime("%Y-%m-%d"),
+                "start_time": b.start_time.strftime("%H:%M"),
+                "end_time": b.end_time.strftime("%H:%M"),
+                "status": b.status,
+                "service_id": b.service_id,
+                "service_name": b.service.name if b.service else "",
+                "service_duration": get_booking_duration_minutes(b),
+                "service_price": float(b.price if b.price is not None else (b.service.price if b.service else 0.0)),
+                "master_id": b.master_id,
+                "master_name": b.master.full_name if b.master else "",
+                "comment": b.comment,
+                "can_cancel": cancel_reason is None,
+                "cancel_disabled_reason": cancel_reason if b.status in ACTIVE_BOOKING_STATUSES else None,
+            }
+        )
+    return items
 
 
 @router.post("/bookings/{booking_id}/cancel", response_model=BookingActionMessageResponse)

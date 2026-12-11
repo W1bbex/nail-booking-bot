@@ -31,8 +31,12 @@
           .map((b) => {
             const parts = b.date.split("-");
             const dFormatted = `${parts[2]}.${parts[1]}.${parts[0]}`;
-            const isCancelable = ["pending", "confirmed", "awaiting_client_choice"].includes(b.status);
+            const isActiveStatus = ["pending", "confirmed", "awaiting_client_choice"].includes(b.status);
+            const isCancelable = typeof b.can_cancel === "boolean" ? b.can_cancel : isActiveStatus;
             const canReassign = b.status === "awaiting_client_choice";
+            const cancelNote = !isCancelable && isActiveStatus && b.cancel_disabled_reason
+              ? `<span class="booking-cancel-note" style="font-size:11px; color:var(--text-muted);">${escapeHtml(b.cancel_disabled_reason)}</span>`
+              : "";
 
             return `
             <div class="booking-card">
@@ -47,7 +51,7 @@
               </div>
               <div class="booking-card-footer">
                 <span class="booking-card-price">${b.service_price.toLocaleString("ru-RU")} ₽</span>
-                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
                   ${
                     canReassign
                       ? `<button class="btn-primary" onclick="app.startReassignBookingById(${b.id})">Выбрать мастера</button>`
@@ -56,7 +60,7 @@
                   ${
                     isCancelable
                       ? `<button class="btn-danger" onclick="app.cancelBooking(${b.id}, this)">Отменить</button>`
-                      : ""
+                      : cancelNote
                   }
                 </div>
               </div>

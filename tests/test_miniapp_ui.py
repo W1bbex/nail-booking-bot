@@ -1150,3 +1150,56 @@ console.log(JSON.stringify({
     assert payload["ruVal"] == "+7 (999) 111-22-33"
     assert payload["delPlusVal"] == ""
 
+
+def test_miniapp_client_bookings_respects_server_can_cancel():
+    preamble = """
+const elementsById = {
+  myBookingsList: { innerHTML: "" },
+};
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "", hash: "" },
+  addEventListener() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) { return elementsById[id] || null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+(async () => {
+  app.apiRequest = async () => ([
+    {
+      id: 1,
+      date: "2026-12-15",
+      start_time: "10:00",
+      end_time: "11:00",
+      status: "confirmed",
+      service_name: "Маникюр",
+      service_price: 2000,
+      master_name: "Анна",
+      can_cancel: false,
+      cancel_disabled_reason: "Самостоятельная отмена возможна не позднее чем за 2 ч.",
+    },
+    {
+      id: 2,
+      date: "2026-12-20",
+      start_time: "12:00",
+      end_time: "13:00",
+      status: "confirmed",
+      service_name: "Педикюр",
+      service_price: 2500,
+      master_name: "Мария",
+      can_cancel: true,
+      cancel_disabled_reason: null,
+    },
+  ]);
+  await app.loadMyBookings();
+  console.log(JSON.stringify({ bookingsHtml: elementsById.myBookingsList.innerHTML }));
+})();
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("client_bookings.js",))
+    assert "app.cancelBooking(1" not in payload["bookingsHtml"]
+    assert "не позднее чем за 2 ч." in payload["bookingsHtml"]
+    assert "app.cancelBooking(2" in payload["bookingsHtml"]

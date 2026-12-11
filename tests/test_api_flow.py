@@ -290,3 +290,63 @@ async def test_client_reassign_booking_api_endpoint(client: AsyncClient, db_sess
         headers={"X-Dev-User-Id": "999000501"},
     )
     assert repeat.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_client_bookings_list_exposes_server_cancel_availability(
+    client: AsyncClient, db_session, monkeypatch
+):
+    from datetime import datetime, time
+
+    from core.booking_service import create_booking
+    from core.config import get_salon_now
+
+    base_day = get_salon_now().date() + timedelta(days=2)
+    far_date = get_salon_now().date() + timedelta(days=5)
+    monkeypatch.setattr(
+        "core.booking_service.get_salon_now",
+        lambda: datetime.combine(base_day, time(10, 0)),
+    )
+    monkeypatch.setattr(
+        "core.slot_service.get_salon_now",
+        lambda: datetime.combine(base_day, time(10, 0)),
+    )
+
+    soon_booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000601,
+            client_name="Скоро Визит",
+            client_phone="+79996010101",
+            master_id=1,
+            service_id=1,
+            booking_date=base_day,
+            start_time=time(11, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    far_booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000601,
+            client_name="Будущий Визит",
+            client_phone="+79996010101",
+            master_id=2,
+            service_id=1,
+            booking_date=far_date,
+            start_time=time(16, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+
+    monkeypatch.setattr(
+        "api.routes_client.get_salon_now",
+        lambda: datetime.combine(base_day, time(10, 15)),
+    )
+    res = await client.get("/api/bookings", headers={"X-Dev-User-Id": "999000601"})
+    assert res.status_code == 200
+    by_id = {item["id"]: item for item in res.json()}
+    assert by_id[soon_booking.id]["can_cancel"] is False
+    assert "позднее" in (by_id[soon_booking.id]["cancel_disabled_reason"] or "")
+    assert by_id[far_booking.id]["can_cancel"] is True
+    assert by_id[far_booking.id]["cancel_disabled_reason"] is None
