@@ -221,9 +221,11 @@ class ClientBookingItem(BaseModel):
     start_time: str
     end_time: str
     status: str
+    service_id: int
     service_name: str
     service_duration: int
     service_price: float
+    master_id: Optional[int] = None
     master_name: str
     comment: Optional[str]
 

@@ -660,3 +660,12 @@ async def test_master_decline_prompt_and_back_strip_actions_after_visit_ends(
     await master_handler.cb_master_decline_back(back_call)
     back_call.message.edit_text.assert_awaited_once()
     assert back_call.message.edit_text.await_args.kwargs.get("reply_markup") is None
+
+
+def test_client_reassign_choice_keyboard_links_booking_id():
+    from ui.keyboards import client_reassign_choice_keyboard
+
+    kb = client_reassign_choice_keyboard(77, webapp_url="https://studio.example.com")
+    web_btn = kb.inline_keyboard[1][0]
+    assert web_btn.web_app is not None
+    assert "reassign_booking_id=77" in web_btn.web_app.url

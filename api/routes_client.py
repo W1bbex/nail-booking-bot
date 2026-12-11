@@ -19,6 +19,7 @@ from api.schemas import (
     SalonInfoResponse,
     SlotItemResponse,
 )
+from core.booking_assignment_service import client_reassign_booking
 from core.booking_service import (
     cancel_booking,
     create_booking,
@@ -32,7 +33,7 @@ from core.catalog_service import (
 )
 from core.config import settings
 from core.database import get_db
-from core.exceptions import BookingConflictError, EntityNotFoundError
+from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import User, get_booking_duration_minutes
 from core.security import get_current_user
@@ -205,6 +206,74 @@ async def api_create_booking(
         raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера. Пожалуйста, попробуйте позже.")
 
 
+@router.post("/bookings/{booking_id}/reassign", response_model=BookingCreateResponse)
+async def api_reassign_booking(
+    booking_id: int,
+    payload: BookingCreateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    bot: Optional[Bot] = Depends(get_bot),
+) -> dict:
+    try:
+        result = await client_reassign_booking(
+            session=db,
+            booking_id=booking_id,
+            client_telegram_id=current_user.telegram_id,
+            master_id=payload.master_id,
+            service_id=payload.service_id,
+            booking_date=payload.date,
+            start_time=payload.start_time,
+            client_name=payload.client_name,
+            client_phone=payload.client_phone,
+            comment=payload.comment,
+        )
+        booking = result.booking
+        full_booking = await get_booking_with_relations(db, booking.id) or booking
+
+        if bot and full_booking:
+            declined_ids = [
+                int(x)
+                for x in (full_booking.declined_master_ids or "").split(",")
+                if x.strip().isdigit()
+            ]
+            await notify_booking_created(
+                db,
+                bot,
+                full_booking,
+                client_telegram_id=current_user.telegram_id,
+                sync_cards=True,
+                exclude_ids=declined_ids or None,
+                dedup_sent=True,
+                outbox_id=result.outbox_id,
+            )
+
+        master_info = None
+        if full_booking and full_booking.master:
+            master_info = {
+                "id": full_booking.master.id,
+                "full_name": full_booking.master.full_name,
+            }
+
+        return {
+            "success": True,
+            "booking_id": booking.id,
+            "status": booking.status,
+            "master": master_info,
+            "message": "Заявка успешно обновлена и отправлена новому мастеру",
+        }
+    except DomainPermissionError as perm_err:
+        raise HTTPException(status_code=403, detail=str(perm_err))
+    except EntityNotFoundError as nf_err:
+        raise HTTPException(status_code=404, detail=str(nf_err))
+    except BookingConflictError as conflict_err:
+        raise HTTPException(status_code=409, detail=str(conflict_err))
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception:
+        logger.exception(f"Failed to reassign booking #{booking_id}")
+        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера. Пожалуйста, попробуйте позже.")
+
+
 @router.get("/bookings", response_model=List[ClientBookingItem])
 async def list_my_bookings(
     current_user: User = Depends(get_current_user),
@@ -218,9 +287,11 @@ async def list_my_bookings(
             "start_time": b.start_time.strftime("%H:%M"),
             "end_time": b.end_time.strftime("%H:%M"),
             "status": b.status,
+            "service_id": b.service_id,
             "service_name": b.service.name if b.service else "",
             "service_duration": get_booking_duration_minutes(b),
             "service_price": float(b.price if b.price is not None else (b.service.price if b.service else 0.0)),
+            "master_id": b.master_id,
             "master_name": b.master.full_name if b.master else "",
             "comment": b.comment,
         }

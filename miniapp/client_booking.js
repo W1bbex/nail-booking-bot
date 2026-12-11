@@ -256,6 +256,99 @@
       const dFormatted = `${parts[2]}.${parts[1]}.${parts[0]}`;
       document.getElementById("receiptDateTime").textContent = `${dFormatted} в ${slot.startTime}`;
       document.getElementById("receiptPrice").textContent = `${s.price.toLocaleString("ru-RU")} ₽`;
+      const submitBtn = document.getElementById("submitBtn");
+      if (submitBtn && !this._isSubmittingBooking) {
+        submitBtn.textContent = this.state.client.reassignBookingId
+          ? "Обновить заявку"
+          : "Записаться на маникюр";
+      }
+    },
+
+    renderReassignBanner() {
+      const bannerEl = this.elements?.reassignModeBanner || document.getElementById("reassignModeBanner");
+      if (!bannerEl) return;
+      const reassignId = this.state.client.reassignBookingId;
+      const booking = this.state.client.reassignBooking;
+      if (!reassignId) {
+        bannerEl.classList.add("hidden");
+        bannerEl.innerHTML = "";
+        return;
+      }
+      const dateText = booking?.date
+        ? (() => {
+            const p = booking.date.split("-");
+            return p.length === 3 ? `${p[2]}.${p[1]}.${p[0]}` : booking.date;
+          })()
+        : "";
+      const timeText = booking?.start_time ? ` · ${escapeHtml(booking.start_time)}` : "";
+      bannerEl.classList.remove("hidden");
+      bannerEl.innerHTML = `
+        <div>
+          <strong>Замена мастера для заявки #${reassignId}</strong>
+          <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(dateText)}${timeText}</div>
+        </div>
+        <button class="back-link" style="margin:0;" onclick="app.clearReassignMode()">Отменить</button>
+      `;
+    },
+
+    clearReassignMode() {
+      this.state.client.reassignBookingId = null;
+      this.state.client.reassignBooking = null;
+      this.renderReassignBanner();
+      const submitBtn = document.getElementById("submitBtn");
+      if (submitBtn && !this._isSubmittingBooking) {
+        submitBtn.textContent = "Записаться на маникюр";
+      }
+    },
+
+    startReassignBooking(booking) {
+      if (!booking || !booking.id) return;
+      this.state.client.reassignBookingId = booking.id;
+      this.state.client.reassignBooking = booking;
+      this._bookingIdempotencyKey = null;
+      this.renderReassignBanner();
+      const commentInput = document.getElementById("clientCommentInput");
+      if (commentInput && booking.comment && !commentInput.value) {
+        commentInput.value = booking.comment;
+      }
+      if (booking.date && this.elements?.datesStrip) {
+        const dateEl = this.elements.datesStrip.querySelector?.(`.date-item[data-date="${booking.date}"]`);
+        if (dateEl) {
+          document.querySelectorAll(".date-item").forEach((item) => item.classList.remove("active"));
+          dateEl.classList.add("active");
+          this.state.client.selectedDate = booking.date;
+        }
+      }
+      if (this.state.activeTab !== "book" && typeof this.showTab === "function") {
+        this.showTab("book");
+      }
+      if (booking.service_id && this.state.services?.some((s) => s.id === booking.service_id)) {
+        this.selectService(booking.service_id);
+      } else {
+        this.setStep(1);
+      }
+    },
+
+    async initReassignBookingMode(bookingId) {
+      try {
+        const bookings = await this.apiRequest("/api/bookings");
+        if (Array.isArray(bookings)) {
+          this.state.myBookings = bookings;
+        }
+        const target = Array.isArray(bookings)
+          ? bookings.find((b) => b.id === bookingId && b.status === "awaiting_client_choice")
+          : null;
+        if (!target) {
+          this.clearReassignMode();
+          this.showToast("Заявка больше не ожидает выбора мастера");
+          return false;
+        }
+        this.startReassignBooking(target);
+        return true;
+      } catch (err) {
+        this.showToast("Не удалось загрузить заявку для замены: " + (err?.message || ""));
+        return false;
+      }
     },
 
     async submitBooking() {
@@ -280,6 +373,7 @@
       this.syncBackButton?.();
       this._bookingSubmitSeq = (this._bookingSubmitSeq || 0) + 1;
       const submitSeq = this._bookingSubmitSeq;
+      const reassignBookingId = this.state.client.reassignBookingId;
       const snapshot = {
         serviceName: this.state.client.selectedService?.name || "",
         masterName: this.state.client.selectedMaster?.full_name || "",
@@ -288,7 +382,7 @@
       };
 
       try {
-        if (!this._bookingIdempotencyKey) {
+        if (!reassignBookingId && !this._bookingIdempotencyKey) {
           this._bookingIdempotencyKey =
             typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
               ? crypto.randomUUID()
@@ -304,15 +398,22 @@
           comment: comment || null,
         };
 
-        const result = await this.apiRequest("/api/bookings", {
+        const endpoint = reassignBookingId
+          ? `/api/bookings/${reassignBookingId}/reassign`
+          : "/api/bookings";
+        const headers = reassignBookingId
+          ? {}
+          : { "Idempotency-Key": this._bookingIdempotencyKey };
+        const result = await this.apiRequest(endpoint, {
           method: "POST",
-          headers: {
-            "Idempotency-Key": this._bookingIdempotencyKey,
-          },
+          headers,
           body: JSON.stringify(payload),
         });
 
         this._bookingIdempotencyKey = null;
+        if (reassignBookingId) {
+          this.clearReassignMode();
+        }
         if (result.master) {
           snapshot.masterName = result.master.full_name || snapshot.masterName;
           if (this._bookingSubmitSeq === submitSeq) {
@@ -333,7 +434,9 @@
         this._isSubmittingBooking = false;
         if (submitBtn) {
           submitBtn.disabled = false;
-          submitBtn.textContent = "Записаться на маникюр";
+          submitBtn.textContent = this.state.client.reassignBookingId
+            ? "Обновить заявку"
+            : "Записаться на маникюр";
         }
         if (backBtn) backBtn.disabled = false;
         this.syncBackButton?.();
@@ -421,6 +524,7 @@
       this.state.client.selectedService = null;
       this.state.client.selectedMaster = null;
       this.state.client.selectedSlot = null;
+      this.clearReassignMode?.();
       const submitBtn = document.getElementById("submitBtn");
       if (submitBtn) {
         submitBtn.disabled = false;

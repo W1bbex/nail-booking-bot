@@ -171,6 +171,8 @@ async def process_notification_outbox(
                 bot,
                 booking,
                 client_telegram_id=payload.get("client_telegram_id"),
+                sync_cards=bool(payload.get("sync_cards", False)),
+                exclude_ids=payload.get("exclude_ids"),
                 dedup_sent=True,
                 outbox_id=entry.id,
                 skip_keys=skip_keys,

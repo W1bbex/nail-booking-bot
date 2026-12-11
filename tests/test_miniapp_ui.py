@@ -864,3 +864,87 @@ console.error = () => {};
     assert "Network offline" in err["html"]
     assert "Анна" not in err["html"]
     assert "3 000" not in err["html"]
+
+
+def test_miniapp_reassign_booking_mode_submits_to_reassign_endpoint():
+    preamble = """
+const elementsById = {
+  reassignModeBanner: { classList: { add() {}, remove() {} }, innerHTML: "" },
+  clientNameInput: { value: "Алина" },
+  clientPhoneInput: { value: "+79995551122" },
+  clientCommentInput: { value: "" },
+  submitBtn: { disabled: false, textContent: "Записаться на маникюр" },
+  stepConfirmBackBtn: { disabled: false },
+  successDetails: { innerHTML: "" },
+  serviceSummaryChip: { innerHTML: "" },
+};
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "?reassign_booking_id=42", hash: "" },
+  addEventListener() {},
+  scrollTo() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) { return elementsById[id] || { classList: { add() {}, remove() {}, toggle() {} }, innerHTML: "" }; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+(async () => {
+  const calls = [];
+  app.elements.reassignModeBanner = elementsById.reassignModeBanner;
+  app.elements.serviceSummaryChip = elementsById.serviceSummaryChip;
+  app.elements.datesStrip = { querySelector() { return null; } };
+  app.state.services = [{ id: 1, name: "Маникюр", duration_minutes: 60, price: 2000 }];
+  app.state.activeTab = "book";
+  app.showToast = () => {};
+  app.setStep = (s) => { app.state.client.currentStep = s; };
+  app.apiRequest = async (url, opts) => {
+    calls.push({ url, method: opts?.method || "GET" });
+    if (url === "/api/bookings") {
+      return [{
+        id: 42,
+        status: "awaiting_client_choice",
+        service_id: 1,
+        master_id: 1,
+        date: "2026-12-15",
+        start_time: "12:00",
+        comment: "Френч",
+      }];
+    }
+    return { booking_id: 42, status: "pending", master: { id: 2, full_name: "Мария" } };
+  };
+
+  const parsedId = app.getInitialReassignBookingId();
+  await app.initReassignBookingMode(parsedId);
+  const stepAfterInit = app.state.client.currentStep;
+  const btnTextBeforeSubmit = (() => {
+    app.state.client.selectedMaster = { id: 2, full_name: "Мария" };
+    app.state.client.selectedDate = "2026-12-15";
+    app.state.client.selectedSlot = { startTime: "12:00", endTime: "13:00" };
+    document.getElementById("receiptService").textContent = "";
+    app.renderReceipt();
+    return elementsById.submitBtn.textContent;
+  })();
+
+  await app.submitBooking();
+  console.log(JSON.stringify({
+    parsedId,
+    stepAfterInit,
+    btnTextBeforeSubmit,
+    calls,
+    remainingReassignId: app.state.client.reassignBookingId,
+  }));
+})();
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("client_booking.js",))
+    assert payload["parsedId"] == 42
+    assert payload["stepAfterInit"] == 2
+    assert payload["btnTextBeforeSubmit"] == "Обновить заявку"
+    assert payload["calls"] == [
+        {"url": "/api/bookings", "method": "GET"},
+        {"url": "/api/bookings/42/reassign", "method": "POST"},
+    ]
+    assert payload["remainingReassignId"] is None
+

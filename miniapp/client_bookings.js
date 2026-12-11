@@ -8,6 +8,7 @@
 
       try {
         const bookings = await this.apiRequest("/api/bookings");
+        this.state.myBookings = Array.isArray(bookings) ? bookings : [];
         if (bookings.length === 0) {
           this.elements.myBookingsList.innerHTML = `
             <div class="slots-empty">
@@ -31,6 +32,7 @@
             const parts = b.date.split("-");
             const dFormatted = `${parts[2]}.${parts[1]}.${parts[0]}`;
             const isCancelable = ["pending", "confirmed", "awaiting_client_choice"].includes(b.status);
+            const canReassign = b.status === "awaiting_client_choice";
 
             return `
             <div class="booking-card">
@@ -45,11 +47,18 @@
               </div>
               <div class="booking-card-footer">
                 <span class="booking-card-price">${b.service_price.toLocaleString("ru-RU")} ₽</span>
-                ${
-                  isCancelable
-                    ? `<button class="btn-danger" onclick="app.cancelBooking(${b.id}, this)">Отменить</button>`
-                    : ""
-                }
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                  ${
+                    canReassign
+                      ? `<button class="btn-primary" onclick="app.startReassignBookingById(${b.id})">Выбрать мастера</button>`
+                      : ""
+                  }
+                  ${
+                    isCancelable
+                      ? `<button class="btn-danger" onclick="app.cancelBooking(${b.id}, this)">Отменить</button>`
+                      : ""
+                  }
+                </div>
               </div>
             </div>`;
           })
@@ -57,6 +66,17 @@
       } catch (err) {
         this.elements.myBookingsList.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${escapeHtml(err.message)}</div>`;
       }
+    },
+
+    startReassignBookingById(bookingId) {
+      const target = Array.isArray(this.state.myBookings)
+        ? this.state.myBookings.find((b) => b.id === bookingId && b.status === "awaiting_client_choice")
+        : null;
+      if (!target) {
+        this.showToast("Заявка больше не ожидает выбора мастера");
+        return;
+      }
+      this.startReassignBooking?.(target);
     },
 
     async cancelBooking(bookingId, btnEl = null) {

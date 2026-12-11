@@ -194,3 +194,99 @@ async def test_existing_booking_duration_stays_frozen_after_service_duration_cha
     assert "(60 мин)" in admin_booking_card(loaded)
     assert "(60 мин)" in master_order_broadcast_card(loaded)
     assert "(60 мин)" in master_claim_summary(loaded)
+
+
+@pytest.mark.asyncio
+async def test_client_reassign_booking_api_endpoint(client: AsyncClient, db_session):
+    from sqlalchemy import select
+
+    from core.booking_assignment_service import decline_booking_by_master
+    from core.models import Master
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = (date.today() + timedelta(days=6)).strftime("%Y-%m-%d")
+    res_book = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": masters[0].id,
+            "service_id": 1,
+            "date": target_date,
+            "start_time": "12:00",
+            "client_name": "Алина",
+            "client_phone": "+79995551122",
+        },
+        headers={"X-Dev-User-Id": "999000501"},
+    )
+    assert res_book.status_code == 200
+    booking_id = res_book.json()["booking_id"]
+
+    dec = await decline_booking_by_master(db_session, booking_id, 301, enqueue_outbox=False)
+    assert dec.ok is True
+
+    # Declined master on same slot -> 409
+    bad_same = await client.post(
+        f"/api/bookings/{booking_id}/reassign",
+        json={
+            "master_id": masters[0].id,
+            "service_id": 1,
+            "date": target_date,
+            "start_time": "12:00",
+            "client_name": "Алина",
+            "client_phone": "+79995551122",
+        },
+        headers={"X-Dev-User-Id": "999000501"},
+    )
+    assert bad_same.status_code == 409
+
+    # Foreign user -> 403
+    foreign = await client.post(
+        f"/api/bookings/{booking_id}/reassign",
+        json={
+            "master_id": masters[1].id,
+            "service_id": 1,
+            "date": target_date,
+            "start_time": "12:00",
+            "client_name": "Алина",
+            "client_phone": "+79995551122",
+        },
+        headers={"X-Dev-User-Id": "999000999"},
+    )
+    assert foreign.status_code == 403
+
+    # Another master on same slot -> 200, updates same booking
+    ok_res = await client.post(
+        f"/api/bookings/{booking_id}/reassign",
+        json={
+            "master_id": masters[1].id,
+            "service_id": 1,
+            "date": target_date,
+            "start_time": "12:00",
+            "client_name": "Алина",
+            "client_phone": "+79995551122",
+        },
+        headers={"X-Dev-User-Id": "999000501"},
+    )
+    assert ok_res.status_code == 200
+    body = ok_res.json()
+    assert body["booking_id"] == booking_id
+    assert body["status"] == "pending"
+    assert body["master"]["id"] == masters[1].id
+
+    # Reassigning again when status is no longer awaiting_client_choice -> 400
+    repeat = await client.post(
+        f"/api/bookings/{booking_id}/reassign",
+        json={
+            "master_id": masters[1].id,
+            "service_id": 1,
+            "date": target_date,
+            "start_time": "13:00",
+            "client_name": "Алина",
+            "client_phone": "+79995551122",
+        },
+        headers={"X-Dev-User-Id": "999000501"},
+    )
+    assert repeat.status_code == 400

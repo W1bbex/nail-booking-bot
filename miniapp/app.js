@@ -98,6 +98,8 @@ const app = {
       selectedMaster: null,
       selectedDate: null,
       selectedSlot: null,
+      reassignBookingId: null,
+      reassignBooking: null,
     },
 
     // Isolated admin panel state
@@ -138,6 +140,7 @@ const app = {
     datesStrip: document.getElementById("datesStrip"),
     slotsContainer: document.getElementById("slotsContainer"),
     serviceSummaryChip: document.getElementById("serviceSummaryChip"),
+    reassignModeBanner: document.getElementById("reassignModeBanner"),
     myBookingsList: document.getElementById("myBookingsList"),
     adminBookingsList: document.getElementById("adminBookingsList"),
     adminBlocksList: document.getElementById("adminBlocksList"),
@@ -169,6 +172,23 @@ const app = {
     return "book";
   },
 
+  getInitialReassignBookingId() {
+    const parsePositiveInt = (raw) => {
+      if (!raw || !/^\d+$/.test(String(raw))) return null;
+      const num = parseInt(String(raw), 10);
+      return Number.isInteger(num) && num > 0 ? num : null;
+    };
+    const searchParams = new URLSearchParams(window.location?.search || "");
+    const direct = parsePositiveInt(searchParams.get("reassign_booking_id"));
+    if (direct !== null) return direct;
+    if (window.location?.hash) {
+      const hashStr = window.location.hash.replace(/^#/, "");
+      const hashParams = new URLSearchParams(hashStr);
+      return parsePositiveInt(hashParams.get("reassign_booking_id"));
+    }
+    return null;
+  },
+
   async init() {
     this.initTheme();
     this.initPhoneMask();
@@ -183,13 +203,17 @@ const app = {
       this.initDateStrip();
 
       // Show initial tab based on parameters or permissions
-      const initialTab = this.getInitialTab();
+      const reassignBookingId = this.getInitialReassignBookingId();
+      const initialTab = reassignBookingId ? "book" : this.getInitialTab();
       if (initialTab === "admin" && (this.state.isAdmin || this.state.currentUser?.is_admin)) {
         await this.showTab("admin");
       } else if (initialTab === "my_bookings" || initialTab === "about") {
         await this.showTab(initialTab);
       } else {
         await this.showTab("book");
+      }
+      if (reassignBookingId) {
+        await this.initReassignBookingMode?.(reassignBookingId);
       }
 
       // Telegram BackButton integration

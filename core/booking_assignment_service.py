@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Optional, Tuple
 
 from sqlalchemy import select
@@ -11,10 +11,16 @@ from core.booking_service import (
     BookingMutationResult,
     MasterActionResult,
     _add_outbox_event,
+    _ensure_client_has_no_overlap,
+    _ensure_master_interval_free,
     _format_utc_iso,
+    _get_or_update_client_user,
     _is_active_slot_integrity_error,
+    _is_client_overlap_integrity_error,
     _next_confirmed_at,
     _parse_declined_master_ids,
+    _resolve_booking_master,
+    _validate_booking_time_window,
     calculate_assignment_deadline,
 )
 from core.config import get_salon_now, settings
@@ -26,8 +32,12 @@ from core.models import (
     Booking,
     Master,
     NotificationOutbox,
+    Service,
+    to_money,
 )
 from core.schedule_service import get_free_active_masters
+from core.security import normalize_phone
+from core.slot_service import add_minutes
 
 logger = setup_logger("booking_assignment_service")
 
@@ -608,4 +618,170 @@ async def admin_reassign_booking(
         return BookingMutationResult(
             booking=booking,
             outbox_id=outbox_entry.id if outbox_entry is not None else None,
+        )
+
+
+async def client_reassign_booking(
+    session: AsyncSession,
+    booking_id: int,
+    client_telegram_id: int,
+    *,
+    master_id: int,
+    service_id: int,
+    booking_date: date,
+    start_time: time,
+    client_name: str,
+    client_phone: str,
+    comment: Optional[str] = None,
+    enqueue_outbox: bool = True,
+) -> BookingMutationResult:
+    """Atomically replace a booking in awaiting_client_choice with a new master/time selection."""
+    async with booking_lock:
+        booking = (
+            await session.execute(
+                select(Booking)
+                .options(
+                    selectinload(Booking.client_user),
+                    selectinload(Booking.master),
+                    selectinload(Booking.service),
+                )
+                .where(Booking.id == booking_id)
+            )
+        ).scalar_one_or_none()
+        if not booking:
+            raise EntityNotFoundError("Запись не найдена")
+
+        if not booking.client_user or booking.client_user.telegram_id != client_telegram_id:
+            raise DomainPermissionError("Вы можете изменить только свою собственную запись")
+
+        if booking.status != "awaiting_client_choice":
+            raise ValueError("Запись больше не ожидает выбора другого мастера")
+
+        now_salon = get_salon_now()
+        if booking.client_reassign_deadline is not None and booking.client_reassign_deadline <= now_salon:
+            raise ValueError("Время на выбор другого мастера истекло")
+
+        service = (
+            await session.execute(
+                select(Service).where(
+                    Service.id == service_id,
+                    Service.is_active.is_(True),
+                    Service.archived_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if not service:
+            raise EntityNotFoundError("Услуга не найдена или не активна")
+
+        end_time = add_minutes(start_time, service.duration_minutes)
+        _validate_booking_time_window(
+            booking_date, start_time, end_time, ignore_lead_time=False
+        )
+
+        same_slot = booking.booking_date == booking_date and booking.start_time == start_time
+        declined_ids = _parse_declined_master_ids(booking.declined_master_ids) if same_slot else []
+        if master_id and master_id in declined_ids:
+            raise BookingConflictError(
+                "Этот мастер уже отказался от заявки на выбранное время. Выберите другого мастера или другое время."
+            )
+
+        await _ensure_client_has_no_overlap(
+            session,
+            client_telegram_id,
+            booking_date,
+            start_time,
+            end_time,
+            exclude_booking_id=booking.id,
+        )
+        master, is_any_master = await _resolve_booking_master(
+            session,
+            master_id,
+            service_id,
+            booking_date,
+            start_time,
+            ignore_lead_time=False,
+            exclude_master_ids=declined_ids,
+        )
+        await _ensure_master_interval_free(
+            session,
+            master,
+            booking_date,
+            start_time,
+            end_time,
+            exclude_booking_id=booking.id,
+        )
+
+        clean_name = client_name.strip() or "Гость"
+        raw_phone = client_phone.strip()
+        clean_phone = normalize_phone(raw_phone) or raw_phone
+        clean_comment = comment.strip() if isinstance(comment, str) else None
+        user = await _get_or_update_client_user(
+            session, booking.client_user, client_telegram_id, clean_name, clean_phone
+        )
+
+        booking.client_user_id = user.id
+        booking.service_id = service.id
+        booking.service = service
+        booking.master_id = master.id
+        booking.master = master
+        booking.is_any_master = is_any_master
+        booking.booking_date = booking_date
+        booking.start_time = start_time
+        booking.end_time = end_time
+        booking.price = to_money(service.price)
+        booking.status = "pending"
+        booking.confirmed_at = None
+        booking.client_reassign_deadline = None
+        booking.assignment_deadline = (
+            calculate_assignment_deadline(booking_date, start_time) if is_any_master else None
+        )
+        booking.declined_master_ids = (
+            ",".join(str(x) for x in declined_ids) if declined_ids else None
+        ) if same_slot else None
+        booking.client_name = clean_name
+        booking.client_phone = clean_phone
+        booking.comment = clean_comment or None
+
+        outbox_entry: Optional[NotificationOutbox] = None
+        try:
+            if enqueue_outbox:
+                outbox_payload: dict[str, object] = {
+                    "client_telegram_id": client_telegram_id,
+                    "sync_cards": True,
+                    "dedup_sent": True,
+                }
+                if declined_ids:
+                    outbox_payload["exclude_ids"] = declined_ids
+                outbox_entry = _add_outbox_event(
+                    session,
+                    "booking_created",
+                    booking.id,
+                    outbox_payload,
+                )
+            await session.commit()
+        except IntegrityError as e:
+            await session.rollback()
+            if _is_client_overlap_integrity_error(e):
+                raise BookingConflictError(
+                    f"У вас уже есть активная запись на {start_time.strftime('%H:%M')} — "
+                    f"{end_time.strftime('%H:%M')}"
+                ) from e
+            if _is_active_slot_integrity_error(e):
+                raise BookingConflictError(
+                    f"Выбранное время ({start_time.strftime('%H:%M')} — {end_time.strftime('%H:%M')}) "
+                    "уже занято у выбранного мастера"
+                ) from e
+            logger.error(
+                f"Неожиданная ошибка целостности базы данных при переоформлении записи #{booking_id}: {e}"
+            )
+            raise
+        await session.refresh(booking)
+        logger.info(
+            f"Booking #{booking.id} updated by client {client_telegram_id}: "
+            f"master={master.full_name}, slot={booking_date.isoformat()} {start_time.strftime('%H:%M')}"
+        )
+        return BookingMutationResult(
+            booking=booking,
+            outbox_id=outbox_entry.id if outbox_entry is not None else None,
+            changed=True,
         )

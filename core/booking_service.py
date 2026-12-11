@@ -2,7 +2,7 @@ import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import desc, select
 from sqlalchemy.exc import IntegrityError
@@ -328,22 +328,25 @@ async def _ensure_client_has_no_overlap(
     booking_date: date,
     start_time: time,
     end_time: time,
+    *,
+    exclude_booking_id: Optional[int] = None,
 ) -> Optional[User]:
     user = (
         await session.execute(select(User).where(User.telegram_id == client_telegram_id))
     ).scalar_one_or_none()
     if user is None:
         return None
+    conditions = [
+        Booking.client_user_id == user.id,
+        Booking.booking_date == booking_date,
+        Booking.status.in_(ACTIVE_BOOKING_STATUSES),
+        Booking.start_time < end_time,
+        Booking.end_time > start_time,
+    ]
+    if exclude_booking_id is not None:
+        conditions.append(Booking.id != exclude_booking_id)
     client_overlap = (
-        await session.execute(
-            select(Booking).where(
-                Booking.client_user_id == user.id,
-                Booking.booking_date == booking_date,
-                Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-                Booking.start_time < end_time,
-                Booking.end_time > start_time,
-            )
-        )
+        await session.execute(select(Booking).where(*conditions))
     ).scalars().first()
     if client_overlap is not None:
         raise BookingConflictError(
@@ -361,13 +364,17 @@ async def _resolve_booking_master(
     start_time: time,
     *,
     ignore_lead_time: bool,
+    exclude_master_ids: Optional[Sequence[int]] = None,
 ) -> Tuple[Master, bool]:
     is_any_master = not master_id
+    excluded_set = set(exclude_master_ids or ())
     if not master_id:
         all_masters = await get_masters_sorted_by_daily_load(session, booking_date)
         st_str = start_time.strftime("%H:%M")
         now_override = get_salon_now()
         for cand in all_masters:
+            if cand.id in excluded_set:
+                continue
             cand_slots = await get_available_slots(
                 session=session,
                 master_id=cand.id,
@@ -400,17 +407,20 @@ async def _ensure_master_interval_free(
     booking_date: date,
     start_time: time,
     end_time: time,
+    *,
+    exclude_booking_id: Optional[int] = None,
 ) -> None:
+    conditions = [
+        Booking.master_id == master.id,
+        Booking.booking_date == booking_date,
+        Booking.status.in_(ACTIVE_BOOKING_STATUSES),
+        Booking.start_time < end_time,
+        Booking.end_time > start_time,
+    ]
+    if exclude_booking_id is not None:
+        conditions.append(Booking.id != exclude_booking_id)
     existing_conflict = (
-        await session.execute(
-            select(Booking).where(
-                Booking.master_id == master.id,
-                Booking.booking_date == booking_date,
-                Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-                Booking.start_time < end_time,
-                Booking.end_time > start_time,
-            )
-        )
+        await session.execute(select(Booking).where(*conditions))
     ).scalars().first()
     if existing_conflict is not None:
         raise BookingConflictError(

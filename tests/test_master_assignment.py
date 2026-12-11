@@ -853,6 +853,7 @@ async def test_expired_booking_rollback_does_not_cause_missing_greenlet_on_notif
 
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
     monkeypatch.setattr(settings, "salon", {**settings.salon, "auto_assign_on_timeout": True})
+
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
     masters[0].telegram_id = 301
     masters[1].telegram_id = 302
@@ -1170,3 +1171,100 @@ async def test_master_cannot_decline_ended_confirmed_or_overdue_pending_booking(
     assert not b_pending.declined_master_ids
     outbox_rows = list((await db_session.execute(select(NotificationOutbox))).scalars().all())
     assert outbox_rows == []
+
+
+@pytest.mark.asyncio
+async def test_client_reassign_booking_updates_in_place_and_validates_constraints(
+    db_session: AsyncSession, monkeypatch
+):
+    from core.booking_assignment_service import client_reassign_booking
+    from core.exceptions import BookingConflictError, DomainPermissionError
+    from core.models import Booking
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    created = await create_booking(
+        session=db_session,
+        client_telegram_id=999000401,
+        client_name="Мария",
+        client_phone="+79990004401",
+        master_id=masters[0].id,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(14, 0),
+        comment="Френч",
+    )
+    booking_id = created.booking.id
+    declined = await decline_booking_by_master(db_session, booking_id, 301)
+    assert declined.ok is True and declined.booking is not None
+    assert declined.booking.status == "awaiting_client_choice"
+
+    with pytest.raises(DomainPermissionError):
+        await client_reassign_booking(
+            db_session,
+            booking_id,
+            client_telegram_id=999000999,
+            master_id=masters[1].id,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(14, 0),
+            client_name="Чужой",
+            client_phone="+79990009999",
+        )
+
+    with pytest.raises(BookingConflictError, match="отказался"):
+        await client_reassign_booking(
+            db_session,
+            booking_id,
+            client_telegram_id=999000401,
+            master_id=masters[0].id,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(14, 0),
+            client_name="Мария",
+            client_phone="+79990004401",
+        )
+
+    # Choosing another master at the SAME slot updates the same booking row in-place
+    reassigned = await client_reassign_booking(
+        db_session,
+        booking_id,
+        client_telegram_id=999000401,
+        master_id=masters[1].id,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(14, 0),
+        client_name="Мария",
+        client_phone="+79990004401",
+        comment="Другой мастер",
+    )
+    assert reassigned.booking.id == booking_id
+    assert reassigned.booking.status == "pending"
+    assert reassigned.booking.master_id == masters[1].id
+    assert reassigned.booking.client_reassign_deadline is None
+    assert reassigned.outbox_id is not None
+
+    all_client_bookings = list((await db_session.execute(select(Booking))).scalars().all())
+    assert len(all_client_bookings) == 1
+
+    # Expired client_reassign_deadline blocks reassign
+    b = reassigned.booking
+    b.status = "awaiting_client_choice"
+    b.client_reassign_deadline = get_salon_now() - timedelta(minutes=1)
+    await db_session.commit()
+    with pytest.raises(ValueError, match="истекло"):
+        await client_reassign_booking(
+            db_session,
+            booking_id,
+            client_telegram_id=999000401,
+            master_id=masters[1].id,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(16, 0),
+            client_name="Мария",
+            client_phone="+79990004401",
+        )

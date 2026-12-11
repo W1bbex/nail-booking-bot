@@ -416,7 +416,7 @@ def master_assigned_keyboard(booking_id: int) -> InlineKeyboardMarkup:
 
 def client_reassign_choice_keyboard(booking_id: int, webapp_url: Optional[str] = None) -> InlineKeyboardMarkup:
     url = webapp_url or settings.public_url
-    miniapp_url = f"{url.rstrip('/')}/miniapp/"
+    miniapp_url = f"{url.rstrip('/')}/miniapp/?reassign_booking_id={booking_id}"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [

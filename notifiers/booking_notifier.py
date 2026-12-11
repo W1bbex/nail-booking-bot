@@ -187,6 +187,8 @@ async def notify_booking_created(
     booking: Booking,
     *,
     client_telegram_id: Optional[int] = None,
+    sync_cards: bool = False,
+    exclude_ids: Optional[List[int]] = None,
     dedup_sent: bool = False,
     outbox_id: Optional[int] = None,
     skip_keys: Optional[Set[Any]] = None,
@@ -196,6 +198,8 @@ async def notify_booking_created(
     """Notify admins, target/free masters, and client about a newly created booking."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
+        if sync_cards:
+            await ctx.sync_cards()
         client_user_loaded = (
             "client_user" not in sa_inspect(booking).unloaded and booking.client_user is not None
         )
@@ -215,7 +219,7 @@ async def notify_booking_created(
             dedup_sent=dedup_sent,
         )
         if booking.is_any_master:
-            await ctx.broadcast_masters(dedup_sent=dedup_sent)
+            await ctx.broadcast_masters(exclude_ids=exclude_ids, dedup_sent=dedup_sent)
         else:
             await ctx.notify_master(is_auto=False, dedup_sent=dedup_sent)
         await ctx.notify_client(
