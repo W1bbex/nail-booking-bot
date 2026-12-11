@@ -5,6 +5,7 @@ from aiogram import F, Router
 from aiogram.types import CallbackQuery
 
 from core import booking_assignment_service
+from core.booking_assignment_service import get_master_decline_block_reason, is_booking_declinable_now
 from core.booking_service import get_booking_with_relations
 from core.database import get_session
 from core.logger import setup_logger
@@ -108,13 +109,14 @@ async def cb_master_decline_prompt(call: CallbackQuery) -> None:
         await call.answer("Вы не являетесь назначенным мастером этой записи", show_alert=True)
         return
     assert booking is not None
-    if booking.status not in ("pending", "confirmed"):
+    block_reason = get_master_decline_block_reason(booking)
+    if block_reason is not None:
         await safe_edit_text(
             call.message,
-            f"<b>Заявка #{booking_id} больше не активна.</b>",
+            f"<b>Заявка #{booking_id}</b>\n\n{html.escape(block_reason)}",
             reply_markup=back_to_menu_keyboard(),
         )
-        await call.answer()
+        await call.answer(block_reason[:195], show_alert=True)
         return
     await safe_edit_text(
         call.message,
@@ -141,11 +143,17 @@ async def cb_master_decline_back(call: CallbackQuery) -> None:
         await call.answer("Вы не являетесь назначенным мастером этой записи", show_alert=True)
         return
     assert booking is not None
-    if booking.status in ("pending", "confirmed"):
+    if is_booking_declinable_now(booking):
         await safe_edit_text(
             call.message,
             master_assigned_card(booking, is_auto=False),
             reply_markup=master_assigned_keyboard(booking.id),
+        )
+    elif booking.status in ("pending", "confirmed"):
+        await safe_edit_text(
+            call.message,
+            master_assigned_card(booking, is_auto=False),
+            reply_markup=None,
         )
     else:
         await safe_edit_text(

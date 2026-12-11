@@ -603,3 +603,60 @@ async def test_master_decline_prompt_and_back_reject_unauthorized_user(db_sessio
         await master_handler.cb_master_decline_back(back_call)
         assert back_call.answer.await_args.kwargs.get("show_alert") is True
         back_call.message.edit_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_master_decline_prompt_and_back_strip_actions_after_visit_ends(
+    db_session, monkeypatch
+):
+    from datetime import datetime
+
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(master_handler, "get_session", session_ctx)
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Прошедший Визит",
+            client_phone="+79991112233",
+            master_id=masters[0].id,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(14, 0),
+            auto_confirm=True,
+            outbox_event_type=None,
+        )
+    ).booking
+
+    after_end = datetime.combine(booking.booking_date, booking.end_time) + timedelta(minutes=5)
+    monkeypatch.setattr("core.booking_assignment_service.get_salon_now", lambda: after_end)
+
+    prompt_call = SimpleNamespace(
+        data=f"master_decline:{booking.id}",
+        from_user=SimpleNamespace(id=301),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock(), chat=SimpleNamespace(id=301, type="private")),
+    )
+    await master_handler.cb_master_decline_prompt(prompt_call)
+    assert prompt_call.answer.await_args.kwargs.get("show_alert") is True
+    assert "окончания" in prompt_call.answer.await_args.args[0]
+    prompt_call.message.edit_text.assert_awaited_once()
+    assert "confirm" not in str(prompt_call.message.edit_text.await_args.kwargs.get("reply_markup"))
+
+    back_call = SimpleNamespace(
+        data=f"master_decline:{booking.id}:back",
+        from_user=SimpleNamespace(id=301),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock(), chat=SimpleNamespace(id=301, type="private")),
+    )
+    await master_handler.cb_master_decline_back(back_call)
+    back_call.message.edit_text.assert_awaited_once()
+    assert back_call.message.edit_text.await_args.kwargs.get("reply_markup") is None

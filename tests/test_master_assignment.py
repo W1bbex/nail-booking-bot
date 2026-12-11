@@ -1108,3 +1108,65 @@ async def test_admin_reassign_rejects_overdue_pending_and_ended_confirmed(
     reassigned = await admin_reassign_booking(db_session, b_ongoing.id, new_master_id=2, admin_telegram_id=9001)
     assert reassigned.booking.master_id == 2
     assert reassigned.booking.status == "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_master_cannot_decline_ended_confirmed_or_overdue_pending_booking(
+    db_session: AsyncSession, monkeypatch
+):
+    from core.models import NotificationOutbox
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    future_date = get_salon_now().date() + timedelta(days=4)
+    b_confirmed = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000301,
+            client_name="Клиент Ended",
+            client_phone="+79990003301",
+            master_id=masters[0].id,
+            service_id=1,
+            booking_date=future_date,
+            start_time=time(12, 0),
+            auto_confirm=True,
+            outbox_event_type=None,
+        )
+    ).booking
+    b_pending = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000302,
+            client_name="Клиент Pending Overdue",
+            client_phone="+79990003302",
+            master_id=masters[0].id,
+            service_id=1,
+            booking_date=future_date,
+            start_time=time(15, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+
+    after_ended_now = datetime.combine(b_confirmed.booking_date, b_confirmed.end_time)
+    monkeypatch.setattr("core.booking_assignment_service.get_salon_now", lambda: after_ended_now)
+    res_ended = await decline_booking_by_master(db_session, b_confirmed.id, 301)
+    assert res_ended.ok is False and res_ended.stale_card is True
+    assert "окончания" in res_ended.message
+
+    after_pending_start = datetime.combine(b_pending.booking_date, b_pending.start_time)
+    monkeypatch.setattr("core.booking_assignment_service.get_salon_now", lambda: after_pending_start)
+    res_pending = await decline_booking_by_master(db_session, b_pending.id, 301)
+    assert res_pending.ok is False and res_pending.stale_card is True
+    assert "начала" in res_pending.message
+
+    await db_session.refresh(b_confirmed)
+    await db_session.refresh(b_pending)
+    assert b_confirmed.status == "confirmed"
+    assert b_confirmed.confirmed_at is not None
+    assert b_pending.status == "pending"
+    assert not b_confirmed.declined_master_ids
+    assert not b_pending.declined_master_ids
+    outbox_rows = list((await db_session.execute(select(NotificationOutbox))).scalars().all())
+    assert outbox_rows == []

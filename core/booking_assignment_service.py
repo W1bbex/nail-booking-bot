@@ -32,6 +32,32 @@ from core.schedule_service import get_free_active_masters
 logger = setup_logger("booking_assignment_service")
 
 
+def get_master_decline_block_reason(
+    booking: Booking,
+    *,
+    now_salon: Optional[datetime] = None,
+) -> Optional[str]:
+    """Return a Russian reason when a master can no longer decline a booking, else None."""
+    if booking.status not in ("pending", "confirmed"):
+        return f"Нельзя отклонить заказ в статусе '{booking.status}'"
+    current = now_salon or get_salon_now()
+    if booking.status == "pending":
+        if datetime.combine(booking.booking_date, booking.start_time) <= current:
+            return "Нельзя отклонить просроченную заявку после времени её начала"
+    elif datetime.combine(booking.booking_date, booking.end_time) <= current:
+        return "Нельзя отказаться от визита после времени его окончания"
+    return None
+
+
+def is_booking_declinable_now(
+    booking: Booking,
+    *,
+    now_salon: Optional[datetime] = None,
+) -> bool:
+    """Return True when the booking may still be declined by a master."""
+    return get_master_decline_block_reason(booking, now_salon=now_salon) is None
+
+
 async def _find_master_slot_conflict(
     session: AsyncSession,
     master_id: int,
@@ -355,10 +381,11 @@ async def decline_booking_by_master(
         if not booking:
             return MasterActionResult(ok=False, message="Запись не найдена", stale_card=True)
 
-        if booking.status not in ("pending", "confirmed"):
+        block_reason = get_master_decline_block_reason(booking)
+        if block_reason is not None:
             return MasterActionResult(
                 ok=False,
-                message=f"Нельзя отклонить заказ в статусе '{booking.status}'",
+                message=block_reason,
                 booking=booking,
                 stale_card=True,
             )

@@ -8,6 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from core.booking_assignment_service import is_booking_declinable_now
 from core.config import settings
 from core.logger import setup_logger
 from core.models import Booking, BookingMessage, Master
@@ -511,7 +512,7 @@ async def sync_booking_messages(
                     )
             elif tm.kind == "master_card":
                 is_assigned = booking.master is not None and booking.master.telegram_id == tm.chat_id
-                is_actionable = booking.status in ("pending", "confirmed")
+                is_actionable = is_booking_declinable_now(booking)
                 card_kb: Optional[InlineKeyboardMarkup] = (
                     master_assigned_keyboard(booking.id) if is_assigned and is_actionable else None
                 )
@@ -537,17 +538,20 @@ async def sync_booking_messages(
                     claim_summary=claim_summary,
                 )
                 text = clamp_telegram_html(text)
+                claim_kb: Optional[InlineKeyboardMarkup] = None
                 if kb_kind == "assigned":
-                    kb = master_assigned_keyboard(booking.id)
+                    claim_kb = (
+                        master_assigned_keyboard(booking.id)
+                        if is_booking_declinable_now(booking)
+                        else None
+                    )
                 elif kb_kind == "claim":
-                    kb = master_claim_keyboard(booking.id)
-                else:
-                    kb = None
+                    claim_kb = master_claim_keyboard(booking.id)
                 await bot.edit_message_text(
                     chat_id=tm.chat_id,
                     message_id=tm.message_id,
                     text=text,
-                    reply_markup=kb,
+                    reply_markup=claim_kb,
                     parse_mode="HTML",
                 )
             if handled_keys is not None:
