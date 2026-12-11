@@ -3,6 +3,7 @@ from typing import Any, List, Optional
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from core.config import settings
+from ui.formatters import format_money
 from ui.icons import ICONS
 
 
@@ -514,7 +515,7 @@ def admin_services_keyboard(
         status_icon = "✓" if s.is_active else "✗"
         rows.append([
             InlineKeyboardButton(
-                text=f"{status_icon} {s.name} — {int(s.price)} ₽",
+                text=f"{status_icon} {s.name} — {format_money(s.price)}",
                 callback_data=f"admin_srv:{s.id}",
                 style="primary",
             )

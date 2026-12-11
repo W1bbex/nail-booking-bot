@@ -1,7 +1,7 @@
 import html
 import re
 from datetime import date, time
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Optional
 
 from ui.icons import STATUS_BADGES
@@ -44,7 +44,17 @@ def escape(text: Optional[str]) -> str:
 
 
 def format_money(amount: float | Decimal | int) -> str:
-    return f"{int(amount):,} ₽".replace(",", " ")
+    try:
+        dec = Decimal(str(amount))
+        if not dec.is_finite():
+            return "0 ₽"
+        dec = dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError):
+        return "0 ₽"
+    if dec == dec.to_integral_value():
+        return f"{int(dec):,} ₽".replace(",", " ")
+    whole, frac = f"{dec:,.2f}".split(".")
+    return f"{whole.replace(',', ' ')},{frac} ₽"
 
 
 def format_time(t: time) -> str:

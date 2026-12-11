@@ -799,6 +799,7 @@ def test_admin_keyboards_paginate_beyond_page_size():
     assert "admin_unblock:25" in blk_callbacks_p1
     assert "admin:unblock_list:0" in blk_callbacks_p1
 
+
 def test_master_assigned_card_reflects_actual_pending_vs_confirmed_status():
     from datetime import date
     from types import SimpleNamespace
@@ -828,4 +829,24 @@ def test_master_assigned_card_reflects_actual_pending_vs_confirmed_status():
 
     auto_card = master_assigned_card(_make_booking("confirmed"), is_auto=True)
     assert "ВАМ АВТОМАТИЧЕСКИ НАЗНАЧЕН ЗАКАЗ" in auto_card
+
+
+def test_format_money_preserves_kopeks_and_keeps_whole_rubles_clean():
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from ui.formatters import format_money
+    from ui.keyboards import admin_services_keyboard
+
+    assert format_money(1500) == "1 500 ₽"
+    assert format_money(Decimal("2400.00")) == "2 400 ₽"
+    assert format_money(Decimal("1500.50")) == "1 500,50 ₽"
+    assert format_money(99.9) == "99,90 ₽"
+    assert format_money(0) == "0 ₽"
+    assert format_money(float("nan")) == "0 ₽"
+
+    kb = admin_services_keyboard(
+        [SimpleNamespace(id=1, name="Покрытие", price=Decimal("1500.50"), is_active=True)]
+    )
+    assert "1 500,50 ₽" in kb.inline_keyboard[0][0].text
 
