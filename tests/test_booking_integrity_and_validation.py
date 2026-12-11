@@ -825,3 +825,12 @@ def test_to_money_rejects_huge_finite_float_with_value_error():
 
     with pytest.raises(ValueError):
         to_money(1e200)
+
+
+def test_canonical_phone_digits_preserves_international_plus8_prefix():
+    from core.security import canonical_phone_digits, normalize_phone
+
+    assert canonical_phone_digits("+81 3 1234 5678") == "81312345678"
+    assert normalize_phone("+81 3 1234 5678") == "+81312345678"
+    assert canonical_phone_digits("8 (999) 111-22-33") == "79991112233"
+    assert normalize_phone("8 (999) 111-22-33") == "+79991112233"

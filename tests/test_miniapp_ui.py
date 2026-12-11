@@ -1099,3 +1099,54 @@ globalThis.document = {
     assert "Offline" in payload["errorBlocksHtml"]
     assert payload["deleteCalls"] == ["/api/admin/block/8?expected_date=2026-12-11"]
 
+
+def test_miniapp_phone_mask_preserves_plus_and_international_plus8():
+    preamble = """
+const inputListeners = {};
+const elementsById = {
+  clientPhoneInput: {
+    value: "",
+    addEventListener(ev, fn) { inputListeners[ev] = fn; },
+  },
+  manualClientPhone: null,
+};
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "", hash: "" },
+  addEventListener() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) { return elementsById[id] || null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+app.initPhoneMask();
+const onInput = inputListeners["input"];
+
+const evPlus = { inputType: "insertText", target: { value: "+" } };
+onInput(evPlus);
+
+const evJapan = { inputType: "insertFromPaste", target: { value: "+81 3 1234 5678" } };
+onInput(evJapan);
+
+const evRu = { inputType: "insertText", target: { value: "89991112233" } };
+onInput(evRu);
+
+const evDelPlus = { inputType: "deleteContentBackward", target: { value: "+" } };
+onInput(evDelPlus);
+
+console.log(JSON.stringify({
+  plusVal: evPlus.target.value,
+  japanVal: evJapan.target.value,
+  ruVal: evRu.target.value,
+  delPlusVal: evDelPlus.target.value,
+}));
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=())
+    assert payload["plusVal"] == "+"
+    assert payload["japanVal"] == "+81312345678"
+    assert payload["ruVal"] == "+7 (999) 111-22-33"
+    assert payload["delPlusVal"] == ""
+

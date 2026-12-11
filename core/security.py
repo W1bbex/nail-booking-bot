@@ -217,9 +217,10 @@ async def require_admin(user: User = Depends(get_current_user)) -> User:
     return user
 
 def canonical_phone_digits(phone: str) -> str:
-    """Extracts digits and normalizes Russian 11-digit '8...' numbers to '7...'."""
-    digits = "".join(ch for ch in (phone or "") if ch.isdigit())
-    if len(digits) == 11 and digits.startswith("8"):
+    """Extracts digits and normalizes Russian national 11-digit '8...' numbers to '7...'."""
+    raw = (phone or "").strip()
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if not raw.startswith("+") and len(digits) == 11 and digits.startswith("8"):
         return "7" + digits[1:]
     return digits
 

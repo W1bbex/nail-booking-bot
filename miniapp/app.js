@@ -262,18 +262,19 @@ const app = {
       if (!phoneInput) return;
       phoneInput.addEventListener("input", (e) => {
         const raw = e.target.value;
+        const trimmed = raw.trim();
         const isDeleting = e.inputType && e.inputType.startsWith("delete");
         let digits = raw.replace(/\D/g, "");
         if (!digits) {
-          e.target.value = "";
+          e.target.value = !isDeleting && trimmed.startsWith("+") ? "+" : "";
           return;
         }
-        // Preserve non-Russian international numbers when user explicitly enters '+' with another country code
-        if (raw.trim().startsWith("+") && !digits.startsWith("7") && !digits.startsWith("8")) {
+        // Preserve any explicit international number (+1, +44, +81, +86, +380, etc.) except +7
+        if (trimmed.startsWith("+") && !digits.startsWith("7")) {
           e.target.value = "+" + digits.substring(0, 15);
           return;
         }
-        if (digits.startsWith("7") || digits.startsWith("8")) {
+        if (digits.startsWith("7") || (!trimmed.startsWith("+") && digits.startsWith("8"))) {
           digits = digits.substring(1);
         }
         if (isDeleting && digits.length === 0) {
