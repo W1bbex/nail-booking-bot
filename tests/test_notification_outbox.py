@@ -894,3 +894,100 @@ async def test_outbox_preserves_partial_permanent_error_history_across_retries(d
     assert "9001" in entry.last_error
     sent_targets = [c.kwargs.get("chat_id") or c.args[0] for c in retry_bot.send_message.await_args_list]
     assert sent_targets == [9002]
+
+
+@pytest.mark.asyncio
+async def test_booking_confirmed_delivers_missing_master_card_without_duplicate(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    created = await create_booking(
+        db_session,
+        999000101,
+        "Марина",
+        "+79991112233",
+        masters[0].id,
+        1,
+        get_salon_now().date() + timedelta(days=4),
+        time(13, 0),
+    )
+    assert created.outbox_id is not None
+
+    # Admin card sent, master card transiently failed at creation time
+    async def flaky_create_send(*args, **kwargs):
+        cid = kwargs.get("chat_id") if "chat_id" in kwargs else args[0]
+        if cid == 301:
+            raise RuntimeError("502 Bad Gateway")
+        return SimpleNamespace(message_id=700 + int(cid % 100))
+
+    creation_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=flaky_create_send),
+        edit_message_text=AsyncMock(),
+    )
+    await booking_notifier.notify_booking_created(
+        db_session,
+        creation_bot,
+        created.booking,
+        client_telegram_id=999000101,
+        outbox_id=created.outbox_id,
+    )
+    created_row = await db_session.get(NotificationOutbox, created.outbox_id)
+    assert created_row is not None and created_row.status == "pending"
+
+    confirm_res = await confirm_booking(db_session, created.booking.id, 9001)
+    assert confirm_res.outbox_id is not None
+
+    confirm_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=888)),
+        edit_message_text=AsyncMock(),
+    )
+    await notify_booking_confirmed(
+        db_session,
+        confirm_bot,
+        confirm_res.booking,
+        sync_cards=True,
+        outbox_id=confirm_res.outbox_id,
+    )
+
+    sent_chats = [c.kwargs.get("chat_id") or c.args[0] for c in confirm_bot.send_message.await_args_list]
+    assert 301 in sent_chats
+    assert 999000101 in sent_chats
+
+    master_cards = list(
+        (
+            await db_session.execute(
+                select(BookingMessage).where(
+                    BookingMessage.booking_id == created.booking.id,
+                    BookingMessage.chat_id == 301,
+                    BookingMessage.kind == "master_card",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(master_cards) == 1
+
+    # Old pending booking_created is skipped as stale
+    created_row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    await db_session.commit()
+    await process_notification_outbox(db_session, confirm_bot)
+    await db_session.refresh(created_row)
+    assert created_row.status == "skipped"
+
+    # Re-running notify_booking_confirmed syncs existing card without duplicate send_message
+    confirm_bot.send_message.reset_mock()
+    confirm_bot.edit_message_text.reset_mock()
+    await notify_booking_confirmed(
+        db_session,
+        confirm_bot,
+        confirm_res.booking,
+        sync_cards=True,
+        outbox_id=None,
+    )
+    resent_chats = [c.kwargs.get("chat_id") or c.args[0] for c in confirm_bot.send_message.await_args_list]
+    assert 301 not in resent_chats
+    edited_chats = [c.kwargs.get("chat_id") for c in confirm_bot.edit_message_text.await_args_list]
+    assert 301 in edited_chats

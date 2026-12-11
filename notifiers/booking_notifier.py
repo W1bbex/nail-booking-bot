@@ -253,6 +253,12 @@ async def notify_booking_confirmed(
     async def _deliver(ctx: _DeliveryContext) -> None:
         if sync_cards:
             await ctx.sync_cards()
+        if booking.status == "confirmed":
+            await ctx.notify_master(
+                is_auto=False,
+                dedup_sent=True,
+                dedup_kinds=("master_card", "master_claim"),
+            )
         await ctx.notify_client(notification_booking_confirmed(booking))
 
     await _run_outbox_notification(

@@ -1,6 +1,6 @@
 import logging
 import math
-from typing import Any, List, Optional, Set
+from typing import Any, List, Optional, Sequence, Set
 
 from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy import select
@@ -164,14 +164,21 @@ async def record_booking_message(
 async def existing_card_chats(
     session: Optional[AsyncSession],
     booking_id: Optional[int],
-    kind: Optional[str],
+    kind: Optional[str | Sequence[str]],
 ) -> Set[int]:
     if session is None or booking_id is None or not kind:
         return set()
+    if isinstance(kind, str):
+        clause = BookingMessage.kind == kind
+    else:
+        kinds = [k for k in kind if k]
+        if not kinds:
+            return set()
+        clause = BookingMessage.kind.in_(kinds)
     res = await session.execute(
         select(BookingMessage.chat_id).where(
             BookingMessage.booking_id == booking_id,
-            BookingMessage.kind == kind,
+            clause,
         )
     )
     return {int(cid) for cid in res.scalars().all()}
@@ -376,6 +383,7 @@ async def notify_assigned_master(
     is_auto: bool = False,
     record_card: bool = True,
     dedup_sent: bool = False,
+    dedup_kinds: Sequence[str] = ("master_card",),
     skip_keys: Optional[Set[Any]] = None,
     handled_keys: Optional[Set[str]] = None,
     permanent_errors: Optional[List[str]] = None,
@@ -389,7 +397,7 @@ async def notify_assigned_master(
     if is_delivery_handled(effective_skip, delivery_key, booking.master.telegram_id):
         return []
     if dedup_sent:
-        sent_chats = await existing_card_chats(session, booking.id, "master_card")
+        sent_chats = await existing_card_chats(session, booking.id, dedup_kinds)
         if booking.master.telegram_id in sent_chats:
             return []
     try:
