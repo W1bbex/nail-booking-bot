@@ -180,3 +180,53 @@ def test_sqlite_backup_concurrent_calls_do_not_collide(tmp_path: Path):
     assert r2 is not None and r2.exists()
     assert r1 != r2
     assert get_backup_stats(backup_dir)["count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_backup_handles_mkdir_mkstemp_oserror_and_loop_keeps_running(tmp_path: Path, monkeypatch):
+    import asyncio
+    import sqlite3
+
+    import core.backup as backup_mod
+
+    db_file = tmp_path / "studio.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+
+    def failing_mkdir(self, *args, **kwargs):
+        raise PermissionError("Read-only backup mount")
+
+    monkeypatch.setattr(Path, "mkdir", failing_mkdir)
+    assert backup_sqlite_database(db_file, tmp_path / "ro_backups") is None
+
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        backup_mod.tempfile,
+        "mkstemp",
+        lambda **_kwargs: (_ for _ in ()).throw(OSError("No space left")),
+    )
+    assert backup_sqlite_database(db_file, tmp_path / "full_backups") is None
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    calls = 0
+
+    def flaky_backup(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("Transient disk error")
+        loop.call_soon_threadsafe(stop_event.set)
+        return db_file
+
+    monkeypatch.setattr(backup_mod, "backup_sqlite_database", flaky_backup)
+    real_wait_for = asyncio.wait_for
+
+    async def fast_wait_for(aw, timeout=None):
+        return await real_wait_for(aw, timeout=0.01)
+
+    monkeypatch.setattr(backup_mod.asyncio, "wait_for", fast_wait_for)
+    await real_wait_for(backup_mod.database_backup_loop(stop_event, interval_hours=1), timeout=2.0)
+    assert calls >= 2

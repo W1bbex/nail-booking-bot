@@ -60,15 +60,16 @@ def backup_sqlite_database(
         logger.debug(f"Source database does not exist or is empty: {src_file}")
         return None
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    dest_file = dest_dir / f"studio_{timestamp}_{uuid.uuid4().hex[:6]}.db"
-
-    fd, tmp_name = tempfile.mkstemp(dir=dest_dir, prefix=".studio_", suffix=".tmp")
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-
+    tmp_path: Optional[Path] = None
     try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        dest_file = dest_dir / f"studio_{timestamp}_{uuid.uuid4().hex[:6]}.db"
+
+        fd, tmp_name = tempfile.mkstemp(dir=dest_dir, prefix=".studio_", suffix=".tmp")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+
         # sqlite3 native online backup into unique temp file, then atomic replace
         src_conn = sqlite3.connect(f"file:{src_file.resolve().as_posix()}?mode=ro", uri=True, timeout=30.0)
         try:
@@ -89,7 +90,7 @@ def backup_sqlite_database(
         return dest_file
     except Exception as e:
         logger.error(f"Failed to create database backup: {e}", exc_info=True)
-        if tmp_path.exists():
+        if tmp_path is not None and tmp_path.exists():
             try:
                 tmp_path.unlink()
             except OSError:
@@ -145,7 +146,10 @@ async def database_backup_loop(
         pass
 
     if not stop_event.is_set():
-        await asyncio.to_thread(backup_sqlite_database, max_backups=max_backups)
+        try:
+            await asyncio.to_thread(backup_sqlite_database, max_backups=max_backups)
+        except Exception:
+            logger.exception("Unexpected error during initial database backup")
 
     interval_seconds = interval_hours * 3600
     while not stop_event.is_set():
@@ -153,4 +157,7 @@ async def database_backup_loop(
             await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
         except asyncio.TimeoutError:
             if not stop_event.is_set():
-                await asyncio.to_thread(backup_sqlite_database, max_backups=max_backups)
+                try:
+                    await asyncio.to_thread(backup_sqlite_database, max_backups=max_backups)
+                except Exception:
+                    logger.exception("Unexpected error during periodic database backup")
