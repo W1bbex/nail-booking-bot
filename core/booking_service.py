@@ -124,19 +124,19 @@ async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -
     phone_candidates = {p for p in (norm_phone, clean_phone) if p}
     if len(target_digits) == 11 and target_digits.startswith("7"):
         phone_candidates.add("8" + target_digits[1:])
-        phone_candidates.add("+8" + target_digits[1:])
         phone_candidates.add(target_digits)
 
     if phone_candidates:
-        existing_client = (
+        matching_clients = (
             await session.execute(
                 select(User)
                 .where(User.telegram_id < 0, User.phone.in_(phone_candidates))
                 .order_by(User.id.asc())
             )
-        ).scalars().first()
-        if existing_client is not None:
-            return existing_client.telegram_id
+        ).scalars().all()
+        for existing_client in matching_clients:
+            if not target_digits or canonical_phone_digits(existing_client.phone or "") == target_digits:
+                return existing_client.telegram_id
 
     if target_digits:
         users_with_phone = (

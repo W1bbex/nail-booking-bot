@@ -867,3 +867,53 @@ def test_canonical_phone_digits_preserves_international_plus8_prefix():
     assert normalize_phone("+81 3 1234 5678") == "+81312345678"
     assert canonical_phone_digits("8 (999) 111-22-33") == "79991112233"
     assert normalize_phone("8 (999) 111-22-33") == "+79991112233"
+
+
+@pytest.mark.asyncio
+async def test_manual_booking_distinguishes_international_plus8_from_russian_plus7_tail(
+    db_session, monkeypatch
+):
+    from core.booking_service import create_booking, resolve_manual_client_telegram_id
+
+    target_day = date.today() + timedelta(days=5)
+    monkeypatch.setattr(
+        "core.booking_service.get_salon_now",
+        lambda: datetime.combine(date.today(), time(10, 0)),
+    )
+    monkeypatch.setattr(
+        "core.slot_service.get_salon_now",
+        lambda: datetime.combine(date.today(), time(10, 0)),
+    )
+
+    intl_tg_id = await resolve_manual_client_telegram_id(db_session, "+89991112233")
+    await create_booking(
+        session=db_session,
+        client_telegram_id=intl_tg_id,
+        client_name="Иностранный Гость",
+        client_phone="+89991112233",
+        master_id=1,
+        service_id=1,
+        booking_date=target_day,
+        start_time=time(11, 0),
+        ignore_lead_time=True,
+        outbox_event_type=None,
+    )
+
+    ru_tg_id = await resolve_manual_client_telegram_id(db_session, "+79991112233")
+    assert ru_tg_id != intl_tg_id
+
+    ru_booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=ru_tg_id,
+            client_name="Российский Клиент",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_day,
+            start_time=time(13, 0),
+            ignore_lead_time=True,
+            outbox_event_type=None,
+        )
+    ).booking
+    assert ru_booking.client_user_id != 0
