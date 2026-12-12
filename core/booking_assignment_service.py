@@ -259,7 +259,13 @@ async def _decline_broadcast_master(
             session,
             "booking_declined",
             booking.id,
-            {"flow_status": "declined_broadcast", "master_name": master_name, "sync_cards": True},
+            {
+                "flow_status": "declined_broadcast",
+                "master_name": master_name,
+                "booking_date": booking.booking_date.isoformat(),
+                "start_time": booking.start_time.strftime("%H:%M"),
+                "sync_cards": True,
+            },
         )
         if enqueue_outbox
         else None
@@ -313,7 +319,18 @@ async def _decline_assigned_any_master(
             session,
             "booking_declined",
             booking.id,
-            {"flow_status": flow_status, "master_name": master_name, "sync_cards": True},
+            {
+                "flow_status": flow_status,
+                "master_name": master_name,
+                "booking_date": booking.booking_date.isoformat(),
+                "start_time": booking.start_time.strftime("%H:%M"),
+                "assignment_deadline": (
+                    _format_utc_iso(booking.assignment_deadline)
+                    if booking.assignment_deadline is not None
+                    else None
+                ),
+                "sync_cards": True,
+            },
         )
         if enqueue_outbox
         else None
@@ -343,7 +360,15 @@ async def _decline_specific_master(
             session,
             "booking_declined",
             booking.id,
-            {"flow_status": "declined_specific", "master_name": master_name, "sync_cards": True},
+            {
+                "flow_status": "declined_specific",
+                "master_name": master_name,
+                "booking_date": booking.booking_date.isoformat(),
+                "start_time": booking.start_time.strftime("%H:%M"),
+                "declined_master_ids": booking.declined_master_ids or "",
+                "client_reassign_deadline": _format_utc_iso(booking.client_reassign_deadline),
+                "sync_cards": True,
+            },
         )
         if enqueue_outbox
         else None

@@ -991,3 +991,91 @@ async def test_booking_confirmed_delivers_missing_master_card_without_duplicate(
     assert 301 not in resent_chats
     edited_chats = [c.kwargs.get("chat_id") for c in confirm_bot.edit_message_text.await_args_list]
     assert 301 in edited_chats
+
+
+@pytest.mark.asyncio
+async def test_outbox_skips_stale_booking_declined_after_reassign_and_second_decline(
+    db_session, monkeypatch
+):
+    from core.booking_assignment_service import client_reassign_booking, decline_booking_by_master
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[0].full_name = "Алиса"
+    masters[1].telegram_id = 302
+    masters[1].full_name = "Белла"
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    monkeypatch.setattr(
+        "core.booking_service.get_salon_now",
+        lambda: datetime.combine(target_date - timedelta(days=1), time(10, 0)),
+    )
+    monkeypatch.setattr(
+        "core.slot_service.get_salon_now",
+        lambda: datetime.combine(target_date - timedelta(days=1), time(10, 0)),
+    )
+    monkeypatch.setattr(
+        "core.booking_assignment_service.get_salon_now",
+        lambda: datetime.combine(target_date - timedelta(days=1), time(10, 0)),
+    )
+
+    booking = (
+        await create_booking(
+            db_session,
+            999000610,
+            "Вера",
+            "+79996100001",
+            masters[0].id,
+            1,
+            target_date,
+            time(13, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+
+    # Master A declines at 13:00 (queued outbox A stays undelivered/pending)
+    dec_a = await decline_booking_by_master(db_session, booking.id, 301, enqueue_outbox=True)
+    assert dec_a.ok and dec_a.outbox_id is not None
+
+    # Client reassigns to Master B at 16:00, then Master B also declines at 16:00
+    await client_reassign_booking(
+        db_session,
+        booking.id,
+        client_telegram_id=999000610,
+        master_id=masters[1].id,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(16, 0),
+        client_name="Вера",
+        client_phone="+79996100001",
+        enqueue_outbox=False,
+    )
+    monkeypatch.setattr(
+        "core.booking_assignment_service.get_salon_now",
+        lambda: datetime.combine(target_date - timedelta(days=1), time(10, 1)),
+    )
+    dec_b = await decline_booking_by_master(db_session, booking.id, 302, enqueue_outbox=True)
+    assert dec_b.ok and dec_b.outbox_id is not None
+
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=911)),
+        edit_message_text=AsyncMock(),
+    )
+    await process_notification_outbox(db_session, bot, limit=10)
+
+    row_a = await db_session.get(NotificationOutbox, dec_a.outbox_id)
+    row_b = await db_session.get(NotificationOutbox, dec_b.outbox_id)
+    assert row_a is not None and row_a.status == "skipped"
+    assert row_b is not None and row_b.status == "sent"
+
+    client_texts = [
+        (c.kwargs.get("text") or c.args[1])
+        for c in bot.send_message.await_args_list
+        if (c.kwargs.get("chat_id") or c.args[0]) == 999000610
+    ]
+    assert len(client_texts) == 1
+    assert "Белла" in client_texts[0]
+    assert "16:00" in client_texts[0]
+    assert "Алиса" not in client_texts[0]

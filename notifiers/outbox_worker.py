@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from typing import Any, Dict, Optional, Set
 
 from sqlalchemy import select
@@ -57,6 +57,11 @@ def _is_outbox_event_stale(
     *,
     booking_master_id: Optional[int] = None,
     booking_confirmed_at: Optional[datetime] = None,
+    booking_date: Optional[date] = None,
+    booking_start_time: Optional[time] = None,
+    booking_declined_master_ids: Optional[str] = None,
+    booking_client_reassign_deadline: Optional[datetime] = None,
+    booking_assignment_deadline: Optional[datetime] = None,
 ) -> bool:
     """Return True when a queued transitional notification has been superseded by a newer status or assignment."""
     expected_by_event = {
@@ -75,11 +80,47 @@ def _is_outbox_event_stale(
     if event_type == "booking_declined":
         flow_status = str(payload.get("flow_status") or "")
         if flow_status == "declined_specific":
-            return booking_status != "awaiting_client_choice"
-        if flow_status in ("declined_any", "declined_broadcast"):
-            return booking_status != "pending"
-        if flow_status == "all_declined":
-            return booking_status != "cancelled_by_admin"
+            if booking_status != "awaiting_client_choice":
+                return True
+        elif flow_status in ("declined_any", "declined_broadcast"):
+            if booking_status != "pending":
+                return True
+        elif flow_status == "all_declined":
+            if booking_status != "cancelled_by_admin":
+                return True
+
+        expected_date = payload.get("booking_date")
+        if (
+            isinstance(expected_date, str)
+            and booking_date is not None
+            and expected_date != booking_date.isoformat()
+        ):
+            return True
+        expected_start_time = payload.get("start_time")
+        if (
+            isinstance(expected_start_time, str)
+            and booking_start_time is not None
+            and expected_start_time != booking_start_time.strftime("%H:%M")
+        ):
+            return True
+
+        if flow_status == "declined_specific":
+            expected_declined = payload.get("declined_master_ids")
+            if (
+                isinstance(expected_declined, str)
+                and booking_declined_master_ids is not None
+                and expected_declined != (booking_declined_master_ids or "")
+            ):
+                return True
+            expected_reassign_dl = _normalize_utc_iso(payload.get("client_reassign_deadline"))
+            if expected_reassign_dl is not None and booking_client_reassign_deadline is not None:
+                if expected_reassign_dl != _normalize_utc_iso(booking_client_reassign_deadline):
+                    return True
+        elif flow_status == "declined_any":
+            expected_assign_dl = _normalize_utc_iso(payload.get("assignment_deadline"))
+            if expected_assign_dl is not None and booking_assignment_deadline is not None:
+                if expected_assign_dl != _normalize_utc_iso(booking_assignment_deadline):
+                    return True
         return False
 
     allowed = expected_by_event.get(event_type)
@@ -151,6 +192,11 @@ async def process_notification_outbox(
             booking.status,
             booking_master_id=booking.master_id,
             booking_confirmed_at=booking.confirmed_at,
+            booking_date=booking.booking_date,
+            booking_start_time=booking.start_time,
+            booking_declined_master_ids=booking.declined_master_ids,
+            booking_client_reassign_deadline=booking.client_reassign_deadline,
+            booking_assignment_deadline=booking.assignment_deadline,
         ):
             entry.status = "skipped"
             entry.next_attempt_at = None
