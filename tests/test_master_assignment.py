@@ -1268,3 +1268,55 @@ async def test_client_reassign_booking_updates_in_place_and_validates_constraint
             client_name="Мария",
             client_phone="+79990004401",
         )
+
+
+@pytest.mark.asyncio
+async def test_master_cannot_decline_started_confirmed_any_master_booking_while_admin_can_reassign(
+    db_session: AsyncSession, monkeypatch
+):
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    monkeypatch.setattr(
+        "core.booking_service.get_salon_now",
+        lambda: datetime.combine(target_date, time(8, 0)),
+    )
+    monkeypatch.setattr(
+        "core.slot_service.get_salon_now",
+        lambda: datetime.combine(target_date, time(8, 0)),
+    )
+    created = await create_booking(
+        session=db_session,
+        client_telegram_id=999000405,
+        client_name="Ольга",
+        client_phone="+79990004405",
+        master_id=0,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(10, 0),
+        auto_confirm=True,
+        outbox_event_type=None,
+    )
+    booking = created.booking
+    assert booking.status == "confirmed"
+    assert booking.is_any_master is True
+
+    # 1 minute after visit start (before end_time): master cannot self-decline
+    mid_visit_now = datetime.combine(booking.booking_date, booking.start_time) + timedelta(minutes=1)
+    monkeypatch.setattr("core.booking_assignment_service.get_salon_now", lambda: mid_visit_now)
+    res_decline = await decline_booking_by_master(db_session, booking.id, 301)
+    assert res_decline.ok is False and res_decline.stale_card is True
+    assert "начавшегося" in res_decline.message
+
+    await db_session.refresh(booking)
+    assert booking.status == "confirmed"
+    assert booking.master_id == masters[0].id
+
+    # Admin emergency reassignment to another free master still succeeds
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    reassigned = await admin_reassign_booking(db_session, booking.id, masters[1].id, admin_telegram_id=9001)
+    assert reassigned.booking.status == "confirmed"
+    assert reassigned.booking.master_id == masters[1].id

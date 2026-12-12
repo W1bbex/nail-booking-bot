@@ -56,6 +56,8 @@ def get_master_decline_block_reason(
             return "Нельзя отклонить просроченную заявку после времени её начала"
     elif datetime.combine(booking.booking_date, booking.end_time) <= current:
         return "Нельзя отказаться от визита после времени его окончания"
+    elif datetime.combine(booking.booking_date, booking.start_time) <= current:
+        return "Нельзя самостоятельно отказаться от уже начавшегося визита. Свяжитесь с администратором для переназначения."
     return None
 
 
