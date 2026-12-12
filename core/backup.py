@@ -25,10 +25,18 @@ def cleanup_old_backups(backup_dir: Path | str, max_backups: int = DEFAULT_MAX_B
     if not backup_path.exists():
         return []
 
-    # Only match single-level flat backup files
-    backups = [p for p in backup_path.glob("studio_*.db") if p.is_file()]
+    # Only match single-level flat backup files with resilient stat()
+    backup_entries: List[tuple[Path, float]] = []
+    for p in backup_path.glob("studio_*.db"):
+        try:
+            if not p.is_file():
+                continue
+            backup_entries.append((p, p.stat().st_mtime))
+        except OSError:
+            continue
     # Sort descending: newest first
-    backups.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    backup_entries.sort(key=lambda item: item[1], reverse=True)
+    backups = [item[0] for item in backup_entries]
 
     removed: List[Path] = []
     if len(backups) > max_backups:
@@ -71,7 +79,7 @@ def backup_sqlite_database(
         tmp_path = Path(tmp_name)
 
         # sqlite3 native online backup into unique temp file, then atomic replace
-        src_conn = sqlite3.connect(f"file:{src_file.resolve().as_posix()}?mode=ro", uri=True, timeout=30.0)
+        src_conn = sqlite3.connect(f"{src_file.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
         try:
             dst_conn = sqlite3.connect(str(tmp_path), timeout=30.0)
             try:
@@ -86,8 +94,6 @@ def backup_sqlite_database(
             f"Database backup created: {dest_file.name} "
             f"({dest_file.stat().st_size / 1024:.1f} KB)"
         )
-        cleanup_old_backups(dest_dir, max_backups=max_backups)
-        return dest_file
     except Exception as e:
         logger.error(f"Failed to create database backup: {e}", exc_info=True)
         if tmp_path is not None and tmp_path.exists():
@@ -96,6 +102,12 @@ def backup_sqlite_database(
             except OSError:
                 pass
         return None
+
+    try:
+        cleanup_old_backups(dest_dir, max_backups=max_backups)
+    except Exception as rot_err:
+        logger.warning(f"Database backup {dest_file.name} saved, but rotation failed: {rot_err}")
+    return dest_file
 
 
 def get_backup_stats(backup_dir: Optional[Path | str] = None) -> Dict[str, Any]:

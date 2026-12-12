@@ -230,3 +230,53 @@ async def test_backup_handles_mkdir_mkstemp_oserror_and_loop_keeps_running(tmp_p
     monkeypatch.setattr(backup_mod.asyncio, "wait_for", fast_wait_for)
     await real_wait_for(backup_mod.database_backup_loop(stop_event, interval_hours=1), timeout=2.0)
     assert calls >= 2
+
+
+def test_backup_preserves_data_under_hash_directory_and_isolates_rotation_errors(tmp_path: Path, monkeypatch):
+    import sqlite3
+
+    import core.backup as backup_mod
+
+    salon_dir = tmp_path / "Salon #1"
+    salon_dir.mkdir()
+    db_file = salon_dir / "studio.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("CREATE TABLE visits (id INTEGER PRIMARY KEY, client_name TEXT)")
+    conn.execute("INSERT INTO visits (client_name) VALUES ('Алиса')")
+    conn.commit()
+    conn.close()
+
+    backup_dir = salon_dir / "backups"
+    snap = backup_sqlite_database(db_file, backup_dir)
+    assert snap is not None and snap.exists()
+    assert not (tmp_path / "Salon ").exists()
+
+    verify_conn = sqlite3.connect(str(snap))
+    try:
+        rows = verify_conn.execute("SELECT client_name FROM visits").fetchall()
+    finally:
+        verify_conn.close()
+    assert rows == [("Алиса",)]
+
+    # Vanished file during stat inside cleanup_old_backups must not raise
+    stale = backup_dir / "studio_vanished.db"
+    stale.write_text("x", encoding="utf-8")
+    real_stat = Path.stat
+
+    def flaky_stat(self, *args, **kwargs):
+        if self.name == "studio_vanished.db":
+            raise FileNotFoundError("vanished during rotation")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+    cleanup_old_backups(backup_dir, max_backups=1)
+    monkeypatch.undo()
+
+    # Rotation failure after snapshot creation must still return saved snapshot path
+    monkeypatch.setattr(
+        backup_mod,
+        "cleanup_old_backups",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("Permission denied on old backup")),
+    )
+    snap2 = backup_sqlite_database(db_file, backup_dir)
+    assert snap2 is not None and snap2.exists()
