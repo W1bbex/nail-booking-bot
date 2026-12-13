@@ -3,6 +3,7 @@ from typing import Any, List, Optional
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from core.config import settings
+from core.schedule_service import build_block_fingerprint
 from ui.formatters import format_money
 from ui.icons import ICONS
 
@@ -145,12 +146,16 @@ def master_decline_confirmation_keyboard(booking_id: int) -> InlineKeyboardMarku
     ])
 
 
-def admin_unblock_confirmation_keyboard(block_id: int) -> InlineKeyboardMarkup:
+def admin_unblock_confirmation_keyboard(
+    block_id: int,
+    token: Optional[str] = None,
+) -> InlineKeyboardMarkup:
+    confirm_cb = f"admin_unblock:{block_id}:{token}:confirm" if token else f"admin_unblock:{block_id}:confirm"
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
                 text="Да, уверен — снять блокировку",
-                callback_data=f"admin_unblock:{block_id}:confirm",
+                callback_data=confirm_cb,
                 style="danger",
             )
         ],
@@ -484,10 +489,11 @@ def admin_unblock_list_keyboard(
         m_name = blk.master.full_name.split()[0] if (blk.master and blk.master.full_name and blk.master.full_name.split()) else "Мастер"
         date_str = blk.booking_date.strftime("%d.%m")
         time_str = f"{blk.start_time.strftime('%H:%M')}-{blk.end_time.strftime('%H:%M')}"
+        token = build_block_fingerprint(blk)
         rows.append([
             InlineKeyboardButton(
                 text=f"Снять #{blk.id}: {m_name} {date_str} {time_str}",
-                callback_data=f"admin_unblock:{blk.id}",
+                callback_data=f"admin_unblock:{blk.id}:{token}",
                 style="danger",
             )
         ])

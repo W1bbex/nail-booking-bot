@@ -192,17 +192,20 @@
               </div>`;
           } else {
             blocksList.innerHTML = data.blocked_intervals
-              .map(
-                (blk) => `
+              .map((blk) => {
+                const delArgs = blk.token
+                  ? `${blk.id}, this, '${escapeHtml(snapshotDate)}', '${escapeHtml(blk.token)}'`
+                  : `${blk.id}, this, '${escapeHtml(snapshotDate)}'`;
+                return `
               <div class="admin-block-card" data-date="${escapeHtml(snapshotDate)}">
                 <div>
                   <strong>${blk.start_time} — ${blk.end_time}</strong> · ${escapeHtml(blk.master_name)}<br>
                   <small style="color:var(--text-muted);">${escapeHtml(blk.reason || "Технический перерыв")}</small>
                 </div>
-                <button class="btn-danger-sm" onclick="app.adminDeleteBlock(${blk.id}, this, '${escapeHtml(snapshotDate)}')">Снять</button>
+                <button class="btn-danger-sm" onclick="app.adminDeleteBlock(${delArgs})">Снять</button>
               </div>
-            `
-              )
+            `;
+              })
               .join("");
           }
         }

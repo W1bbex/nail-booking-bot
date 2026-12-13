@@ -13,7 +13,7 @@ from sqlalchemy import select
 from core.booking_service import cancel_booking, create_booking
 from core.config import get_salon_now, settings
 from core.models import BlockedInterval, Booking, BookingMessage, Master, NotificationOutbox
-from core.schedule_service import block_time_interval
+from core.schedule_service import block_time_interval, build_block_fingerprint
 from handlers import admin as admin_handler
 from handlers import admin_catalog as admin_catalog_handler
 from handlers import admin_manual_booking as manual_handler
@@ -316,18 +316,21 @@ async def test_destructive_bot_callbacks_require_confirm_step(db_session, monkey
         call_mst_back.message.edit_text.await_args.kwargs["reply_markup"]
     )
 
+    blk_token = build_block_fingerprint(blk)
     call_unb_prompt = SimpleNamespace(
-        data=f"admin_unblock:{blk.id}",
+        data=f"admin_unblock:{blk.id}:{blk_token}",
         from_user=SimpleNamespace(id=5568814893),
         answer=AsyncMock(),
         message=SimpleNamespace(edit_text=AsyncMock()),
     )
     await admin_catalog_handler.cb_admin_unblock_prompt(call_unb_prompt)
     assert await db_session.get(BlockedInterval, blk.id) is not None
+    kb_unb = call_unb_prompt.message.edit_text.await_args.kwargs["reply_markup"]
+    confirm_unb_cb = kb_unb.inline_keyboard[0][0].callback_data
 
     # 2. Confirm tap actually executes unblock and admin cancel
     call_unb_confirm = SimpleNamespace(
-        data=f"admin_unblock:{blk.id}:confirm",
+        data=confirm_unb_cb,
         from_user=SimpleNamespace(id=5568814893),
         answer=AsyncMock(),
         message=SimpleNamespace(edit_text=AsyncMock()),
@@ -770,3 +773,61 @@ async def test_manual_booking_step2_preserves_kopeks_with_format_money(db_sessio
         if "Слайдер" in (btn.text or "")
     )
     assert "350,50 ₽" in slider_btn.text
+
+
+@pytest.mark.asyncio
+async def test_stale_and_legacy_unblock_confirmations_do_not_delete_new_interval(
+    db_session, monkeypatch
+):
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    target_date = get_salon_now().date() + timedelta(days=6)
+    old_blk = await block_time_interval(
+        db_session,
+        master_id=1,
+        block_date=target_date,
+        start_time=time(10, 0),
+        end_time=time(11, 0),
+        reason="Анна",
+    )
+    reused_id = old_blk.id
+    old_token = build_block_fingerprint(old_blk)
+
+    # Another admin deletes old_blk and inserts a replacement interval reusing the same row ID
+    await db_session.delete(old_blk)
+    await db_session.commit()
+    new_blk = BlockedInterval(
+        id=reused_id,
+        master_id=2,
+        booking_date=target_date + timedelta(days=1),
+        start_time=time(12, 0),
+        end_time=time(14, 0),
+        reason="Кира",
+    )
+    db_session.add(new_blk)
+    await db_session.commit()
+
+    stale_confirm = SimpleNamespace(
+        data=f"admin_unblock:{reused_id}:{old_token}:confirm",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_catalog_handler.cb_admin_unblock_item(stale_confirm)
+    assert stale_confirm.answer.await_args.kwargs.get("show_alert") is True
+    assert await db_session.get(BlockedInterval, reused_id) is not None
+
+    legacy_confirm = SimpleNamespace(
+        data=f"admin_unblock:{reused_id}:confirm",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_catalog_handler.cb_admin_unblock_item(legacy_confirm)
+    assert legacy_confirm.answer.await_args.kwargs.get("show_alert") is True
+    assert await db_session.get(BlockedInterval, reused_id) is not None

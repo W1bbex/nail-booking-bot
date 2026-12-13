@@ -783,9 +783,12 @@ def test_admin_keyboards_paginate_beyond_page_size():
     assert "admin_srv:25" in callbacks_p1
     assert "admin:services:0" in callbacks_p1
 
+    from core.schedule_service import build_block_fingerprint
+
     blocks = [
         SimpleNamespace(
             id=i,
+            master_id=1,
             booking_date=date(2026, 12, 20),
             start_time=time(10, 0),
             end_time=time(11, 0),
@@ -795,8 +798,8 @@ def test_admin_keyboards_paginate_beyond_page_size():
     ]
     blk_p1 = admin_unblock_list_keyboard(blocks, page=1, page_size=20)
     blk_callbacks_p1 = [btn.callback_data for row in blk_p1.inline_keyboard for btn in row]
-    assert "admin_unblock:21" in blk_callbacks_p1
-    assert "admin_unblock:25" in blk_callbacks_p1
+    assert f"admin_unblock:21:{build_block_fingerprint(blocks[20])}" in blk_callbacks_p1
+    assert f"admin_unblock:25:{build_block_fingerprint(blocks[24])}" in blk_callbacks_p1
     assert "admin:unblock_list:0" in blk_callbacks_p1
 
 

@@ -231,7 +231,7 @@
       }
     },
 
-    async adminDeleteBlock(blockId, btnEl = null, expectedDate = null) {
+    async adminDeleteBlock(blockId, btnEl = null, expectedDate = null, expectedToken = null) {
       if (btnEl?.disabled) return;
       if (expectedDate && this.state.admin?.date && expectedDate !== this.state.admin.date) {
         this.showToast("Список блокировок устарел для выбранной даты");
@@ -239,7 +239,11 @@
       }
       if (btnEl) btnEl.disabled = true;
       try {
-        const query = expectedDate ? `?expected_date=${encodeURIComponent(expectedDate)}` : "";
+        const params = new URLSearchParams();
+        if (expectedDate) params.set("expected_date", expectedDate);
+        if (expectedToken) params.set("expected_token", expectedToken);
+        const qs = params.toString();
+        const query = qs ? `?${qs}` : "";
         await this.apiRequest(`/api/admin/block/${blockId}${query}`, { method: "DELETE" });
         tg?.HapticFeedback?.notificationOccurred("success");
         this.showToast("Блокировка снята");

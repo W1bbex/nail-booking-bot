@@ -281,6 +281,7 @@ class AdminBlockedIntervalItem(BaseModel):
     start_time: str
     end_time: str
     reason: Optional[str]
+    token: Optional[str] = None
 
 
 class AdminScheduleResponse(BaseModel):

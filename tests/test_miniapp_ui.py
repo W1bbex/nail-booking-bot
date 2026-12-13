@@ -1401,3 +1401,62 @@ globalThis.document = {
     assert "timezone" not in payload["studioPayloads"][1]
     assert payload["tzAfterFirstSave"] == "Asia/Vladivostok"
     assert payload["tzAfterCustomSave"] == "Asia/Sakhalin"
+
+
+def test_miniapp_block_delete_passes_interval_token():
+    preamble = """
+const elementsById = {
+  adminBlocksList: { innerHTML: "" },
+  adminBookingsList: { innerHTML: "" },
+  adminDateToday: { classList: { add() {}, remove() {} } },
+  adminDateTomorrow: { classList: { add() {}, remove() {} } },
+  adminDateInput: { value: "" },
+  adminSelectedDateLabel: { textContent: "" },
+  analyticsDateLabel: { textContent: "" },
+  adminKpiRevenue: { textContent: "" },
+  adminKpiTotal: { textContent: "" },
+  adminKpiPending: { textContent: "" },
+};
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "", hash: "" },
+  addEventListener() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) { return elementsById[id] || { textContent: "", classList: { add() {}, remove() {} } }; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+(async () => {
+  const deleteUrls = [];
+  app.showToast = () => {};
+  app.renderAdminBookings = () => {};
+  app.renderAdminAnalytics = () => {};
+  app.apiRequest = async (url, opts) => {
+    if (opts?.method === "DELETE") {
+      deleteUrls.push(url);
+      return { success: true };
+    }
+    return {
+      date: "2026-12-12",
+      stats: { revenue: 0, total: 0, pending: 0 },
+      bookings: [],
+      blocked_intervals: [
+        { id: 9, start_time: "10:00", end_time: "11:00", master_name: "Анна", reason: "Обед", token: "abc123def456" },
+      ],
+    };
+  };
+
+  app.state.admin.date = "2026-12-12";
+  await app.loadAdminSchedule();
+  const blocksHtml = elementsById.adminBlocksList.innerHTML;
+  await app.adminDeleteBlock(9, null, "2026-12-12", "abc123def456");
+
+  console.log(JSON.stringify({ blocksHtml, deleteUrls }));
+})();
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("admin.js", "admin_modals.js"))
+    assert "abc123def456" in payload["blocksHtml"]
+    assert payload["deleteUrls"] == ["/api/admin/block/9?expected_date=2026-12-12&expected_token=abc123def456"]

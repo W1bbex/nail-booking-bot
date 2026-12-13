@@ -314,3 +314,61 @@ async def test_unblock_interval_rejects_mismatched_expected_date(client: AsyncCl
     )
     assert right_day_res.status_code == 200
     assert right_day_res.json()["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_unblock_interval_rejects_mismatched_expected_token_on_same_date(
+    client: AsyncClient, db_session
+):
+    from datetime import time
+
+    from core.models import BlockedInterval
+
+    target_day = date.today() + timedelta(days=9)
+    res_blk = await client.post(
+        "/api/admin/block",
+        json={
+            "master_id": 1,
+            "date": target_day.isoformat(),
+            "start_time": "10:00",
+            "end_time": "11:00",
+            "reason": "Первая блокировка",
+        },
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res_blk.status_code == 200
+    reused_id = res_blk.json()["id"]
+
+    sched_before = await client.get(
+        f"/api/admin/schedule?date={target_day.isoformat()}",
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert sched_before.status_code == 200
+    old_token = sched_before.json()["blocked_intervals"][0]["token"]
+    assert old_token
+
+    # Simulate replacement block on the SAME date reusing the same DB row ID
+    existing_blk = await db_session.get(BlockedInterval, reused_id)
+    assert existing_blk is not None
+    existing_blk.start_time = time(15, 0)
+    existing_blk.end_time = time(16, 0)
+    await db_session.commit()
+
+    wrong_token_res = await client.delete(
+        f"/api/admin/block/{reused_id}?expected_date={target_day.isoformat()}&expected_token={old_token}",
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert wrong_token_res.status_code == 409
+    assert await db_session.get(BlockedInterval, reused_id) is not None
+
+    sched_after = await client.get(
+        f"/api/admin/schedule?date={target_day.isoformat()}",
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    new_token = sched_after.json()["blocked_intervals"][0]["token"]
+    right_token_res = await client.delete(
+        f"/api/admin/block/{reused_id}?expected_date={target_day.isoformat()}&expected_token={new_token}",
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert right_token_res.status_code == 200
+    assert await db_session.get(BlockedInterval, reused_id) is None

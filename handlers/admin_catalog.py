@@ -17,9 +17,12 @@ from core.catalog_service import (
 )
 from core.config import get_salon_now, settings
 from core.database import get_session
+from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.logger import setup_logger
 from core.schedule_service import (
     block_time_interval,
+    build_block_fingerprint,
+    get_blocked_interval_by_id,
     get_blocked_intervals,
     unblock_time_interval,
 )
@@ -340,26 +343,61 @@ async def handle_unblock_list(event: Message | CallbackQuery, state: FSMContext 
         await event.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
-@admin_catalog_router.callback_query(F.data.regexp(r"^admin_unblock:\d+$"))
+async def _build_unblock_list_view(session: object, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    today = get_salon_now().date()
+    active_blocks = await get_blocked_intervals(session, min_date=today)  # type: ignore[arg-type]
+    if not active_blocks:
+        return (
+            "<b>БЛОКИРОВКИ РАСПИСАНИЯ</b>\n\n"
+            "Активных заблокированных интервалов не найдено.\n"
+            "Все окна доступны для онлайн-записи.",
+            admin_main_keyboard(),
+        )
+    return (
+        "<b>АКТИВНЫЕ БЛОКИРОВКИ ВРЕМЕНИ</b>\n\n"
+        "Нажмите на интервал, чтобы разблокировать его:",
+        admin_unblock_list_keyboard(active_blocks, page=page),
+    )
+
+
+@admin_catalog_router.callback_query(F.data.regexp(r"^admin_unblock:\d+(?::[0-9a-f]{12})?$"))
 async def cb_admin_unblock_prompt(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
         return
     if not call.data:
         return
-    block_id = parse_callback_int(call.data.split(":")[1])
+    parts = call.data.split(":")
+    block_id = parse_callback_int(parts[1])
+    token = parts[2] if len(parts) > 2 else None
     if block_id is None:
         await call.answer("Некорректные данные", show_alert=True)
         return
-    await safe_edit_text(
-        call.message,
-        f"<b>Снять блокировку #{block_id}?</b>\n\nОкна снова станут доступны для онлайн-записи.",
-        reply_markup=admin_unblock_confirmation_keyboard(block_id),
-    )
-    await call.answer()
+
+    async with get_session() as session:
+        interval = await get_blocked_interval_by_id(session, block_id)
+        if interval is None or token is None or build_block_fingerprint(interval) != token:
+            text, kb = await _build_unblock_list_view(session)
+            await call.answer("Список блокировок устарел — обновляем", show_alert=True)
+            await safe_edit_text(call.message, text, reply_markup=kb)
+            return
+        m_name = interval.master.full_name if interval.master else "Мастер"
+        prompt_text = (
+            f"<b>Снять блокировку #{block_id}?</b>\n\n"
+            f" ├ Мастер: {escape(m_name)}\n"
+            f" ├ Дата: {format_date(interval.booking_date)}\n"
+            f" └ Время: {interval.start_time:%H:%M} — {interval.end_time:%H:%M}\n\n"
+            "Окна снова станут доступны для онлайн-записи."
+        )
+        await safe_edit_text(
+            call.message,
+            prompt_text,
+            reply_markup=admin_unblock_confirmation_keyboard(block_id, token),
+        )
+        await call.answer()
 
 
-@admin_catalog_router.callback_query(F.data.regexp(r"^admin_unblock:\d+:confirm$"))
+@admin_catalog_router.callback_query(F.data.regexp(r"^admin_unblock:\d+(?::[0-9a-f]{12})?:confirm$"))
 async def cb_admin_unblock_item(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
         await call.answer("Доступ ограничен", show_alert=True)
@@ -367,23 +405,34 @@ async def cb_admin_unblock_item(call: CallbackQuery) -> None:
     if not call.data:
         return
 
-    block_id = parse_callback_int(call.data.split(":")[1])
+    parts = call.data.split(":")
+    block_id = parse_callback_int(parts[1])
+    token = parts[2] if len(parts) == 4 else None
     if block_id is None:
         await call.answer("Некорректные данные", show_alert=True)
         return
     async with get_session() as session:
+        if token is None:
+            text, kb = await _build_unblock_list_view(session)
+            await call.answer(
+                "Кнопка подтверждения устарела. Выберите интервал из обновлённого списка.",
+                show_alert=True,
+            )
+            await safe_edit_text(call.message, text, reply_markup=kb)
+            return
         try:
-            await unblock_time_interval(session, block_id, call.from_user.id)
+            await unblock_time_interval(
+                session,
+                block_id,
+                call.from_user.id,
+                expected_token=token,
+            )
             await call.answer("Интервал разблокирован!")
-
-            today = get_salon_now().date()
-            active_blocks = await get_blocked_intervals(session, min_date=today)
-            if not active_blocks:
-                text = "<b>БЛОКИРОВКИ РАСПИСАНИЯ</b>\n\nВсе интервалы разблокированы."
-                kb = admin_main_keyboard()
-            else:
-                text = "<b>АКТИВНЫЕ БЛОКИРОВКИ ВРЕМЕНИ</b>\n\nВыберите интервал для снятия:"
-                kb = admin_unblock_list_keyboard(active_blocks)
+            text, kb = await _build_unblock_list_view(session)
+            await safe_edit_text(call.message, text, reply_markup=kb)
+        except (EntityNotFoundError, BookingConflictError) as e:
+            text, kb = await _build_unblock_list_view(session)
+            await call.answer(f"{str(e)[:140]} Список обновлён.", show_alert=True)
             await safe_edit_text(call.message, text, reply_markup=kb)
         except (ValueError, LookupError) as e:
             await call.answer(str(e)[:180], show_alert=True)

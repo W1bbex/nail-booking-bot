@@ -19,6 +19,7 @@ from core.models import User
 from core.schedule_service import (
     block_all_masters_time_interval,
     block_time_interval,
+    build_block_fingerprint,
     get_day_schedule,
     unblock_time_interval,
 )
@@ -73,6 +74,7 @@ async def get_admin_schedule(
                 "start_time": blk.start_time.strftime("%H:%M"),
                 "end_time": blk.end_time.strftime("%H:%M"),
                 "reason": blk.reason,
+                "token": build_block_fingerprint(blk),
             }
             for blk in blocks
         ],
@@ -83,6 +85,7 @@ async def get_admin_schedule(
 async def api_admin_unblock(
     interval_id: int,
     expected_date: Optional[str] = Query(default=None),
+    expected_token: Optional[str] = Query(default=None),
     admin_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
@@ -95,12 +98,14 @@ async def api_admin_unblock(
                 status_code=400,
                 detail=f"Некорректный формат expected_date: {parse_err}",
             )
+    cleaned_token = expected_token.strip() if expected_token is not None and expected_token.strip() else None
     try:
         interval = await unblock_time_interval(
             db,
             interval_id,
             admin_user.telegram_id,
             expected_date=parsed_expected_date,
+            expected_token=cleaned_token,
         )
         return {"success": True, "id": interval.id, "message": "Интервал успешно разблокирован"}
     except (DomainError, PermissionError, LookupError, ValueError) as e:

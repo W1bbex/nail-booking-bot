@@ -1,6 +1,7 @@
+import hashlib
 import sqlite3
 from datetime import date, datetime, time
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -297,12 +298,36 @@ async def block_all_masters_time_interval(
         return created_intervals
 
 
+def build_block_fingerprint(interval: Any) -> str:
+    """Return a compact 12-hex-char fingerprint tying an unblock action to its exact interval slot."""
+    raw = (
+        f"{getattr(interval, 'master_id', 0)}|"
+        f"{interval.booking_date.isoformat()}|"
+        f"{interval.start_time.strftime('%H:%M')}|"
+        f"{interval.end_time.strftime('%H:%M')}"
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+async def get_blocked_interval_by_id(
+    session: AsyncSession,
+    interval_id: int,
+) -> Optional[BlockedInterval]:
+    res = await session.execute(
+        select(BlockedInterval)
+        .options(selectinload(BlockedInterval.master))
+        .where(BlockedInterval.id == interval_id)
+    )
+    return res.scalar_one_or_none()
+
+
 async def unblock_time_interval(
     session: AsyncSession,
     interval_id: int,
     admin_telegram_id: Optional[int] = None,
     *,
     expected_date: Optional[date] = None,
+    expected_token: Optional[str] = None,
 ) -> BlockedInterval:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Разблокировка времени доступна только администраторам")
@@ -320,6 +345,10 @@ async def unblock_time_interval(
             raise BookingConflictError(
                 f"Блокировка #{interval_id} относится к дате {interval.booking_date.isoformat()}, "
                 f"а не к {expected_date.isoformat()}"
+            )
+        if expected_token is not None and build_block_fingerprint(interval) != expected_token:
+            raise BookingConflictError(
+                f"Блокировка #{interval_id} была изменена или заменена другим администратором"
             )
 
         await session.delete(interval)
