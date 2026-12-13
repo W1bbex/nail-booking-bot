@@ -345,6 +345,12 @@ async def test_healthcheck_reports_503_in_prod_when_telegram_not_ready_while_liv
         assert res_live.json()["database"] == "ok"
 
         monkeypatch.setattr(settings, "bot_token", "987654321:RealLookingBotTokenForTestOnly")
+        app.state.telegram_ready = None
+        res_starting = await client.get("/api/health")
+        assert res_starting.status_code == 503
+        assert res_starting.json()["status"] == "degraded"
+        assert res_starting.json()["telegram"] == "starting"
+
         app.state.telegram_ready = False
         res_err = await client.get("/api/health")
         assert res_err.status_code == 503

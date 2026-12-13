@@ -93,6 +93,27 @@ def _register_shutdown_signals(
             loop.add_signal_handler(sig, on_signal)
 
 
+def attach_telegram_readiness_hooks(
+    dp: Dispatcher,
+    target_app: Any,
+) -> Callable[[asyncio.Task[Any]], None]:
+    """Bind Dispatcher startup/shutdown lifecycle and task completion to app.state.telegram_ready."""
+
+    async def _on_startup(*_args: Any, **_kwargs: Any) -> None:
+        target_app.state.telegram_ready = True
+        logger.info("Telegram Bot polling confirmed ready.")
+
+    async def _on_shutdown(*_args: Any, **_kwargs: Any) -> None:
+        target_app.state.telegram_ready = False
+
+    def _on_polling_done(_task: asyncio.Task[Any]) -> None:
+        target_app.state.telegram_ready = False
+
+    dp.startup.register(_on_startup)
+    dp.shutdown.register(_on_shutdown)
+    return _on_polling_done
+
+
 async def wait_for_db_ready(
     server_task: asyncio.Task[Any],
     ready_event: asyncio.Event,
@@ -125,6 +146,8 @@ async def main() -> None:
         sys.exit(0)
 
     # 2. Setup Uvicorn Server config (DB initialized in app lifespan)
+    app.state.bot = None
+    app.state.telegram_ready = None if settings.dev_mode else False
     db_ready_event.clear()
     config = uvicorn.Config(
         app=app,
@@ -165,10 +188,12 @@ async def main() -> None:
     else:
         try:
             bot = Bot(token=settings.bot_token)
+            await bot.get_me()
             app.state.bot = bot
             dp = Dispatcher()
             dp.include_router(client_router)
             dp.include_router(admin_router)
+            on_polling_done = attach_telegram_readiness_hooks(dp, app)
 
             await setup_bot_commands(bot)
             logger.info("Starting Telegram Bot long-polling...")
@@ -180,8 +205,14 @@ async def main() -> None:
                     close_bot_session=False,
                 )
             )
-            app.state.telegram_ready = True
+            bot_task.add_done_callback(on_polling_done)
         except Exception as bot_err:
+            if bot is not None:
+                try:
+                    await bot.session.close()
+                except Exception:
+                    pass
+                bot = None
             app.state.bot = None
             app.state.telegram_ready = False
             logger.error(f"Failed to start Telegram Bot polling: {bot_err}")

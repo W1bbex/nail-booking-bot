@@ -46,6 +46,7 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+app.state.telegram_ready = None
 
 # Explicit CORS policy restricted to trusted Mini App origins
 app.add_middleware(
@@ -111,9 +112,12 @@ def _resolve_telegram_health(request: Request) -> tuple[str, bool]:
         return "disabled", True
     if not is_configured_bot_token(settings.bot_token):
         return "not_configured", False
-    if getattr(request.app.state, "telegram_ready", None) is False:
+    ready = getattr(request.app.state, "telegram_ready", None)
+    if ready is True:
+        return "ok", True
+    if ready is False:
         return "error", False
-    return "ok", True
+    return "starting", False
 
 
 @app.get("/api/live", response_model=HealthCheckResponse)

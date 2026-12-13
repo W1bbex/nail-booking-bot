@@ -104,3 +104,36 @@ async def test_wait_for_db_ready_blocks_until_event_or_detects_server_exit():
     never_ready = asyncio.Event()
     crashed_task = asyncio.create_task(crashing_server())
     assert await wait_for_db_ready(crashed_task, never_ready) is False
+
+
+@pytest.mark.asyncio
+async def test_attach_telegram_readiness_hooks_tracks_startup_shutdown_and_task_exit():
+    import asyncio
+    from types import SimpleNamespace
+
+    from aiogram import Dispatcher
+
+    from bot import attach_telegram_readiness_hooks
+
+    dp = Dispatcher()
+    fake_app = SimpleNamespace(state=SimpleNamespace(telegram_ready=False))
+    on_done = attach_telegram_readiness_hooks(dp, fake_app)
+
+    assert fake_app.state.telegram_ready is False
+    await dp.emit_startup()
+    assert fake_app.state.telegram_ready is True
+
+    await dp.emit_shutdown()
+    assert fake_app.state.telegram_ready is False
+
+    await dp.emit_startup()
+    assert fake_app.state.telegram_ready is True
+
+    async def dummy_polling():
+        return None
+
+    t = asyncio.create_task(dummy_polling())
+    t.add_done_callback(on_done)
+    await t
+    await asyncio.sleep(0)
+    assert fake_app.state.telegram_ready is False
