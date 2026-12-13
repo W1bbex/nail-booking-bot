@@ -405,6 +405,8 @@
           client_name: name,
           client_phone: phone,
           comment: comment || null,
+          expected_price: this.state.client.selectedService.price,
+          expected_duration_minutes: this.state.client.selectedService.duration_minutes,
         };
 
         const endpoint = reassignBookingId

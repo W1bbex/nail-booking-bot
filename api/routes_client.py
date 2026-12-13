@@ -168,7 +168,7 @@ async def api_create_booking(
     clean_idem_key = idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
     idem_hash = None
     if clean_idem_key:
-        idem_payload = {
+        idem_payload: dict[str, object] = {
             "master_id": payload.master_id,
             "service_id": payload.service_id,
             "date": payload.date.isoformat(),
@@ -177,6 +177,10 @@ async def api_create_booking(
             "client_phone": payload.client_phone,
             "comment": payload.comment,
         }
+        if payload.expected_price is not None:
+            idem_payload["expected_price"] = payload.expected_price
+        if payload.expected_duration_minutes is not None:
+            idem_payload["expected_duration_minutes"] = payload.expected_duration_minutes
         idem_hash = hashlib.sha256(
             json.dumps(idem_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
@@ -194,6 +198,8 @@ async def api_create_booking(
             comment=payload.comment,
             idempotency_key=clean_idem_key,
             idempotency_hash=idem_hash,
+            expected_price=payload.expected_price,
+            expected_duration_minutes=payload.expected_duration_minutes,
         )
         booking = result.booking
 
@@ -255,6 +261,8 @@ async def api_reassign_booking(
             client_name=payload.client_name,
             client_phone=payload.client_phone,
             comment=payload.comment,
+            expected_price=payload.expected_price,
+            expected_duration_minutes=payload.expected_duration_minutes,
         )
         booking = result.booking
         full_booking = await get_booking_with_relations(db, booking.id) or booking

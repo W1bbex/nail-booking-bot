@@ -356,6 +356,22 @@ async def _ensure_client_has_no_overlap(
     return user
 
 
+def _ensure_service_offer_matches(
+    service: Service,
+    expected_price: Optional[float] = None,
+    expected_duration_minutes: Optional[int] = None,
+) -> None:
+    """Reject stale booking submissions when price or duration changed after client confirmation."""
+    if expected_price is not None and to_money(expected_price) != to_money(service.price):
+        raise BookingConflictError(
+            "Стоимость услуги изменилась. Обновите страницу и подтвердите актуальную цену."
+        )
+    if expected_duration_minutes is not None and int(expected_duration_minutes) != int(service.duration_minutes):
+        raise BookingConflictError(
+            "Длительность услуги изменилась. Обновите страницу и выберите время заново."
+        )
+
+
 async def _resolve_booking_master(
     session: AsyncSession,
     master_id: int,
@@ -498,6 +514,8 @@ async def create_booking(
     idempotency_hash: Optional[str] = None,
     auto_confirm: bool = False,
     actor_admin_id: Optional[int] = None,
+    expected_price: Optional[float] = None,
+    expected_duration_minutes: Optional[int] = None,
 ) -> BookingMutationResult:
     async with booking_lock:
         existing_idem, existing_booking = await _find_idempotent_replay(
@@ -520,6 +538,7 @@ async def create_booking(
         )).scalar_one_or_none()
         if not service:
             raise EntityNotFoundError("Услуга не найдена или не активна")
+        _ensure_service_offer_matches(service, expected_price, expected_duration_minutes)
 
         end_time = add_minutes(start_time, service.duration_minutes)
         _validate_booking_time_window(

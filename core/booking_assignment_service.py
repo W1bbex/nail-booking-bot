@@ -13,6 +13,7 @@ from core.booking_service import (
     _add_outbox_event,
     _ensure_client_has_no_overlap,
     _ensure_master_interval_free,
+    _ensure_service_offer_matches,
     _format_utc_iso,
     _get_or_update_client_user,
     _is_active_slot_integrity_error,
@@ -661,6 +662,8 @@ async def client_reassign_booking(
     client_phone: str,
     comment: Optional[str] = None,
     enqueue_outbox: bool = True,
+    expected_price: Optional[float] = None,
+    expected_duration_minutes: Optional[int] = None,
 ) -> BookingMutationResult:
     """Atomically replace a booking in awaiting_client_choice with a new master/time selection."""
     async with booking_lock:
@@ -699,6 +702,7 @@ async def client_reassign_booking(
         ).scalar_one_or_none()
         if not service:
             raise EntityNotFoundError("Услуга не найдена или не активна")
+        _ensure_service_offer_matches(service, expected_price, expected_duration_minutes)
 
         end_time = add_minutes(start_time, service.duration_minutes)
         _validate_booking_time_window(

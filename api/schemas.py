@@ -56,7 +56,8 @@ class BookingPayloadBase(BaseModel):
 
 
 class BookingCreateRequest(BookingPayloadBase):
-    pass
+    expected_price: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
+    expected_duration_minutes: Optional[int] = Field(default=None, ge=15, le=360)
 
 
 class AdminManualBookingRequest(BookingPayloadBase):

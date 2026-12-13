@@ -436,3 +436,88 @@ async def test_reassign_slots_and_any_master_respect_old_booking_and_declined_ma
     )
     assert res_reassign_any.status_code == 200
     assert res_reassign_any.json()["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_booking_and_reassign_reject_stale_service_offer_mismatch(
+    client: AsyncClient, db_session, monkeypatch
+):
+    from datetime import datetime, time
+
+    from sqlalchemy import select
+
+    from core.booking_assignment_service import decline_booking_by_master
+    from core.models import Master, Service
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    service = (await db_session.execute(select(Service).where(Service.id == 1))).scalar_one()
+    orig_price = float(service.price)
+    orig_dur = int(service.duration_minutes)
+    await db_session.commit()
+
+    target_date = (date.today() + timedelta(days=7)).isoformat()
+    monkeypatch.setattr(
+        "core.booking_service.get_salon_now",
+        lambda: datetime.combine(date.today(), time(10, 0)),
+    )
+    monkeypatch.setattr(
+        "core.slot_service.get_salon_now",
+        lambda: datetime.combine(date.today(), time(10, 0)),
+    )
+    monkeypatch.setattr(
+        "core.booking_assignment_service.get_salon_now",
+        lambda: datetime.combine(date.today(), time(10, 0)),
+    )
+
+    bad_price = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": masters[0].id,
+            "service_id": 1,
+            "date": target_date,
+            "start_time": "12:00",
+            "client_name": "Алина",
+            "client_phone": "+79995551122",
+            "expected_price": orig_price + 500,
+            "expected_duration_minutes": orig_dur,
+        },
+        headers={"X-Dev-User-Id": "999000502"},
+    )
+    assert bad_price.status_code == 409
+
+    ok_book = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": masters[0].id,
+            "service_id": 1,
+            "date": target_date,
+            "start_time": "12:00",
+            "client_name": "Алина",
+            "client_phone": "+79995551122",
+            "expected_price": orig_price,
+            "expected_duration_minutes": orig_dur,
+        },
+        headers={"X-Dev-User-Id": "999000502"},
+    )
+    assert ok_book.status_code == 200
+    booking_id = ok_book.json()["booking_id"]
+
+    dec = await decline_booking_by_master(db_session, booking_id, 301, enqueue_outbox=False)
+    assert dec.ok is True
+
+    bad_dur_reassign = await client.post(
+        f"/api/bookings/{booking_id}/reassign",
+        json={
+            "master_id": masters[1].id,
+            "service_id": 1,
+            "date": target_date,
+            "start_time": "12:00",
+            "client_name": "Алина",
+            "client_phone": "+79995551122",
+            "expected_price": orig_price,
+            "expected_duration_minutes": orig_dur + 30,
+        },
+        headers={"X-Dev-User-Id": "999000502"},
+    )
+    assert bad_dur_reassign.status_code == 409

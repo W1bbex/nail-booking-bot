@@ -1316,3 +1316,5 @@ globalThis.document = {
     post_req = next(r for r in payload["requests"] if r["body"] is not None)
     assert post_req["url"] == "/api/bookings/21/reassign"
     assert post_req["body"]["comment"] == "Комментарий Б"
+    assert post_req["body"]["expected_price"] == 2000
+    assert post_req["body"]["expected_duration_minutes"] == 60
