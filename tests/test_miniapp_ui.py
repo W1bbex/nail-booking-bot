@@ -1318,3 +1318,86 @@ globalThis.document = {
     assert post_req["body"]["comment"] == "Комментарий Б"
     assert post_req["body"]["expected_price"] == 2000
     assert post_req["body"]["expected_duration_minutes"] == 60
+
+
+def test_miniapp_studio_second_save_syncs_server_timezone():
+    preamble = """
+const tzOptions = [{ value: "Europe/Moscow" }, { value: "Asia/Vladivostok" }];
+const tzSelect = {
+  value: "Europe/Moscow",
+  options: tzOptions,
+  querySelectorAll() { return []; },
+  appendChild(opt) { tzOptions.push(opt); },
+};
+const elementsById = {
+  studioNameInput: { value: "" },
+  studioTaglineInput: { value: "" },
+  studioAddressInput: { value: "" },
+  studioHoursInput: { value: "" },
+  studioTimezoneInput: tzSelect,
+  studioPhoneInput: { value: "" },
+  studioContactInput: { value: "" },
+  studioLandmarkInput: { value: "" },
+  studioDescInput: { value: "" },
+  studioTimeoutTodayInput: { value: "" },
+  studioTimeoutFutureInput: { value: "" },
+  studioAutoAssignInput: { checked: true },
+  studioWorkStartInput: { value: "" },
+  studioWorkEndInput: { value: "" },
+  studioSaveBtn: { disabled: false },
+};
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "", hash: "" },
+  addEventListener() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) { return elementsById[id] || { textContent: "" }; },
+  querySelectorAll() { return []; },
+  createElement() { return { value: "", textContent: "", setAttribute() {} }; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+(async () => {
+  const studioPayloads = [];
+  let responseTz = "Asia/Vladivostok";
+  app.showToast = () => {};
+  app.apiRequest = async (_url, opts) => {
+    const parsed = JSON.parse(opts.body);
+    studioPayloads.push(parsed);
+    return { salon: { ...parsed, timezone: responseTz } };
+  };
+
+  app.state.salonInfo = {
+    salon: {
+      name: "Atelier",
+      address: "ул. Ленина 1",
+      working_hours: "10:00 - 21:00",
+      phone: "+79990000000",
+      timezone: "Europe/Moscow",
+    },
+    booking_rules: { work_start_hour: 10, work_end_hour: 21 },
+  };
+  app.loadAdminStudioSettings();
+
+  elementsById.studioNameInput.value = "Atelier 2";
+  await app.submitStudioSettings();
+  const tzAfterFirstSave = tzSelect.value;
+
+  elementsById.studioNameInput.value = "Atelier 3";
+  await app.submitStudioSettings();
+
+  responseTz = "Asia/Sakhalin";
+  elementsById.studioNameInput.value = "Atelier 4";
+  await app.submitStudioSettings();
+  const tzAfterCustomSave = tzSelect.value;
+
+  console.log(JSON.stringify({ studioPayloads, tzAfterFirstSave, tzAfterCustomSave }));
+})();
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("admin_studio.js",))
+    assert "timezone" not in payload["studioPayloads"][0]
+    assert "timezone" not in payload["studioPayloads"][1]
+    assert payload["tzAfterFirstSave"] == "Asia/Vladivostok"
+    assert payload["tzAfterCustomSave"] == "Asia/Sakhalin"
