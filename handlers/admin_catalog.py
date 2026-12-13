@@ -19,6 +19,7 @@ from core.config import get_salon_now, settings
 from core.database import get_session
 from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.logger import setup_logger
+from core.models import Service
 from core.schedule_service import (
     block_time_interval,
     build_block_fingerprint,
@@ -360,6 +361,21 @@ async def _build_unblock_list_view(session: object, page: int = 0) -> tuple[str,
     )
 
 
+def _render_service_card(s: Service) -> tuple[str, InlineKeyboardMarkup]:
+    is_active = bool(s.is_active)
+    status_text = "Активна (доступна для записи)" if is_active else "Скрыта из каталога"
+    text = (
+        f"<b>УПРАВЛЕНИЕ УСЛУГОЙ #{s.id}</b>\n\n"
+        f" ├ <b>Название:</b> {escape(s.name)}\n"
+        f" ├ <b>Категория:</b> {escape(s.category)}\n"
+        f" ├ <b>Длительность:</b> {s.duration_minutes} мин\n"
+        f" ├ <b>Текущая цена:</b> {format_money(s.price)}\n"
+        f" └ <b>Статус:</b> {status_text}\n\n"
+        "Выберите действие:"
+    )
+    return text, admin_service_item_keyboard(s.id, is_active)
+
+
 @admin_catalog_router.callback_query(F.data.regexp(r"^admin_unblock:\d+(?::[0-9a-f]{12})?$"))
 async def cb_admin_unblock_prompt(call: CallbackQuery) -> None:
     if not check_admin(call.from_user.id):
@@ -532,18 +548,7 @@ async def cb_service_card(call: CallbackQuery, state: FSMContext) -> None:
         return
 
     await call.answer()
-
-    status_text = "Активна (доступна для записи)" if s.is_active else "Скрыта из каталога"
-    text = (
-        f"<b>УПРАВЛЕНИЕ УСЛУГОЙ #{s.id}</b>\n\n"
-        f" ├ <b>Название:</b> {escape(s.name)}\n"
-        f" ├ <b>Категория:</b> {escape(s.category)}\n"
-        f" ├ <b>Длительность:</b> {s.duration_minutes} мин\n"
-        f" ├ <b>Текущая цена:</b> {format_money(s.price)}\n"
-        f" └ <b>Статус:</b> {status_text}\n\n"
-        "Выберите действие:"
-    )
-    kb = admin_service_item_keyboard(s.id, s.is_active)
+    text, kb = _render_service_card(s)
     await safe_edit_text(call.message, text, reply_markup=kb)
 
 
@@ -560,12 +565,20 @@ async def cb_service_toggle(call: CallbackQuery) -> None:
     if service_id is None:
         await call.answer("Некорректные данные", show_alert=True)
         return
-    target_active: bool | None = None
-    if len(parts) > 2:
-        if parts[2] not in ("0", "1"):
-            await call.answer("Некорректные данные", show_alert=True)
+    if len(parts) < 3:
+        async with get_session() as session:
+            s = await get_service_by_id(session, service_id)
+        if not s:
+            await call.answer("Услуга не найдена", show_alert=True)
             return
-        target_active = parts[2] == "1"
+        text, kb = _render_service_card(s)
+        await call.answer("Кнопка устарела — карточка обновлена, нажмите действие ещё раз", show_alert=True)
+        await safe_edit_text(call.message, text, reply_markup=kb)
+        return
+    if parts[2] not in ("0", "1"):
+        await call.answer("Некорректные данные", show_alert=True)
+        return
+    target_active = parts[2] == "1"
     async with get_session() as session:
         try:
             s = await toggle_service_active(
@@ -576,18 +589,7 @@ async def cb_service_toggle(call: CallbackQuery) -> None:
             )
             state_msg = "активирована" if s.is_active else "скрыта"
             await call.answer(f"Услуга {state_msg}")
-
-            status_text = "Активна (доступна для записи)" if s.is_active else "Скрыта из каталога"
-            text = (
-                f"<b>УПРАВЛЕНИЕ УСЛУГОЙ #{s.id}</b>\n\n"
-                f" ├ <b>Название:</b> {escape(s.name)}\n"
-                f" ├ <b>Категория:</b> {escape(s.category)}\n"
-                f" ├ <b>Длительность:</b> {s.duration_minutes} мин\n"
-                f" ├ <b>Текущая цена:</b> {format_money(s.price)}\n"
-                f" └ <b>Статус:</b> {status_text}\n\n"
-                "Выберите действие:"
-            )
-            kb = admin_service_item_keyboard(s.id, s.is_active)
+            text, kb = _render_service_card(s)
             await safe_edit_text(call.message, text, reply_markup=kb)
         except (ValueError, LookupError) as e:
             await call.answer(str(e)[:180], show_alert=True)

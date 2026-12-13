@@ -831,3 +831,36 @@ async def test_stale_and_legacy_unblock_confirmations_do_not_delete_new_interval
     await admin_catalog_handler.cb_admin_unblock_item(legacy_confirm)
     assert legacy_confirm.answer.await_args.kwargs.get("show_alert") is True
     assert await db_session.get(BlockedInterval, reused_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_legacy_service_toggle_without_target_state_refreshes_card_without_mutation(
+    db_session, monkeypatch
+):
+    from core.catalog_service import get_service_by_id
+
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    srv = await get_service_by_id(db_session, 1)
+    assert srv is not None
+    srv.is_active = False
+    await db_session.commit()
+
+    legacy_call = SimpleNamespace(
+        data=f"admin_srv_toggle:{srv.id}",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_catalog_handler.cb_service_toggle(legacy_call)
+
+    reloaded = await get_service_by_id(db_session, srv.id)
+    assert reloaded is not None and reloaded.is_active is False
+    assert legacy_call.answer.await_args.kwargs.get("show_alert") is True
+    refreshed_kb = legacy_call.message.edit_text.await_args.kwargs["reply_markup"]
+    assert refreshed_kb.inline_keyboard[1][0].callback_data == f"admin_srv_toggle:{srv.id}:1"
