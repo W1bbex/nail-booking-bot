@@ -157,6 +157,59 @@ async def list_available_slots(
     )
 
 
+async def _deliver_booking_created_best_effort(
+    db: AsyncSession,
+    bot: Optional[Bot],
+    booking_id: int,
+    *,
+    client_telegram_id: int,
+    outbox_id: Optional[int],
+    sync_cards: bool = False,
+    exclude_ids: Optional[List[int]] = None,
+    dedup_sent: bool = False,
+    should_notify: bool = True,
+) -> Optional[dict[str, object]]:
+    """Best-effort post-commit card sync and Telegram dispatch; never raises into committed HTTP responses."""
+    master_info: Optional[dict[str, object]] = None
+    full_booking = None
+    try:
+        full_booking = await get_booking_with_relations(db, booking_id)
+        if full_booking and full_booking.master:
+            master_info = {
+                "id": full_booking.master.id,
+                "full_name": full_booking.master.full_name,
+            }
+    except Exception as load_err:
+        logger.warning(f"Post-commit booking reload error for booking #{booking_id}: {load_err}")
+        if db.in_transaction():
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+        return None
+
+    if bot and full_booking and should_notify:
+        try:
+            await notify_booking_created(
+                db,
+                bot,
+                full_booking,
+                client_telegram_id=client_telegram_id,
+                sync_cards=sync_cards,
+                exclude_ids=exclude_ids,
+                dedup_sent=dedup_sent,
+                outbox_id=outbox_id,
+            )
+        except Exception as notify_err:
+            logger.warning(f"Post-commit notification error for booking #{booking_id}: {notify_err}")
+            if db.in_transaction():
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
+    return master_info
+
+
 @router.post("/bookings", response_model=BookingCreateResponse)
 async def api_create_booking(
     payload: BookingCreateRequest,
@@ -202,31 +255,23 @@ async def api_create_booking(
             expected_duration_minutes=payload.expected_duration_minutes,
         )
         booking = result.booking
+        booking_id_val = booking.id
+        booking_status = booking.status
 
-        # Reload booking with relations for notifications and safe response serialization
-        full_booking = await get_booking_with_relations(db, booking.id) or booking
-
-        # Notify salon admins, masters, and client via Telegram Bot if running
-        if bot and full_booking and not result.idempotent_replay:
-            await notify_booking_created(
-                db,
-                bot,
-                full_booking,
-                client_telegram_id=current_user.telegram_id,
-                outbox_id=result.outbox_id,
-            )
-
-        master_info = None
-        if full_booking and full_booking.master:
-            master_info = {
-                "id": full_booking.master.id,
-                "full_name": full_booking.master.full_name,
-            }
+        # Notify salon admins, masters, and client via Telegram Bot without failing committed bookings
+        master_info = await _deliver_booking_created_best_effort(
+            db,
+            bot,
+            booking_id_val,
+            client_telegram_id=current_user.telegram_id,
+            outbox_id=result.outbox_id,
+            should_notify=not result.idempotent_replay,
+        )
 
         return {
             "success": True,
-            "booking_id": booking.id,
-            "status": booking.status,
+            "booking_id": booking_id_val,
+            "status": booking_status,
             "master": master_info,
             "message": "Заявка на запись успешно оформлена",
         }
@@ -265,36 +310,30 @@ async def api_reassign_booking(
             expected_duration_minutes=payload.expected_duration_minutes,
         )
         booking = result.booking
-        full_booking = await get_booking_with_relations(db, booking.id) or booking
+        booking_id_val = booking.id
+        booking_status = booking.status
+        declined_ids = [
+            int(x)
+            for x in (booking.declined_master_ids or "").split(",")
+            if x.strip().isdigit()
+        ]
 
-        if bot and full_booking:
-            declined_ids = [
-                int(x)
-                for x in (full_booking.declined_master_ids or "").split(",")
-                if x.strip().isdigit()
-            ]
-            await notify_booking_created(
-                db,
-                bot,
-                full_booking,
-                client_telegram_id=current_user.telegram_id,
-                sync_cards=True,
-                exclude_ids=declined_ids or None,
-                dedup_sent=True,
-                outbox_id=result.outbox_id,
-            )
-
-        master_info = None
-        if full_booking and full_booking.master:
-            master_info = {
-                "id": full_booking.master.id,
-                "full_name": full_booking.master.full_name,
-            }
+        master_info = await _deliver_booking_created_best_effort(
+            db,
+            bot,
+            booking_id_val,
+            client_telegram_id=current_user.telegram_id,
+            outbox_id=result.outbox_id,
+            sync_cards=True,
+            exclude_ids=declined_ids or None,
+            dedup_sent=True,
+            should_notify=True,
+        )
 
         return {
             "success": True,
-            "booking_id": booking.id,
-            "status": booking.status,
+            "booking_id": booking_id_val,
+            "status": booking_status,
             "master": master_info,
             "message": "Заявка успешно обновлена и отправлена новому мастеру",
         }

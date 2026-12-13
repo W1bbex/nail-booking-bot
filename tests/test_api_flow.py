@@ -521,3 +521,107 @@ async def test_booking_and_reassign_reject_stale_service_offer_mismatch(
         headers={"X-Dev-User-Id": "999000502"},
     )
     assert bad_dur_reassign.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_create_and_reassign_succeed_when_post_commit_notification_fails(
+    client: AsyncClient, db_session, monkeypatch
+):
+    from datetime import datetime, time
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from api.dependencies import get_bot
+    from core.booking_assignment_service import decline_booking_by_master
+    from core.models import Booking, Master, NotificationOutbox
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    master_1_id = masters[0].id
+    master_2_id = masters[1].id
+    await db_session.commit()
+
+    target_date = (date.today() + timedelta(days=8)).isoformat()
+    monkeypatch.setattr(
+        "core.booking_service.get_salon_now",
+        lambda: datetime.combine(date.today(), time(10, 0)),
+    )
+    monkeypatch.setattr(
+        "core.slot_service.get_salon_now",
+        lambda: datetime.combine(date.today(), time(10, 0)),
+    )
+    monkeypatch.setattr(
+        "core.booking_assignment_service.get_salon_now",
+        lambda: datetime.combine(date.today(), time(10, 0)),
+    )
+
+    async def failing_notify(*_args, **_kwargs):
+        raise RuntimeError("sqlite3.OperationalError: database is locked")
+
+    monkeypatch.setattr("api.routes_client.notify_booking_created", failing_notify)
+
+    app = client._transport.app  # type: ignore[attr-defined]
+    prev_bot_override = app.dependency_overrides.get(get_bot)
+    app.dependency_overrides[get_bot] = lambda: SimpleNamespace(id=1)
+    try:
+        res_create = await client.post(
+            "/api/bookings",
+            json={
+                "master_id": master_1_id,
+                "service_id": 1,
+                "date": target_date,
+                "start_time": "11:00",
+                "client_name": "Ирина",
+                "client_phone": "+79995550011",
+            },
+            headers={"X-Dev-User-Id": "999000503"},
+        )
+        assert res_create.status_code == 200
+        booking_id = res_create.json()["booking_id"]
+
+        dec = await decline_booking_by_master(db_session, booking_id, 301, enqueue_outbox=False)
+        assert dec.ok is True
+
+        res_reassign = await client.post(
+            f"/api/bookings/{booking_id}/reassign",
+            json={
+                "master_id": master_2_id,
+                "service_id": 1,
+                "date": target_date,
+                "start_time": "14:00",
+                "client_name": "Ирина",
+                "client_phone": "+79995550011",
+            },
+            headers={"X-Dev-User-Id": "999000503"},
+        )
+        assert res_reassign.status_code == 200
+        body = res_reassign.json()
+        assert body["success"] is True
+        assert body["status"] == "pending"
+        assert body["master"]["id"] == master_2_id
+
+        booking = await db_session.get(Booking, booking_id)
+        assert booking is not None
+        assert booking.master_id == master_2_id
+        assert booking.start_time == time(14, 0)
+
+        outbox_rows = list(
+            (
+                await db_session.execute(
+                    select(NotificationOutbox).where(
+                        NotificationOutbox.booking_id == booking_id,
+                        NotificationOutbox.status == "pending",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(outbox_rows) >= 2
+    finally:
+        if prev_bot_override is not None:
+            app.dependency_overrides[get_bot] = prev_bot_override
+        else:
+            app.dependency_overrides.pop(get_bot, None)
