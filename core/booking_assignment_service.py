@@ -728,6 +728,7 @@ async def client_reassign_booking(
             start_time,
             ignore_lead_time=False,
             exclude_master_ids=declined_ids,
+            exclude_booking_id=booking.id,
         )
         await _ensure_master_interval_free(
             session,

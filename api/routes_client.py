@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import List, Optional
 
 from aiogram import Bot
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_bot
@@ -21,6 +21,7 @@ from api.schemas import (
 )
 from core.booking_assignment_service import client_reassign_booking
 from core.booking_service import (
+    _parse_declined_master_ids,
     cancel_booking,
     create_booking,
     get_booking_with_relations,
@@ -109,10 +110,14 @@ async def list_masters(db: AsyncSession = Depends(get_db)) -> list[dict]:
 
 @router.get("/slots", response_model=List[SlotItemResponse])
 async def list_available_slots(
+    request: Request,
     master_id: int = Query(...),
     service_id: int = Query(...),
     date_str: str = Query(..., alias="date"),
     include_unavailable: bool = Query(False),
+    reassign_booking_id: Optional[int] = Query(default=None, gt=0),
+    x_telegram_init_data: Optional[str] = Header(default=None, alias="X-Telegram-Init-Data"),
+    x_dev_user_id: Optional[str] = Header(default=None, alias="X-Dev-User-Id"),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict]:
     try:
@@ -120,12 +125,35 @@ async def list_available_slots(
     except ValueError:
         raise HTTPException(status_code=400, detail="Неверный формат даты, ожидается ГГГГ-ММ-ДД")
 
+    exclude_booking_id: Optional[int] = None
+    exclude_master_ids_for_slot = None
+    if reassign_booking_id is not None:
+        current_user = await get_current_user(
+            request=request,
+            x_telegram_init_data=x_telegram_init_data,
+            x_dev_user_id=x_dev_user_id,
+            db=db,
+        )
+        booking = await get_booking_with_relations(db, reassign_booking_id)
+        if not booking:
+            raise HTTPException(status_code=404, detail="Запись не найдена")
+        if not booking.client_user or booking.client_user.telegram_id != current_user.telegram_id:
+            raise HTTPException(status_code=403, detail="Вы можете просматривать слоты только для своей записи")
+        if booking.status != "awaiting_client_choice":
+            raise HTTPException(status_code=400, detail="Запись больше не ожидает выбора другого мастера")
+        exclude_booking_id = booking.id
+        declined_ids = _parse_declined_master_ids(booking.declined_master_ids)
+        if declined_ids:
+            exclude_master_ids_for_slot = (booking.booking_date, booking.start_time, declined_ids)
+
     return await get_available_slots(
         session=db,
         master_id=master_id,
         service_id=service_id,
         target_date=target_date,
         include_unavailable=include_unavailable,
+        exclude_booking_id=exclude_booking_id,
+        exclude_master_ids_for_slot=exclude_master_ids_for_slot,
     )
 
 

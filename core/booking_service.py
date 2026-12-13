@@ -365,6 +365,7 @@ async def _resolve_booking_master(
     *,
     ignore_lead_time: bool,
     exclude_master_ids: Optional[Sequence[int]] = None,
+    exclude_booking_id: Optional[int] = None,
 ) -> Tuple[Master, bool]:
     is_any_master = not master_id
     excluded_set = set(exclude_master_ids or ())
@@ -382,6 +383,7 @@ async def _resolve_booking_master(
                 target_date=booking_date,
                 now_override=now_override,
                 ignore_lead_time=ignore_lead_time,
+                exclude_booking_id=exclude_booking_id,
             )
             if any(s["start_time"] == st_str for s in cand_slots):
                 return cand, True

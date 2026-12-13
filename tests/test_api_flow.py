@@ -350,3 +350,89 @@ async def test_client_bookings_list_exposes_server_cancel_availability(
     assert "позднее" in (by_id[soon_booking.id]["cancel_disabled_reason"] or "")
     assert by_id[far_booking.id]["can_cancel"] is True
     assert by_id[far_booking.id]["cancel_disabled_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_reassign_slots_and_any_master_respect_old_booking_and_declined_masters(
+    client: AsyncClient, db_session, monkeypatch
+):
+    from datetime import datetime, time
+
+    from sqlalchemy import select
+
+    from core.booking_assignment_service import decline_booking_by_master
+    from core.models import Master
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    assert len(masters) >= 2
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = date.today() + timedelta(days=6)
+    monkeypatch.setattr(
+        "core.booking_service.get_salon_now",
+        lambda: datetime.combine(date.today(), time(10, 0)),
+    )
+    monkeypatch.setattr(
+        "core.slot_service.get_salon_now",
+        lambda: datetime.combine(date.today(), time(10, 0)),
+    )
+    monkeypatch.setattr(
+        "core.booking_assignment_service.get_salon_now",
+        lambda: datetime.combine(date.today(), time(10, 0)),
+    )
+
+    res_book = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": masters[0].id,
+            "service_id": 1,
+            "date": target_date.isoformat(),
+            "start_time": "10:00",
+            "client_name": "Алина",
+            "client_phone": "+79995551122",
+        },
+        headers={"X-Dev-User-Id": "999000501"},
+    )
+    assert res_book.status_code == 200
+    booking_id = res_book.json()["booking_id"]
+
+    dec = await decline_booking_by_master(db_session, booking_id, 301, enqueue_outbox=False)
+    assert dec.ok is True
+
+    # Overlapping slot 10:30 for same master 0 is available when reassign_booking_id is supplied,
+    # whereas original 10:00 is blocked for declined master 0
+    res_slots_m0 = await client.get(
+        f"/api/slots?master_id={masters[0].id}&service_id=1&date={target_date.isoformat()}"
+        f"&include_unavailable=true&reassign_booking_id={booking_id}",
+        headers={"X-Dev-User-Id": "999000501"},
+    )
+    assert res_slots_m0.status_code == 200
+    m0_by_time = {s["start_time"]: s for s in res_slots_m0.json()}
+    assert m0_by_time["10:00"]["available"] is False
+    assert m0_by_time["10:30"]["available"] is True
+
+    # Foreign user cannot inspect slots with another user's reassign_booking_id
+    res_foreign = await client.get(
+        f"/api/slots?master_id={masters[0].id}&service_id=1&date={target_date.isoformat()}"
+        f"&reassign_booking_id={booking_id}",
+        headers={"X-Dev-User-Id": "999000999"},
+    )
+    assert res_foreign.status_code == 403
+
+    # Reassign via "any master" (master_id=0) on overlapping slot 10:30 succeeds
+    res_reassign_any = await client.post(
+        f"/api/bookings/{booking_id}/reassign",
+        json={
+            "master_id": 0,
+            "service_id": 1,
+            "date": target_date.isoformat(),
+            "start_time": "10:30",
+            "client_name": "Алина",
+            "client_phone": "+79995551122",
+        },
+        headers={"X-Dev-User-Id": "999000501"},
+    )
+    assert res_reassign_any.status_code == 200
+    assert res_reassign_any.json()["status"] == "pending"

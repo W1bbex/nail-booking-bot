@@ -1203,3 +1203,116 @@ globalThis.document = {
     assert "app.cancelBooking(1" not in payload["bookingsHtml"]
     assert "не позднее чем за 2 ч." in payload["bookingsHtml"]
     assert "app.cancelBooking(2" in payload["bookingsHtml"]
+
+
+def test_miniapp_reassign_from_success_my_bookings_preserves_id_and_comment_isolation():
+    preamble = """
+const elementsById = {
+  reassignModeBanner: { classList: { add() {}, remove() {} }, innerHTML: "" },
+  clientNameInput: { value: "Алина" },
+  clientPhoneInput: { value: "+79995551122" },
+  clientCommentInput: { value: "" },
+  submitBtn: { disabled: false, textContent: "Записаться на маникюр" },
+  stepConfirmBackBtn: { disabled: false },
+  successDetails: { innerHTML: "" },
+  serviceSummaryChip: { innerHTML: "" },
+  slotsContainer: { innerHTML: "" },
+  bookView: { classList: { toggle() {} } },
+  myBookingsView: { classList: { toggle() {} } },
+  aboutView: { classList: { toggle() {} } },
+  adminView: { classList: { toggle() {} } },
+};
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "", hash: "" },
+  addEventListener() {},
+  scrollTo() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) { return elementsById[id] || { classList: { add() {}, remove() {}, toggle() {} }, innerHTML: "" }; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+(async () => {
+  const requests = [];
+  app.elements.reassignModeBanner = elementsById.reassignModeBanner;
+  app.elements.serviceSummaryChip = elementsById.serviceSummaryChip;
+  app.elements.slotsContainer = elementsById.slotsContainer;
+  app.elements.datesStrip = { querySelector() { return null; } };
+  app.elements.bookView = elementsById.bookView;
+  app.elements.myBookingsView = elementsById.myBookingsView;
+  app.elements.aboutView = elementsById.aboutView;
+  app.elements.adminView = elementsById.adminView;
+  app.state.services = [{ id: 1, name: "Маникюр", duration_minutes: 60, price: 2000 }];
+  app.showToast = () => {};
+  app.loadMyBookings = async () => {};
+  app.apiRequest = async (url, opts) => {
+    requests.push({ url, body: opts?.body ? JSON.parse(opts.body) : null });
+    if (url.startsWith("/api/slots")) return [];
+    return { booking_id: 21, status: "pending", master: { id: 2, full_name: "Мария" } };
+  };
+
+  // Start after step 5 success screen, move to my_bookings, then open reassign
+  app.state.client.currentStep = 5;
+  await app.showTab("my_bookings");
+  app.startReassignBooking({
+    id: 20,
+    status: "awaiting_client_choice",
+    service_id: 1,
+    date: "2026-12-15",
+    start_time: "12:00",
+    comment: "Комментарий А",
+  });
+  const commentAfterA = elementsById.clientCommentInput.value;
+  app.clearReassignMode();
+  const commentAfterClear = elementsById.clientCommentInput.value;
+
+  app.state.client.currentStep = 5;
+  await app.showTab("my_bookings");
+  app.startReassignBooking({
+    id: 21,
+    status: "awaiting_client_choice",
+    service_id: 1,
+    date: "2026-12-16",
+    start_time: "14:00",
+    comment: "Комментарий Б",
+  });
+  const idAfterStart = app.state.client.reassignBookingId;
+  app.state.client.selectedMaster = { id: 2, full_name: "Мария" };
+  app.state.client.selectedDate = "2026-12-16";
+  app.state.client.selectedSlot = { startTime: "14:00", endTime: "15:00" };
+  await app.loadSlots();
+  await app.submitBooking();
+
+  // Also test entering reassign for booking without comment after a dirty field
+  app.startReassignBooking({
+    id: 22,
+    status: "awaiting_client_choice",
+    service_id: 1,
+    date: "2026-12-17",
+    start_time: "15:00",
+    comment: null,
+  });
+  const commentForEmptyB = elementsById.clientCommentInput.value;
+
+  console.log(JSON.stringify({
+    commentAfterA,
+    commentAfterClear,
+    idAfterStart,
+    commentForEmptyB,
+    requests,
+  }));
+})();
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("client_booking.js",))
+    assert payload["commentAfterA"] == "Комментарий А"
+    assert payload["commentAfterClear"] == ""
+    assert payload["idAfterStart"] == 21
+    assert payload["commentForEmptyB"] == ""
+    slot_req = next(r for r in payload["requests"] if r["url"].startswith("/api/slots"))
+    assert "reassign_booking_id=21" in slot_req["url"]
+    post_req = next(r for r in payload["requests"] if r["body"] is not None)
+    assert post_req["url"] == "/api/bookings/21/reassign"
+    assert post_req["body"]["comment"] == "Комментарий Б"

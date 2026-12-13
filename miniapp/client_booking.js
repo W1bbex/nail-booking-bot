@@ -183,7 +183,9 @@
       this.elements.slotsContainer.innerHTML = `<div class="slots-loading">Загружаем свободные слоты...</div>`;
 
       try {
-        const url = `/api/slots?master_id=${this.state.client.selectedMaster.id}&service_id=${this.state.client.selectedService.id}&date=${targetDate}&include_unavailable=true`;
+        const reassignId = this.state.client.reassignBookingId;
+        const reassignParam = reassignId ? `&reassign_booking_id=${encodeURIComponent(reassignId)}` : "";
+        const url = `/api/slots?master_id=${this.state.client.selectedMaster.id}&service_id=${this.state.client.selectedService.id}&date=${targetDate}&include_unavailable=true${reassignParam}`;
         const fetchOpts = this._slotsAbortController ? { signal: this._slotsAbortController.signal } : {};
         const slots = await this.apiRequest(url, fetchOpts);
         if (reqSeq !== this._slotsRequestSeq) {
@@ -292,8 +294,13 @@
     },
 
     clearReassignMode() {
+      const hadReassign = Boolean(this.state.client.reassignBookingId || this.state.client.reassignBooking);
       this.state.client.reassignBookingId = null;
       this.state.client.reassignBooking = null;
+      const commentInput = document.getElementById("clientCommentInput");
+      if (commentInput && hadReassign) {
+        commentInput.value = "";
+      }
       this.renderReassignBanner();
       const submitBtn = document.getElementById("submitBtn");
       if (submitBtn && !this._isSubmittingBooking) {
@@ -303,13 +310,18 @@
 
     startReassignBooking(booking) {
       if (!booking || !booking.id) return;
+      if (this.state.activeTab !== "book" && typeof this.showTab === "function") {
+        this.showTab("book");
+      } else if (this.state.client.currentStep === 5) {
+        this.resetBookingFlow(false);
+      }
       this.state.client.reassignBookingId = booking.id;
       this.state.client.reassignBooking = booking;
       this._bookingIdempotencyKey = null;
       this.renderReassignBanner();
       const commentInput = document.getElementById("clientCommentInput");
-      if (commentInput && booking.comment && !commentInput.value) {
-        commentInput.value = booking.comment;
+      if (commentInput) {
+        commentInput.value = booking.comment || "";
       }
       if (booking.date && this.elements?.datesStrip) {
         const dateEl = this.elements.datesStrip.querySelector?.(`.date-item[data-date="${booking.date}"]`);
@@ -318,9 +330,6 @@
           dateEl.classList.add("active");
           this.state.client.selectedDate = booking.date;
         }
-      }
-      if (this.state.activeTab !== "book" && typeof this.showTab === "function") {
-        this.showTab("book");
       }
       if (booking.service_id && this.state.services?.some((s) => s.id === booking.service_id)) {
         this.selectService(booking.service_id);
@@ -525,6 +534,10 @@
       this.state.client.selectedMaster = null;
       this.state.client.selectedSlot = null;
       this.clearReassignMode?.();
+      const commentInput = document.getElementById("clientCommentInput");
+      if (commentInput) {
+        commentInput.value = "";
+      }
       const submitBtn = document.getElementById("submitBtn");
       if (submitBtn) {
         submitBtn.disabled = false;

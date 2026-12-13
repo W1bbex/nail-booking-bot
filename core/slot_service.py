@@ -53,6 +53,7 @@ def _calculate_master_slots(
     current_dt: datetime,
     include_unavailable: bool = False,
     ignore_lead_time: bool = False,
+    blocked_start_times: Optional[set[time]] = None,
 ) -> List[Dict[str, Any]]:
     """Compute available (and optionally unavailable) slots for a single master."""
     if not master.is_active or master.archived_at is not None:
@@ -99,14 +100,16 @@ def _calculate_master_slots(
                     has_block_conflict = True
                     break
 
-        if has_booking_conflict or has_block_conflict:
+        has_declined_conflict = bool(blocked_start_times and slot_start_time in blocked_start_times)
+
+        if has_booking_conflict or has_block_conflict or has_declined_conflict:
             if include_unavailable:
                 slots.append({
                     "start_time": slot_start_time.strftime("%H:%M"),
                     "end_time": slot_end_time.strftime("%H:%M"),
                     "duration_minutes": duration_minutes,
                     "available": False,
-                    "reason": "booked" if has_booking_conflict else "break",
+                    "reason": "break" if has_block_conflict else "booked",
                 })
             cursor_dt += timedelta(minutes=step_minutes)
             continue
@@ -132,7 +135,17 @@ async def get_available_slots(
     now_override: Optional[datetime] = None,
     include_unavailable: bool = False,
     ignore_lead_time: bool = False,
+    exclude_booking_id: Optional[int] = None,
+    exclude_master_ids_for_slot: Optional[tuple[date, time, Sequence[int]]] = None,
 ) -> List[Dict[str, Any]]:
+    declined_slot_start: Optional[time] = None
+    declined_master_set: set[int] = set()
+    if exclude_master_ids_for_slot is not None:
+        slot_date, slot_start, excluded_ids = exclude_master_ids_for_slot
+        if target_date == slot_date:
+            declined_slot_start = slot_start
+            declined_master_set = set(excluded_ids)
+
     # If master_id is 0 or None, find slots across ANY active master ("Любой мастер")
     if not master_id:
         service = (await session.execute(
@@ -155,13 +168,15 @@ async def get_available_slots(
 
         master_ids = [m.id for m in active_masters]
 
-        res_bookings = await session.execute(
-            select(Booking).where(
-                Booking.master_id.in_(master_ids),
-                Booking.booking_date == target_date,
-                Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-            )
-        )
+        booking_conditions = [
+            Booking.master_id.in_(master_ids),
+            Booking.booking_date == target_date,
+            Booking.status.in_(ACTIVE_BOOKING_STATUSES),
+        ]
+        if exclude_booking_id is not None:
+            booking_conditions.append(Booking.id != exclude_booking_id)
+
+        res_bookings = await session.execute(select(Booking).where(*booking_conditions))
         bookings_by_master: Dict[int, List[Booking]] = defaultdict(list)
         for b in res_bookings.scalars().all():
             bookings_by_master[b.master_id].append(b)
@@ -178,6 +193,11 @@ async def get_available_slots(
 
         slot_map: Dict[str, Dict[str, Any]] = {}
         for m in active_masters:
+            blocked_starts = (
+                {declined_slot_start}
+                if declined_slot_start is not None and m.id in declined_master_set
+                else None
+            )
             m_slots = _calculate_master_slots(
                 master=m,
                 service=service,
@@ -187,6 +207,7 @@ async def get_available_slots(
                 current_dt=current_dt,
                 include_unavailable=include_unavailable,
                 ignore_lead_time=ignore_lead_time,
+                blocked_start_times=blocked_starts,
             )
             for s in m_slots:
                 st = s["start_time"]
@@ -231,13 +252,15 @@ async def get_available_slots(
         return []
 
     # 3. Fetch all active bookings for this master on this date
-    res_bookings = await session.execute(
-        select(Booking).where(
-            Booking.master_id == master_id,
-            Booking.booking_date == target_date,
-            Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-        )
-    )
+    booking_conditions = [
+        Booking.master_id == master_id,
+        Booking.booking_date == target_date,
+        Booking.status.in_(ACTIVE_BOOKING_STATUSES),
+    ]
+    if exclude_booking_id is not None:
+        booking_conditions.append(Booking.id != exclude_booking_id)
+
+    res_bookings = await session.execute(select(Booking).where(*booking_conditions))
     existing_bookings = res_bookings.scalars().all()
 
     # 4. Fetch blocked intervals
@@ -248,6 +271,11 @@ async def get_available_slots(
         )
     )
     blocked_intervals = res_blocks.scalars().all()
+    blocked_starts = (
+        {declined_slot_start}
+        if declined_slot_start is not None and master.id in declined_master_set
+        else None
+    )
 
     return _calculate_master_slots(
         master=master,
@@ -258,4 +286,5 @@ async def get_available_slots(
         current_dt=current_dt,
         include_unavailable=include_unavailable,
         ignore_lead_time=ignore_lead_time,
+        blocked_start_times=blocked_starts,
     )
