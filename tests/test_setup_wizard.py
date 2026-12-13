@@ -265,3 +265,44 @@ def test_configure_rolls_back_env_if_config_write_fails(tmp_path, monkeypatch):
 
     assert env_path.read_text(encoding="utf-8") == orig_env
     assert cfg_path.read_text(encoding="utf-8") == orig_cfg
+
+
+def test_setup_wizard_preserves_other_admins_when_reconfirming_owner_and_shows_platform_cmd(
+    tmp_path, monkeypatch
+):
+    import setup_wizard
+
+    config = {
+        "server": {"host": "127.0.0.1", "dev_mode": True},
+        "admin_telegram_ids": [84, 42],
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    answers = iter(["2", "42", "https://example.org"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
+    monkeypatch.setattr("setup_wizard.read_token", lambda: "123456:abcdef")
+    monkeypatch.setattr("setup_wizard.api_call", lambda *args: {"is_bot": True, "username": "example_bot"})
+    monkeypatch.setattr("setup_wizard.mini_app_status", lambda *args: ("Main App: статус", "Menu Button: статус"))
+    assert configure(tmp_path, telegram_only=True)
+    updated = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert updated["admin_telegram_ids"] == [42, 84]
+
+    # Switching to a brand-new owner replaces the admin list
+    answers_new = iter(["2", "99", "https://example.org"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(answers_new))
+    assert configure(tmp_path, telegram_only=True)
+    switched = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert switched["admin_telegram_ids"] == [99]
+
+    # Demo hint shows PowerShell command on Windows and POSIX syntax on Linux
+    captured_panels: list[tuple[str, tuple[str, ...]]] = []
+    monkeypatch.setattr("wizard_ui.choose", lambda *args, **kwargs: "1")
+    monkeypatch.setattr("wizard_ui.clear", lambda: None)
+    monkeypatch.setattr("wizard_ui.panel", lambda title, lines: captured_panels.append((title, lines)))
+
+    monkeypatch.setattr(setup_wizard.sys, "platform", "win32")
+    assert configure(tmp_path, telegram_only=False) is True
+    assert any('$env:NAIL_LOCAL_PREVIEW="1"; python bot.py' in line for line in captured_panels[-1][1])
+
+    monkeypatch.setattr(setup_wizard.sys, "platform", "linux")
+    assert configure(tmp_path, telegram_only=False) is True
+    assert any("NAIL_LOCAL_PREVIEW=1 python bot.py" in line for line in captured_panels[-1][1])

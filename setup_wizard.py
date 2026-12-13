@@ -235,12 +235,17 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
             demo_config_path = root / "data" / "preview_config.json"
             _atomic_write_text(demo_config_path, json.dumps(demo_config, ensure_ascii=False, indent=2) + "\n")
             clear()
+            preview_cmd = (
+                'Запуск (PowerShell): $env:NAIL_LOCAL_PREVIEW="1"; python bot.py или через launcher.py.'
+                if sys.platform == "win32"
+                else "Запуск: NAIL_LOCAL_PREVIEW=1 python bot.py или через launcher.py."
+            )
             panel(
                 "Локальное демо подготовлено",
                 (
                     f"Конфигурация демо сохранена в {demo_config_path.relative_to(root).as_posix()}.",
                     "Рабочий config.json и база studio.db не изменены.",
-                    "Запуск: NAIL_LOCAL_PREVIEW=1 python bot.py или через launcher.py.",
+                    preview_cmd,
                 ),
             )
             return True
@@ -320,7 +325,20 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
         prev_env = env_path.read_text(encoding="utf-8") if had_env else ""
         lines = [line for line in prev_env.splitlines() if not re.match(r"\s*(?:export\s+)?BOT_TOKEN\s*=", line)]
         lines.append(f"BOT_TOKEN={token}")
-        config["admin_telegram_ids"] = [admin]
+        raw_existing_admins = config.get("admin_telegram_ids", [])
+        existing_admins: list[int] = []
+        if isinstance(raw_existing_admins, list):
+            for item in raw_existing_admins:
+                try:
+                    parsed_id = int(item)
+                except (ValueError, TypeError):
+                    continue
+                if parsed_id > 0 and parsed_id not in existing_admins:
+                    existing_admins.append(parsed_id)
+        if admin in existing_admins:
+            config["admin_telegram_ids"] = [admin] + [a for a in existing_admins if a != admin]
+        else:
+            config["admin_telegram_ids"] = [admin]
         config["server"].update(public_url=url, dev_mode=False)
 
         # Atomic writes with rollback of .env if writing config.json fails
