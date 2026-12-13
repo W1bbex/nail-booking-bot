@@ -32,7 +32,7 @@ from handlers.telegram_utils import parse_callback_int, safe_edit_text
 from notifiers.booking_notifier import notify_manual_booking_created
 from ui.dashboards import admin_booking_card
 from ui.formatters import escape, format_date, format_money, format_short_weekday_date
-from ui.keyboards import admin_booking_keyboard, admin_main_keyboard
+from ui.keyboards import _build_pagination_row, admin_booking_keyboard, admin_main_keyboard
 
 logger = setup_logger("handlers.admin_manual_booking")
 admin_manual_booking_router = Router(name="admin_manual_booking")
@@ -135,14 +135,34 @@ async def cb_manual_book_service(call: CallbackQuery) -> None:
     parts = call.data.split(":")
     master_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
     service_id = parse_callback_int(parts[2]) if len(parts) > 2 else None
-    if master_id is None or service_id is None:
+    raw_page = parse_callback_int(parts[3]) if len(parts) > 3 else 0
+    if master_id is None or service_id is None or raw_page is None:
         await call.answer("Некорректные данные", show_alert=True)
         return
     await call.answer()
 
     today = get_salon_now().date()
-    dates = [today + timedelta(days=offset) for offset in range(14)]
-    rows = [[InlineKeyboardButton(text=format_short_weekday_date(d), callback_data=f"admin_mb_d:{master_id}:{service_id}:{d.isoformat()}", style="primary") for d in dates[i:i + 3]] for i in range(0, len(dates), 3)]
+    horizon_days = max(0, int(settings.booking.get("horizon_days", 14)))
+    dates = [today + timedelta(days=offset) for offset in range(horizon_days + 1)]
+    page_size = 15
+    total_pages = max(1, (len(dates) + page_size - 1) // page_size)
+    cur_page = max(0, min(raw_page, total_pages - 1))
+    page_dates = dates[cur_page * page_size : (cur_page + 1) * page_size]
+
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=format_short_weekday_date(d),
+                callback_data=f"admin_mb_d:{master_id}:{service_id}:{d.isoformat()}",
+                style="primary",
+            )
+            for d in page_dates[i : i + 3]
+        ]
+        for i in range(0, len(page_dates), 3)
+    ]
+    nav_row = _build_pagination_row(f"admin_mb_s:{master_id}:{service_id}", cur_page, len(dates), page_size)
+    if nav_row:
+        rows.append(nav_row)
     rows.append([InlineKeyboardButton(text="Назад", callback_data=f"admin_mb_m:{master_id}", style="primary")])
     text = (
         "<b>РУЧНАЯ ЗАПИСЬ КЛИЕНТА (Шаг 3 из 5)</b>\n\n"

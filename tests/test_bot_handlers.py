@@ -864,3 +864,63 @@ async def test_legacy_service_toggle_without_target_state_refreshes_card_without
     assert legacy_call.answer.await_args.kwargs.get("show_alert") is True
     refreshed_kb = legacy_call.message.edit_text.await_args.kwargs["reply_markup"]
     assert refreshed_kb.inline_keyboard[1][0].callback_data == f"admin_srv_toggle:{srv.id}:1"
+
+
+@pytest.mark.asyncio
+async def test_manual_booking_step3_respects_horizon_days_inclusively_and_paginates(monkeypatch):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+    base_today = get_salon_now().date()
+
+    # Default horizon 14 -> 15 dates (today .. today+14)
+    monkeypatch.setattr(settings, "booking", {**settings.booking, "horizon_days": 14})
+    call_14 = SimpleNamespace(
+        data="admin_mb_s:1:1",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await manual_handler.cb_manual_book_service(call_14)
+    cbs_14 = [
+        btn.callback_data
+        for row in call_14.message.edit_text.await_args.kwargs["reply_markup"].inline_keyboard
+        for btn in row
+        if (btn.callback_data or "").startswith("admin_mb_d:")
+    ]
+    assert len(cbs_14) == 15
+    assert cbs_14[-1].endswith((base_today + timedelta(days=14)).isoformat())
+
+    # Short horizon 3 -> 4 dates
+    monkeypatch.setattr(settings, "booking", {**settings.booking, "horizon_days": 3})
+    call_3 = SimpleNamespace(
+        data="admin_mb_s:1:1",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await manual_handler.cb_manual_book_service(call_3)
+    cbs_3 = [
+        btn.callback_data
+        for row in call_3.message.edit_text.await_args.kwargs["reply_markup"].inline_keyboard
+        for btn in row
+        if (btn.callback_data or "").startswith("admin_mb_d:")
+    ]
+    assert len(cbs_3) == 4
+
+    # Long horizon 20 -> paginates across pages
+    monkeypatch.setattr(settings, "booking", {**settings.booking, "horizon_days": 20})
+    call_p1 = SimpleNamespace(
+        data="admin_mb_s:1:1:1",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await manual_handler.cb_manual_book_service(call_p1)
+    p1_cbs = [
+        btn.callback_data
+        for row in call_p1.message.edit_text.await_args.kwargs["reply_markup"].inline_keyboard
+        for btn in row
+    ]
+    date_cbs_p1 = [cb for cb in p1_cbs if cb.startswith("admin_mb_d:")]
+    assert len(date_cbs_p1) == 6
+    assert date_cbs_p1[-1].endswith((base_today + timedelta(days=20)).isoformat())
+    assert "admin_mb_s:1:1:0" in p1_cbs
