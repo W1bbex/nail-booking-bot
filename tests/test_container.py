@@ -70,3 +70,32 @@ def test_ensure_persisted_config_seeds_once_and_preserves_changes(tmp_path):
     config.ensure_persisted_config(resolved, bundled)
     assert json.loads(persisted.read_text(encoding="utf-8"))["salon"]["name"] == "Persisted Salon"
 
+
+def test_container_runtime_env_overrides_persisted_server_binding(tmp_path: Path, monkeypatch):
+    from core.config import Settings
+
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "ENV NAIL_SERVER_HOST=0.0.0.0" in dockerfile
+    assert "ENV NAIL_SERVER_PORT=8080" in dockerfile
+    assert "ENV NAIL_DEV_MODE=0" in dockerfile
+
+    persisted_payload = {
+        "server": {"host": "127.0.0.1", "port": 8765, "dev_mode": True},
+        "admin_telegram_ids": [777],
+        "salon": {"name": "Legacy Studio", "timezone": "Europe/Moscow"},
+    }
+    raw_before = json.dumps(persisted_payload, ensure_ascii=False, indent=2)
+    persisted = tmp_path / "config.json"
+    persisted.write_text(raw_before, encoding="utf-8")
+
+    monkeypatch.setenv("NAIL_SERVER_HOST", "0.0.0.0")
+    monkeypatch.setenv("NAIL_SERVER_PORT", "8080")
+    monkeypatch.setenv("NAIL_DEV_MODE", "0")
+
+    loaded = Settings(lazy=True).load(config_path=persisted)
+    assert loaded.host == "0.0.0.0"
+    assert loaded.port == 8080
+    assert loaded.dev_mode is False
+    assert loaded.salon["name"] == "Legacy Studio"
+    assert persisted.read_text(encoding="utf-8") == raw_before
+

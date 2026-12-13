@@ -26,6 +26,9 @@ COPY --from=builder /opt/venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
+ENV NAIL_SERVER_HOST=0.0.0.0
+ENV NAIL_SERVER_PORT=8080
+ENV NAIL_DEV_MODE=0
 
 # Create non-root system user with configurable host-aligned UID/GID
 ARG APP_UID=1000

@@ -194,6 +194,19 @@ class Settings:
             except (ValueError, TypeError):
                 logger.warning("Invalid server port in config.json, defaulting to 8080")
                 self.port = 8080
+            # Runtime container/environment overrides take precedence over persisted config.json
+            env_host = os.getenv("NAIL_SERVER_HOST", "").strip()
+            if env_host:
+                self.host = env_host
+            env_port_raw = os.getenv("NAIL_SERVER_PORT", "").strip()
+            if env_port_raw:
+                try:
+                    env_port = int(env_port_raw)
+                except ValueError as port_exc:
+                    raise ValueError(f"Некорректный порт NAIL_SERVER_PORT={env_port_raw!r}") from port_exc
+                if not (1 <= env_port <= 65535):
+                    raise ValueError(f"Порт NAIL_SERVER_PORT={env_port} должен быть в диапазоне 1..65535")
+                self.port = env_port
             raw_pub = self.server.get("public_url")
             self.public_url: str = (
                 raw_pub.strip()
@@ -201,6 +214,10 @@ class Settings:
                 else f"http://{self.host}:{self.port}"
             )
             self.dev_mode: bool = bool(self.server.get("dev_mode", False))
+            env_dev_raw = os.getenv("NAIL_DEV_MODE", "").strip()
+            if env_dev_raw:
+                self.dev_mode = env_dev_raw.lower() in ("1", "true", "yes", "on")
+
             is_preview = is_local_preview_enabled()
             if is_preview:
                 self.host = "127.0.0.1"
