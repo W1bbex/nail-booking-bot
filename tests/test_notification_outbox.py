@@ -1079,3 +1079,103 @@ async def test_outbox_skips_stale_booking_declined_after_reassign_and_second_dec
     assert "Белла" in client_texts[0]
     assert "16:00" in client_texts[0]
     assert "Алиса" not in client_texts[0]
+
+
+@pytest.mark.asyncio
+async def test_deleted_master_card_prunes_stale_record_and_resends_confirmation(
+    db_session, monkeypatch
+):
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=4)
+    created = await create_booking(
+        db_session,
+        999000612,
+        "Диана",
+        "+79996120001",
+        masters[0].id,
+        1,
+        target_date,
+        time(14, 0),
+        outbox_event_type=None,
+    )
+    booking = created.booking
+    db_session.add(
+        BookingMessage(booking_id=booking.id, chat_id=301, message_id=501, kind="master_claim")
+    )
+    await db_session.commit()
+
+    confirm_res = await confirm_booking(db_session, booking.id, 9001)
+
+    async def edit_raises_not_found(**kwargs):
+        if kwargs.get("chat_id") == 301:
+            raise RuntimeError("Bad Request: message to edit not found")
+        return None
+
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=955)),
+        edit_message_text=AsyncMock(side_effect=edit_raises_not_found),
+    )
+    await notify_booking_confirmed(
+        db_session,
+        bot,
+        confirm_res.booking,
+        sync_cards=True,
+        outbox_id=confirm_res.outbox_id,
+    )
+
+    sent_chats = [c.kwargs.get("chat_id") or c.args[0] for c in bot.send_message.await_args_list]
+    assert 301 in sent_chats
+    tracked_301 = list(
+        (
+            await db_session.execute(
+                select(BookingMessage).where(
+                    BookingMessage.booking_id == booking.id,
+                    BookingMessage.chat_id == 301,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(tracked_301) == 1
+    assert tracked_301[0].message_id == 955 and tracked_301[0].kind == "master_card"
+
+
+@pytest.mark.asyncio
+async def test_overdue_assignment_card_omits_decline_keyboard_and_prompt(
+    db_session, monkeypatch
+):
+    from notifiers import telegram_transport
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=4)
+    late_booking = (
+        await create_booking(
+            db_session,
+            999000613,
+            "Ева",
+            "+79996130001",
+            masters[0].id,
+            1,
+            target_date,
+            time(16, 0),
+            auto_confirm=True,
+            outbox_event_type=None,
+        )
+    ).booking
+    monkeypatch.setattr(
+        "core.booking_assignment_service.get_salon_now",
+        lambda: datetime.combine(late_booking.booking_date, late_booking.end_time) + timedelta(minutes=5),
+    )
+    late_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=966)))
+    await telegram_transport.notify_assigned_master(db_session, late_bot, late_booking)
+    late_call = late_bot.send_message.await_args
+    assert late_call.kwargs.get("reply_markup") is None
+    assert "форс-мажор" not in late_call.kwargs["text"]

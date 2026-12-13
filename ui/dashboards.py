@@ -349,7 +349,12 @@ def master_order_broadcast_card(b: Booking) -> str:
     return "\n".join(lines)
 
 
-def master_assigned_card(b: Booking, is_auto: bool = False) -> str:
+def master_assigned_card(
+    b: Booking,
+    is_auto: bool = False,
+    *,
+    is_actionable: bool = True,
+) -> str:
     if is_auto:
         icon = tg_icon("check")
         title = "ВАМ АВТОМАТИЧЕСКИ НАЗНАЧЕН ЗАКАЗ"
@@ -375,9 +380,12 @@ def master_assigned_card(b: Booking, is_auto: bool = False) -> str:
         "<b>Клиент:</b>",
         f" ├ {escape(clip_text(b.client_name, 100))} ({escape(clip_text(b.client_phone, 32))})",
         f" └ Пожелания: {escape(clip_text(b.comment, 500)) if b.comment else 'Без комментария'}",
-        "",
-        "Если у вас возник форс-мажор, вы можете отказаться от выполнения заказа:",
     ]
+    if is_actionable:
+        lines.extend([
+            "",
+            "Если у вас возник форс-мажор, вы можете отказаться от выполнения заказа:",
+        ])
     return "\n".join(lines)
 
 

@@ -46,18 +46,27 @@ _BUTTON_USER_ERROR_MARKERS = (
 )
 
 
-_HARMLESS_EDIT_ERROR_MARKERS = (
-    "message is not modified",
+_MISSING_MESSAGE_EDIT_MARKERS = (
     "message to edit not found",
-    "message can't be edited",
     "message_id_invalid",
 )
+
+_HARMLESS_EDIT_ERROR_MARKERS = (
+    "message is not modified",
+    "message can't be edited",
+) + _MISSING_MESSAGE_EDIT_MARKERS
 
 
 def is_permanent_telegram_error(err: Exception | str) -> bool:
     """Return True when Telegram failure indicates an unreachable recipient or malformed payload."""
     msg = str(err).lower()
     return any(marker in msg for marker in _PERMANENT_TG_ERROR_MARKERS)
+
+
+def is_missing_message_error(err: Exception | str) -> bool:
+    """Return True when Telegram says the tracked message no longer exists."""
+    msg = str(err).lower()
+    return any(marker in msg for marker in _MISSING_MESSAGE_EDIT_MARKERS)
 
 
 def is_harmless_edit_error(err: Exception | str) -> bool:
@@ -401,11 +410,12 @@ async def notify_assigned_master(
         if booking.master.telegram_id in sent_chats:
             return []
     try:
+        can_decline = is_booking_declinable_now(booking)
         sent_msg = await send_telegram_message(
             bot,
             booking.master.telegram_id,
-            master_assigned_card(booking, is_auto=is_auto),
-            reply_markup=master_assigned_keyboard(booking.id),
+            master_assigned_card(booking, is_auto=is_auto, is_actionable=can_decline),
+            reply_markup=master_assigned_keyboard(booking.id) if can_decline else None,
         )
         if handled_keys is not None:
             handled_keys.add(delivery_key)
@@ -567,6 +577,9 @@ async def sync_booking_messages(
         except Exception as e:
             if is_harmless_edit_error(e):
                 logger.debug(f"Harmless booking card sync skip for message {tm.message_id} in chat {tm.chat_id}: {e}")
+                if is_missing_message_error(e):
+                    await session.delete(tm)
+                    await session.flush()
                 if handled_keys is not None:
                     handled_keys.add(sync_key)
                 continue
