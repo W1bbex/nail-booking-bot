@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from dotenv import dotenv_values
+
 from core.config import PREVIEW_ADMIN_TELEGRAM_ID
 from core.lock import SingleInstanceLock
 from owner_setup import SetupError, api_call, identify_owner, mini_app_status
@@ -191,11 +193,28 @@ def _atomic_write_text(target: Path, content: str) -> None:
         raise
 
 
+def _resolve_live_config_path(root: Path, env_path: Path) -> Path:
+    """Resolve the active non-preview config path, never modifying tracked root config.json."""
+    env_map = dotenv_values(env_path) if env_path.is_file() else {}
+    raw_override = (os.getenv("NAIL_CONFIG_PATH") or str(env_map.get("NAIL_CONFIG_PATH") or "")).strip()
+    if raw_override:
+        candidate = Path(raw_override)
+        resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+        if resolved.name != "preview_config.json" and resolved != (root / "config.json").resolve():
+            return resolved
+    return root / "data" / "config.json"
+
+
 def _configure(root: Path, *, telegram_only: bool) -> bool:
     from wizard_ui import choose, clear, field, panel
-    config_path, env_path = root / "config.json", root / ".env"
+    env_path = root / ".env"
+    template_path = root / "config.json"
+    config_path = _resolve_live_config_path(root, env_path)
+    read_path = config_path if config_path.is_file() else template_path
+    initial_cfg_exists = config_path.is_file()
     try:
-        config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+        initial_cfg_raw = config_path.read_text(encoding="utf-8") if initial_cfg_exists else None
+        config = json.loads(read_path.read_text(encoding="utf-8")) if read_path.is_file() else {}
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         panel("Ошибка в config.json", (f"Не удалось прочитать конфигурацию: {exc}",))
         field("Enter — назад")
@@ -236,7 +255,7 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
             _atomic_write_text(demo_config_path, json.dumps(demo_config, ensure_ascii=False, indent=2) + "\n")
             clear()
             preview_cmd = (
-                'Запуск (PowerShell): $env:NAIL_LOCAL_PREVIEW="1"; python bot.py или через launcher.py.'
+                "Запуск (PowerShell): powershell -NoProfile -Command '$env:NAIL_LOCAL_PREVIEW=\"1\"; python bot.py' или через launcher.py."
                 if sys.platform == "win32"
                 else "Запуск: NAIL_LOCAL_PREVIEW=1 python bot.py или через launcher.py."
             )
@@ -321,6 +340,20 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
             except ValueError as exc:
                 show_error(f"  {exc}")
 
+        # Re-read under lock before writing to detect concurrent modifications (P2-13)
+        current_cfg_exists = config_path.is_file()
+        current_cfg_raw = config_path.read_text(encoding="utf-8") if current_cfg_exists else None
+        if current_cfg_exists != initial_cfg_exists or current_cfg_raw != initial_cfg_raw:
+            panel(
+                "Обнаружен конфликт изменений",
+                (
+                    "Конфигурация изменилась во время работы мастера настройки.",
+                    "Повторите настройку заново, чтобы не затереть чужие изменения.",
+                ),
+            )
+            field("Enter — назад")
+            return False
+
         had_env = env_path.exists()
         prev_env = env_path.read_text(encoding="utf-8") if had_env else ""
         lines = [line for line in prev_env.splitlines() if not re.match(r"\s*(?:export\s+)?BOT_TOKEN\s*=", line)]
@@ -341,15 +374,19 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
             config["admin_telegram_ids"] = [admin]
         config["server"].update(public_url=url, dev_mode=False)
 
-        # Atomic writes with rollback of .env if writing config.json fails
+        # Atomic writes with rollback of .env and config_path even on BaseException (Ctrl+C)
         _atomic_write_text(env_path, "\n".join(lines) + "\n")
         try:
             _atomic_write_text(config_path, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
-        except Exception:
+        except BaseException:
             if had_env:
                 _atomic_write_text(env_path, prev_env)
             else:
                 env_path.unlink(missing_ok=True)
+            if initial_cfg_exists and initial_cfg_raw is not None:
+                _atomic_write_text(config_path, initial_cfg_raw)
+            elif not initial_cfg_exists:
+                config_path.unlink(missing_ok=True)
             raise
 
         clear()

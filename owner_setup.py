@@ -67,7 +67,7 @@ def identify_owner(token: str, username: str, *, timeout: float = 180, expected_
           "Esc / Ctrl+C — назад. Ожидание до 3 минут."))
     started = int(time.time()) - 60
     deadline = time.monotonic() + timeout
-    offset = None
+    seen_update_ids: set[int] = set()
     while time.monotonic() < deadline:
         if sys.platform == "win32":
             try:
@@ -80,9 +80,8 @@ def identify_owner(token: str, username: str, *, timeout: float = 180, expected_
                         msvcrt.getwch()
             except ImportError:
                 pass
+        # Never send `offset` from setup wizard so pending updates in Telegram queue are not acknowledged/discarded
         params = {"timeout": 2, "allowed_updates": '["message"]'}
-        if offset is not None:
-            params["offset"] = offset
         try:
             updates = api_call(token, "getUpdates", params)
         except SetupError as exc:
@@ -97,7 +96,11 @@ def identify_owner(token: str, username: str, *, timeout: float = 180, expected_
         for update in updates:
             if not isinstance(update, dict):
                 continue
-            offset = max(offset or 0, update.get("update_id", 0) + 1)
+            update_id = update.get("update_id")
+            if isinstance(update_id, int):
+                if update_id in seen_update_ids:
+                    continue
+                seen_update_ids.add(update_id)
             message = update.get("message") or {}
             chat = message.get("chat") or {}
             user = message.get("from") or {}

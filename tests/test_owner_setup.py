@@ -104,3 +104,27 @@ def test_identify_owner_fails_fast_on_auth_or_conflict_error(monkeypatch):
         monkeypatch.setattr("msvcrt.kbhit", lambda: False)
     with pytest.raises(owner_setup.SetupError, match="уже запущен"):
         owner_setup.identify_owner("test", "example_bot", timeout=60)
+
+
+def test_identify_owner_does_not_confirm_pending_updates_via_offset(monkeypatch):
+    now = int(time.time())
+    poll_params = []
+    updates = [
+        {"update_id": 500, "message": {"date": now, "chat": {"type": "private", "id": 11}, "from": {"id": 11}, "text": "hello"}},
+        {"update_id": 501, "message": {"date": now, "chat": {"type": "private", "id": 42}, "from": {"id": 42, "username": "owner"}, "text": "/start"}},
+    ]
+
+    def api(_token, method, params=None):
+        if method == "getWebhookInfo":
+            return {}
+        if method == "getUpdates":
+            poll_params.append(dict(params or {}))
+            return updates if len(poll_params) == 1 else updates
+        return {}
+
+    monkeypatch.setattr(owner_setup, "api_call", api)
+    if sys.platform == "win32":
+        monkeypatch.setattr("msvcrt.kbhit", lambda: False)
+    assert owner_setup.identify_owner("test", "bot", expected_username="owner") == 42
+    assert poll_params
+    assert all("offset" not in p for p in poll_params)

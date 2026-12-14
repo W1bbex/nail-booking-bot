@@ -148,9 +148,10 @@ def test_telegram_setup_disables_demo_and_preserves_other_secrets(tmp_path, monk
     monkeypatch.setattr("setup_wizard.mini_app_status", lambda *args: ("Main App: статус", "Menu Button: статус"))
     monkeypatch.setattr("setup_wizard.identify_owner", lambda *args: 42)
     assert configure(tmp_path)
-    result = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    result = json.loads((tmp_path / "data" / "config.json").read_text(encoding="utf-8"))
     assert result["server"]["dev_mode"] is False
     assert result["admin_telegram_ids"] == [42]
+    assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8")) == config
     assert "SECRET_KEY=keep" in (tmp_path / ".env").read_text(encoding="utf-8")
     output = capsys.readouterr().out
     assert "Fullsize" in output and "@example_bot" in output and "настройки сохранены" in output
@@ -175,7 +176,7 @@ def test_owner_can_be_confirmed_by_numeric_id(tmp_path, monkeypatch):
     monkeypatch.setattr("setup_wizard.api_call", lambda *args: {"is_bot": True, "username": "example_bot"})
     monkeypatch.setattr("setup_wizard.mini_app_status", lambda *args: ("Main App: отключён", "Menu Button: команды"))
     assert configure(tmp_path, telegram_only=True)
-    result = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    result = json.loads((tmp_path / "data" / "config.json").read_text(encoding="utf-8"))
     assert result["admin_telegram_ids"] == [42]
     assert result["server"]["public_url"] == "https://example.org/demo"
 
@@ -241,7 +242,8 @@ def test_configure_rolls_back_env_if_config_write_fails(tmp_path, monkeypatch):
 
     orig_cfg = json.dumps({"server": {"host": "127.0.0.1", "dev_mode": True}, "admin_telegram_ids": []})
     orig_env = "BOT_TOKEN=old_secret\nOTHER=1\n"
-    cfg_path = tmp_path / "config.json"
+    cfg_path = tmp_path / "data" / "config.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
     env_path = tmp_path / ".env"
     cfg_path.write_text(orig_cfg, encoding="utf-8")
     env_path.write_text(orig_env, encoding="utf-8")
@@ -266,6 +268,20 @@ def test_configure_rolls_back_env_if_config_write_fails(tmp_path, monkeypatch):
     assert env_path.read_text(encoding="utf-8") == orig_env
     assert cfg_path.read_text(encoding="utf-8") == orig_cfg
 
+    # Cancellation via KeyboardInterrupt (BaseException) during config write must also roll back .env
+    answers_interrupt = iter(["2", "42", "https://example.org"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(answers_interrupt))
+
+    def cancel_on_config(target, content):
+        if target == cfg_path:
+            raise KeyboardInterrupt
+        real_atomic_write(target, content)
+
+    monkeypatch.setattr("setup_wizard._atomic_write_text", cancel_on_config)
+    assert configure(tmp_path, telegram_only=True) is False
+    assert env_path.read_text(encoding="utf-8") == orig_env
+    assert cfg_path.read_text(encoding="utf-8") == orig_cfg
+
 
 def test_setup_wizard_preserves_other_admins_when_reconfirming_owner_and_shows_platform_cmd(
     tmp_path, monkeypatch
@@ -276,24 +292,26 @@ def test_setup_wizard_preserves_other_admins_when_reconfirming_owner_and_shows_p
         "server": {"host": "127.0.0.1", "dev_mode": True},
         "admin_telegram_ids": [84, 42],
     }
-    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+    live_cfg = tmp_path / "data" / "config.json"
+    live_cfg.write_text(json.dumps(config), encoding="utf-8")
     answers = iter(["2", "42", "https://example.org"])
     monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
     monkeypatch.setattr("setup_wizard.read_token", lambda: "123456:abcdef")
     monkeypatch.setattr("setup_wizard.api_call", lambda *args: {"is_bot": True, "username": "example_bot"})
     monkeypatch.setattr("setup_wizard.mini_app_status", lambda *args: ("Main App: статус", "Menu Button: статус"))
     assert configure(tmp_path, telegram_only=True)
-    updated = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    updated = json.loads(live_cfg.read_text(encoding="utf-8"))
     assert updated["admin_telegram_ids"] == [42, 84]
 
     # Switching to a brand-new owner replaces the admin list
     answers_new = iter(["2", "99", "https://example.org"])
     monkeypatch.setattr("builtins.input", lambda _prompt: next(answers_new))
     assert configure(tmp_path, telegram_only=True)
-    switched = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    switched = json.loads(live_cfg.read_text(encoding="utf-8"))
     assert switched["admin_telegram_ids"] == [99]
 
-    # Demo hint shows PowerShell command on Windows and POSIX syntax on Linux
+    # Demo hint shows isolated PowerShell command on Windows and POSIX syntax on Linux
     captured_panels: list[tuple[str, tuple[str, ...]]] = []
     monkeypatch.setattr("wizard_ui.choose", lambda *args, **kwargs: "1")
     monkeypatch.setattr("wizard_ui.clear", lambda: None)
@@ -301,8 +319,44 @@ def test_setup_wizard_preserves_other_admins_when_reconfirming_owner_and_shows_p
 
     monkeypatch.setattr(setup_wizard.sys, "platform", "win32")
     assert configure(tmp_path, telegram_only=False) is True
-    assert any('$env:NAIL_LOCAL_PREVIEW="1"; python bot.py' in line for line in captured_panels[-1][1])
+    assert any("powershell -NoProfile -Command" in line and "NAIL_LOCAL_PREVIEW" in line for line in captured_panels[-1][1])
 
     monkeypatch.setattr(setup_wizard.sys, "platform", "linux")
     assert configure(tmp_path, telegram_only=False) is True
     assert any("NAIL_LOCAL_PREVIEW=1 python bot.py" in line for line in captured_panels[-1][1])
+
+
+def test_setup_wizard_detects_concurrent_config_edit_and_respects_env_config_path(
+    tmp_path, monkeypatch
+):
+    custom_cfg = tmp_path / "volume" / "live_config.json"
+    custom_cfg.parent.mkdir(parents=True, exist_ok=True)
+    initial_data = {"server": {"dev_mode": False}, "admin_telegram_ids": [10], "salon": {"name": "Initial"}}
+    custom_cfg.write_text(json.dumps(initial_data), encoding="utf-8")
+    (tmp_path / ".env").write_text(f"BOT_TOKEN=old_tok\nNAIL_CONFIG_PATH={custom_cfg}\n", encoding="utf-8")
+
+    # Simulate another process modifying custom_cfg while user completes URL prompt
+    answers = iter(["2", "42"])
+
+    def concurrent_url(_prompt):
+        concurrent_data = {"server": {"dev_mode": False}, "admin_telegram_ids": [10, 777], "salon": {"name": "Updated Studio"}}
+        custom_cfg.write_text(json.dumps(concurrent_data), encoding="utf-8")
+        return "https://example.org"
+
+    def field_mock(prompt, *_args):
+        if "Ссылка" in prompt:
+            return concurrent_url(prompt)
+        return next(answers, "")
+
+    monkeypatch.setattr("wizard_ui.field", field_mock)
+    monkeypatch.setattr("wizard_ui.choose", lambda *args, **kwargs: "2")
+    monkeypatch.setattr("wizard_ui.clear", lambda: None)
+    monkeypatch.setattr("wizard_ui.panel", lambda *args, **kwargs: None)
+    monkeypatch.setattr("setup_wizard.read_token", lambda: "123456:abcdef")
+    monkeypatch.setattr("setup_wizard.api_call", lambda *args: {"is_bot": True, "username": "example_bot"})
+    monkeypatch.setattr("setup_wizard.mini_app_status", lambda *args: ("Main App: статус", "Menu Button: статус"))
+
+    assert configure(tmp_path, telegram_only=True) is False
+    saved = json.loads(custom_cfg.read_text(encoding="utf-8"))
+    assert saved["salon"]["name"] == "Updated Studio"
+    assert saved["admin_telegram_ids"] == [10, 777]
