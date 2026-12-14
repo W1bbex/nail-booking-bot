@@ -652,6 +652,7 @@ async def test_client_cancellation_debounce_handles_already_cancelled_gracefully
 
     from core.booking_service import cancel_booking, create_booking
     from core.config import get_salon_now
+    from core.models import build_booking_version_token
     from handlers.client import cb_client_cancel_confirm
 
     target_date = get_salon_now().date() + timedelta(days=2)
@@ -676,7 +677,7 @@ async def test_client_cancellation_debounce_handles_already_cancelled_gracefully
     monkeypatch.setattr("handlers.client.get_session", mock_get_session)
 
     call = MagicMock()
-    call.data = f"client_cancel:{booking.id}:confirm"
+    call.data = f"client_cancel:{booking.id}:{build_booking_version_token(booking)}:confirm"
     call.from_user.id = 999000101
     call.message.edit_text = AsyncMock()
     call.answer = AsyncMock()
@@ -695,7 +696,7 @@ async def test_admin_unblock_cmd_with_botname_suffix(db_session, monkeypatch):
     from unittest.mock import AsyncMock, MagicMock
 
     from core.config import get_salon_now
-    from core.schedule_service import block_time_interval
+    from core.schedule_service import block_time_interval, build_block_fingerprint
     from handlers.admin_catalog import handle_unblock_id_cmd
 
     target_date = get_salon_now().date() + timedelta(days=3)
@@ -722,7 +723,12 @@ async def test_admin_unblock_cmd_with_botname_suffix(db_session, monkeypatch):
 
     await handle_unblock_id_cmd(msg)
     msg.answer.assert_called_once()
-    assert f"#{block.id} успешно разблокирован" in msg.answer.call_args[0][0]
+    prompt_text = msg.answer.call_args[0][0]
+    assert f"#{block.id}?" in prompt_text
+    assert "Перерыв" in prompt_text
+    reply_markup = msg.answer.call_args.kwargs["reply_markup"]
+    expected_cb = f"admin_unblock:{block.id}:{build_block_fingerprint(block)}:confirm"
+    assert any(btn.callback_data == expected_cb for row in reply_markup.inline_keyboard for btn in row)
 
 
 def test_clip_text_and_clamp_telegram_html_keep_valid_html_within_4096():
@@ -853,3 +859,37 @@ def test_format_money_preserves_kopeks_and_keeps_whole_rubles_clean():
     )
     assert "1 500,50 ₽" in kb.inline_keyboard[0][0].text
 
+
+
+def test_schedule_dashboard_expected_revenue_matches_analytics_service():
+    from types import SimpleNamespace
+
+    from core.analytics_service import calculate_schedule_stats
+    from ui.dashboards import admin_schedule_dashboard
+
+    target_date = date.today() + timedelta(days=1)
+
+    def _row(idx: int, status: str, price: float, h: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=idx,
+            status=status,
+            start_time=time(h, 0),
+            end_time=time(h + 1, 0),
+            price=price,
+            client_name=f"Клиент {idx}",
+            client_phone="+79991112233",
+            comment=None,
+            master=SimpleNamespace(full_name="Анна Смирнова"),
+            service=SimpleNamespace(name="Маникюр", price=price),
+        )
+
+    bookings = [
+        _row(1, "confirmed", 4900, 10),
+        _row(2, "pending", 3500, 12),
+        _row(3, "awaiting_client_choice", 1000, 14),
+        _row(4, "cancelled_by_client", 2000, 16),
+    ]
+    stats = calculate_schedule_stats(bookings)
+    assert stats["expected_revenue"] == 9400.0
+    rendered = admin_schedule_dashboard(bookings, target_date)
+    assert "Ожидаемая касса: 9 400 ₽" in rendered

@@ -474,17 +474,33 @@ async def handle_unblock_id_cmd(message: Message, state: FSMContext | None = Non
 
     async with get_session() as session:
         try:
-            await unblock_time_interval(session, block_id, message.from_user.id)
+            interval = await get_blocked_interval_by_id(session, block_id)
+            if interval is None:
+                await message.answer(
+                    f"Заблокированный интервал #{block_id} не найден.",
+                    reply_markup=admin_main_keyboard(),
+                    parse_mode="HTML",
+                )
+                return
+            token = build_block_fingerprint(interval)
+            m_name = interval.master.full_name if interval.master else "Мастер"
+            reason_text = interval.reason or "перерыв"
+            prompt_text = (
+                f"<b>Снять блокировку #{block_id}?</b>\n\n"
+                f" ├ Мастер: {escape(m_name)}\n"
+                f" ├ Дата: {format_date(interval.booking_date)}\n"
+                f" ├ Время: {interval.start_time:%H:%M} — {interval.end_time:%H:%M}\n"
+                f" └ Причина: {escape(reason_text)}\n\n"
+                "Подтвердите удаление актуального интервала:"
+            )
             await message.answer(
-                f"Интервал #{block_id} успешно разблокирован.",
-                reply_markup=admin_main_keyboard(),
+                prompt_text,
+                reply_markup=admin_unblock_confirmation_keyboard(block_id, token),
                 parse_mode="HTML",
             )
-        except (ValueError, LookupError) as e:
-            await message.answer(f"Ошибка разблокировки: {escape(str(e))}", parse_mode="HTML")
         except Exception as e:
             logger.error(f"Error in handle_unblock_id_cmd: {e}", exc_info=True)
-            await message.answer("Не удалось снять блокировку. Попробуйте позже.")
+            await message.answer("Не удалось загрузить данные блокировки. Попробуйте позже.")
 
 
 # ---------------------------------------------------------
@@ -618,11 +634,6 @@ async def cb_service_price_prompt(call: CallbackQuery, state: FSMContext) -> Non
         await call.answer("Услуга не найдена", show_alert=True)
         return
 
-    await call.answer()
-
-    await state.set_state(CatalogAdminStates.waiting_service_price)
-    await state.update_data(service_id=s.id)
-
     text = (
         f"<b>ИЗМЕНЕНИЕ ЦЕНЫ УСЛУГИ</b>\n\n"
         f"Услуга: <b>{escape(s.name)}</b>\n"
@@ -632,7 +643,18 @@ async def cb_service_price_prompt(call: CallbackQuery, state: FSMContext) -> Non
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Отмена", callback_data=f"admin_srv:{s.id}", style="primary")]
     ])
-    await safe_edit_text(call.message, text, reply_markup=kb)
+    edited = await safe_edit_text(call.message, text, reply_markup=kb)
+    if not edited:
+        await call.answer("Не удалось открыть форму изменения цены. Попробуйте снова.", show_alert=True)
+        return
+
+    await call.answer()
+    prompt_msg_id = getattr(call.message, "message_id", None)
+    await state.set_state(CatalogAdminStates.waiting_service_price)
+    await state.update_data(
+        service_id=s.id,
+        prompt_message_id=prompt_msg_id if isinstance(prompt_msg_id, int) else None,
+    )
 
 
 @admin_catalog_router.message(
@@ -648,6 +670,18 @@ async def handle_input_service_price(message: Message, state: FSMContext) -> Non
         return
 
     data = await state.get_data()
+    prompt_msg_id = data.get("prompt_message_id")
+    reply_msg = getattr(message, "reply_to_message", None)
+    reply_msg_id = getattr(reply_msg, "message_id", None)
+    if (
+        isinstance(prompt_msg_id, int)
+        and isinstance(reply_msg_id, int)
+        and reply_msg_id != prompt_msg_id
+    ):
+        await message.answer(
+            "Вы ответили на другой запрос. Отправьте цену в ответ на актуальное сообщение или выберите услугу заново."
+        )
+        return
     service_id = data.get("service_id")
 
     val = message.text.strip().replace(" ", "").replace(",", ".")

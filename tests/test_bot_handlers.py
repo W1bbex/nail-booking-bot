@@ -302,7 +302,8 @@ async def test_destructive_bot_callbacks_require_confirm_step(db_session, monkey
     )
     await master_handler.cb_master_decline_prompt(call_mst_prompt)
     kb_mst = call_mst_prompt.message.edit_text.await_args.kwargs["reply_markup"]
-    assert f"master_decline:{b1.id}:confirm" in [b.callback_data for row in kb_mst.inline_keyboard for b in row]
+    confirm_cbs = [b.callback_data for row in kb_mst.inline_keyboard for b in row]
+    assert any(cb.startswith(f"master_decline:{b1.id}:") and cb.endswith(":confirm") for cb in confirm_cbs)
 
     # Master back restores card
     call_mst_back = SimpleNamespace(
@@ -924,3 +925,248 @@ async def test_manual_booking_step3_respects_horizon_days_inclusively_and_pagina
     assert len(date_cbs_p1) == 6
     assert date_cbs_p1[-1].endswith((base_today + timedelta(days=20)).isoformat())
     assert "admin_mb_s:1:1:0" in p1_cbs
+
+
+@pytest.mark.asyncio
+async def test_stale_decline_and_client_cancel_confirm_rejected_after_reschedule(
+    db_session, monkeypatch
+):
+    from core.booking_assignment_service import (
+        admin_reassign_booking,
+        client_reassign_booking,
+        decline_booking_by_master,
+    )
+    from core.models import build_booking_version_token
+
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(master_handler, "get_session", session_ctx)
+    monkeypatch.setattr(client_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    b = (
+        await create_booking(
+            db_session,
+            999000101,
+            "Алиса",
+            "+79991112233",
+            masters[0].id,
+            1,
+            target_date,
+            time(14, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    old_ver = build_booking_version_token(b)
+
+    # Decline -> awaiting_client_choice -> client reschedules to 16:00 with same master -> master claims or reassigned
+    await decline_booking_by_master(db_session, b.id, 301, enqueue_outbox=False)
+    b.declined_master_ids = None
+    await db_session.commit()
+    await client_reassign_booking(
+        db_session,
+        b.id,
+        999000101,
+        master_id=masters[0].id,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(16, 0),
+        client_name="Алиса",
+        client_phone="+79991112233",
+        enqueue_outbox=False,
+    )
+    await admin_reassign_booking(db_session, b.id, masters[0].id, 9001, enqueue_outbox=False)
+
+    # Old master decline confirmation (and old prompt token) from 14:00 must be rejected for 16:00
+    old_confirm = SimpleNamespace(
+        data=f"master_decline:{b.id}:{old_ver}:confirm",
+        from_user=SimpleNamespace(id=301),
+        bot=SimpleNamespace(),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock(), chat=SimpleNamespace(id=301, type="private")),
+    )
+    await master_handler.cb_master_decline(old_confirm)
+    assert old_confirm.answer.await_args.kwargs.get("show_alert") is True
+    await db_session.refresh(b)
+    assert b.status == "confirmed" and b.start_time == time(16, 0)
+
+    # Old client cancel confirmation from 14:00 must also be rejected for 16:00
+    old_cancel = SimpleNamespace(
+        data=f"client_cancel:{b.id}:{old_ver}:confirm",
+        from_user=SimpleNamespace(id=999000101),
+        bot=SimpleNamespace(),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock(), chat=SimpleNamespace(id=999000101, type="private")),
+    )
+    await client_handler.cb_client_cancel_confirm(old_cancel)
+    assert old_cancel.answer.await_args.kwargs.get("show_alert") is True
+    await db_session.refresh(b)
+    assert b.status == "confirmed"
+
+    # Legacy unversioned confirm is also rejected
+    legacy_cancel = SimpleNamespace(
+        data=f"client_cancel:{b.id}:confirm",
+        from_user=SimpleNamespace(id=999000101),
+        bot=SimpleNamespace(),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock(), chat=SimpleNamespace(id=999000101, type="private")),
+    )
+    await client_handler.cb_client_cancel_confirm(legacy_cancel)
+    assert legacy_cancel.answer.await_args.kwargs.get("show_alert") is True
+    await db_session.refresh(b)
+    assert b.status == "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_unblock_cmd_shows_confirmation_and_identical_slot_gets_new_mutation_token(
+    db_session, monkeypatch
+):
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    target_date = get_salon_now().date() + timedelta(days=7)
+    blk1 = await block_time_interval(
+        db_session,
+        master_id=1,
+        block_date=target_date,
+        start_time=time(10, 0),
+        end_time=time(11, 0),
+        reason="Перерыв",
+    )
+    reused_id = blk1.id
+    token1 = build_block_fingerprint(blk1)
+
+    await db_session.delete(blk1)
+    await db_session.commit()
+
+    blk2 = BlockedInterval(
+        id=reused_id,
+        master_id=1,
+        booking_date=target_date,
+        start_time=time(10, 0),
+        end_time=time(11, 0),
+        reason="Перерыв",
+    )
+    db_session.add(blk2)
+    await db_session.commit()
+    token2 = build_block_fingerprint(blk2)
+    assert token1 != token2
+
+    # /unblock_<id> prompts confirmation with current details instead of deleting immediately
+    cmd_msg = SimpleNamespace(
+        text=f"/unblock_{reused_id}",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+    )
+    await admin_catalog_handler.handle_unblock_id_cmd(cmd_msg)
+    assert await db_session.get(BlockedInterval, reused_id) is not None
+    assert "Перерыв" in cmd_msg.answer.await_args.args[0]
+
+    # Confirming with old token1 leaves blk2 untouched
+    stale_confirm = SimpleNamespace(
+        data=f"admin_unblock:{reused_id}:{token1}:confirm",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock()),
+    )
+    await admin_catalog_handler.cb_admin_unblock_item(stale_confirm)
+    assert await db_session.get(BlockedInterval, reused_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_price_and_manual_booking_fsm_guard_edit_failure_and_reply_mismatch(
+    db_session, monkeypatch
+):
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.fsm.context import FSMContext
+    from aiogram.methods import EditMessageText
+
+    from core.catalog_service import get_service_by_id, update_service
+
+    @asynccontextmanager
+    async def session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(manual_handler, "get_session", session_ctx)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
+
+    storage = MemoryStorage()
+    key = StorageKey(bot_id=1, chat_id=5568814893, user_id=5568814893)
+    ctx = FSMContext(storage=storage, key=key)
+
+    # First open price prompt for service 1 cleanly (prompt message_id=701)
+    call_a = SimpleNamespace(
+        data="admin_srv_price:1",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(message_id=701, edit_text=AsyncMock()),
+    )
+    await admin_catalog_handler.cb_service_price_prompt(call_a, ctx)
+    assert (await ctx.get_data())["service_id"] == 1
+
+    # Clicking price for service 2 when edit_text fails MUST NOT switch FSM to service 2
+    call_b = SimpleNamespace(
+        data="admin_srv_price:2",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(
+            message_id=702,
+            edit_text=AsyncMock(side_effect=TelegramBadRequest(method=EditMessageText(chat_id=1, message_id=702, text="x"), message="timeout")),
+        ),
+    )
+    await admin_catalog_handler.cb_service_price_prompt(call_b, ctx)
+    assert (await ctx.get_data())["service_id"] == 1
+    assert call_b.answer.await_args.kwargs.get("show_alert") is True
+
+    # Reply pointing to another message_id MUST NOT update price
+    srv1_before = await get_service_by_id(db_session, 1)
+    assert srv1_before is not None
+    old_price = srv1_before.price
+    reply_wrong = SimpleNamespace(
+        from_user=SimpleNamespace(id=5568814893),
+        text="9999",
+        reply_to_message=SimpleNamespace(message_id=600),
+        answer=AsyncMock(),
+    )
+    await admin_catalog_handler.handle_input_service_price(reply_wrong, ctx)
+    await db_session.refresh(srv1_before)
+    assert srv1_before.price == old_price
+
+    # Telegram manual booking FSM rejects changed service price/duration before create_booking
+    await ctx.clear()
+    await update_service(db_session, service_id=1, price=2400, duration_minutes=60, admin_telegram_id=5568814893)
+    target_date = get_salon_now().date() + timedelta(days=5)
+    call_t = SimpleNamespace(
+        data=f"admin_mb_t:1:1:{target_date.isoformat()}:1000",
+        from_user=SimpleNamespace(id=5568814893),
+        answer=AsyncMock(),
+        message=SimpleNamespace(message_id=801, edit_text=AsyncMock()),
+    )
+    await manual_handler.cb_manual_book_time(call_t, ctx)
+
+    # Admin updates service while step 5 prompt is waiting
+    await update_service(db_session, service_id=1, price=4900, duration_minutes=120, admin_telegram_id=5568814893)
+    msg_client = SimpleNamespace(
+        from_user=SimpleNamespace(id=5568814893),
+        text="Анна +79991112233",
+        reply_to_message=None,
+        bot=SimpleNamespace(),
+        answer=AsyncMock(),
+    )
+    await manual_handler.handle_input_manual_client_info(msg_client, ctx)
+    assert "стоимость услуги изменилась" in msg_client.answer.await_args.args[0].lower()
+    assert "4 900" in msg_client.answer.await_args.args[0]
+    await update_service(db_session, service_id=1, price=2400, duration_minutes=60, admin_telegram_id=5568814893)

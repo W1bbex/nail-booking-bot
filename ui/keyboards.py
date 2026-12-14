@@ -3,6 +3,7 @@ from typing import Any, List, Optional
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from core.config import settings
+from core.models import build_booking_version_token
 from core.schedule_service import build_block_fingerprint
 from ui.formatters import format_money
 from ui.icons import ICONS
@@ -84,10 +85,11 @@ def client_my_bookings_keyboard(bookings: list) -> InlineKeyboardMarkup:
     # Add cancel buttons for active upcoming appointments (capped for mobile ergonomics)
     active = [b for b in bookings if b.status in ("pending", "confirmed", "awaiting_client_choice")][:10]
     for b in active:
+        v_token = build_booking_version_token(b)
         rows.append([
             InlineKeyboardButton(
                 text=f"Отменить запись #{b.id}",
-                callback_data=f"client_cancel:{b.id}",
+                callback_data=f"client_cancel:{b.id}:{v_token}",
                 style="danger",
             )
         ])
@@ -101,9 +103,17 @@ def client_my_bookings_keyboard(bookings: list) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def client_cancel_confirmation_keyboard(booking_id: int) -> InlineKeyboardMarkup:
+def client_cancel_confirmation_keyboard(
+    booking_id: int,
+    version_token: Optional[str] = None,
+) -> InlineKeyboardMarkup:
+    confirm_cb = (
+        f"client_cancel:{booking_id}:{version_token}:confirm"
+        if version_token
+        else f"client_cancel:{booking_id}:confirm"
+    )
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Да, отменить запись", callback_data=f"client_cancel:{booking_id}:confirm", style="danger")],
+        [InlineKeyboardButton(text="Да, отменить запись", callback_data=confirm_cb, style="danger")],
         [InlineKeyboardButton(text="Оставить запись", callback_data="nav:my_bookings", style="primary", icon_custom_emoji_id=ICONS["back"])],
     ])
 
@@ -127,12 +137,20 @@ def admin_cancel_confirmation_keyboard(booking_id: int, back_target: str = "toda
     ])
 
 
-def master_decline_confirmation_keyboard(booking_id: int) -> InlineKeyboardMarkup:
+def master_decline_confirmation_keyboard(
+    booking_id: int,
+    version_token: Optional[str] = None,
+) -> InlineKeyboardMarkup:
+    confirm_cb = (
+        f"master_decline:{booking_id}:{version_token}:confirm"
+        if version_token
+        else f"master_decline:{booking_id}:confirm"
+    )
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
                 text="Да, уверен — отказаться",
-                callback_data=f"master_decline:{booking_id}:confirm",
+                callback_data=confirm_cb,
                 style="danger",
             )
         ],
@@ -405,13 +423,21 @@ def master_claim_keyboard(booking_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def master_assigned_keyboard(booking_id: int) -> InlineKeyboardMarkup:
+def master_assigned_keyboard(
+    booking_id: int,
+    version_token: Optional[str] = None,
+) -> InlineKeyboardMarkup:
+    decline_cb = (
+        f"master_decline:{booking_id}:{version_token}"
+        if version_token
+        else f"master_decline:{booking_id}"
+    )
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="Отказаться от выполнения",
-                    callback_data=f"master_decline:{booking_id}",
+                    callback_data=decline_cb,
                     style="danger",
                 )
             ]

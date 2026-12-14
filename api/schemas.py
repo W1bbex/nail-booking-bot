@@ -62,6 +62,8 @@ class BookingCreateRequest(BookingPayloadBase):
 
 class AdminManualBookingRequest(BookingPayloadBase):
     comment: Optional[str] = Field(default="Создано администратором через Mini App", max_length=500)
+    expected_price: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
+    expected_duration_minutes: Optional[int] = Field(default=None, ge=15, le=360)
 
 
 class BlockIntervalRequest(BaseModel):
@@ -110,6 +112,10 @@ class MasterUpdateRequest(BaseModel):
     telegram_username: Optional[str] = Field(None, max_length=80)
 
 
+class ToggleActiveRequest(BaseModel):
+    is_active: Optional[bool] = None
+
+
 class SalonSettingsUpdateRequest(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=120)
     tagline: Optional[str] = Field(None, max_length=200)
@@ -126,6 +132,7 @@ class SalonSettingsUpdateRequest(BaseModel):
     auto_assign_on_timeout: Optional[bool] = None
     work_start_hour: Optional[int] = Field(None, ge=0, le=23)
     work_end_hour: Optional[int] = Field(None, ge=1, le=23)
+    expected_version: Optional[str] = Field(None, max_length=64)
 
     @field_validator("name", "address", "phone", "working_hours", "timezone", mode="before")
     @classmethod
@@ -403,9 +410,11 @@ class AdminMasterDeleteResponse(BaseModel):
 class AdminSalonGetResponse(BaseModel):
     salon: Dict[str, Any]
     booking_rules: Dict[str, Any]
+    version: Optional[str] = None
 
 
 class AdminSalonUpdateResponse(BaseModel):
     success: bool
     salon: Dict[str, Any]
     booking_rules: Dict[str, Any]
+    version: Optional[str] = None

@@ -4,11 +4,18 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from core.booking_assignment_service import client_accept_any_master
-from core.booking_service import cancel_booking, list_client_bookings_by_telegram_id
+from core.booking_service import (
+    cancel_booking,
+    get_booking_with_relations,
+    get_client_cancel_block_reason,
+    list_client_bookings_by_telegram_id,
+)
 from core.catalog_service import bind_master_by_telegram, get_all_services, get_master_by_telegram_id
 from core.config import settings
 from core.database import get_session
+from core.exceptions import BookingConflictError
 from core.logger import setup_logger
+from core.models import build_booking_version_token
 from handlers.telegram_utils import is_private_chat_event, parse_callback_int, safe_edit_text
 from notifiers.booking_notifier import (
     notify_booking_cancelled,
@@ -22,6 +29,7 @@ from ui.dashboards import (
     services_dashboard,
     start_dashboard,
 )
+from ui.formatters import format_date
 from ui.keyboards import (
     back_to_menu_keyboard,
     client_cancel_confirmation_keyboard,
@@ -201,29 +209,61 @@ async def cb_contact(call: CallbackQuery, state: FSMContext | None = None) -> No
     await call.answer()
 
 
-@client_router.callback_query(F.data.regexp(r"^client_cancel:\d+$"))
+@client_router.callback_query(F.data.regexp(r"^client_cancel:\d+(?::[0-9a-f]{10})?$"))
 async def cb_client_cancel(call: CallbackQuery) -> None:
-    if not call.data:
+    if not call.data or not call.from_user:
         return
-    booking_id = parse_callback_int(call.data.split(":")[1])
+    parts = call.data.split(":")
+    booking_id = parse_callback_int(parts[1])
+    expected_version = parts[2] if len(parts) > 2 else None
     if booking_id is None:
         await call.answer("Некорректные данные", show_alert=True)
         return
+    async with get_session() as session:
+        booking = await get_booking_with_relations(session, booking_id)
+    if not booking:
+        await call.answer("Запись не найдена", show_alert=True)
+        return
+    if not booking.client_user or booking.client_user.telegram_id != call.from_user.id:
+        await call.answer("Вы можете отменять только свои собственные записи", show_alert=True)
+        return
+    current_version = build_booking_version_token(booking)
+    if expected_version is not None and expected_version != current_version:
+        await call.answer(
+            "Параметры записи изменились — откройте «Мои записи» заново", show_alert=True
+        )
+        return
+    block_reason = get_client_cancel_block_reason(booking)
+    if block_reason is not None:
+        await call.answer(block_reason[:180], show_alert=True)
+        return
     await safe_edit_text(
         call.message,
-        f"<b>Отменить запись #{booking_id}?</b>\n\nДействие освободит выбранное время для других клиентов.",
-        reply_markup=client_cancel_confirmation_keyboard(booking_id),
+        (
+            f"<b>Отменить запись #{booking_id}</b> "
+            f"({format_date(booking.booking_date)} в {booking.start_time:%H:%M})?\n\n"
+            "Действие освободит выбранное время для других клиентов."
+        ),
+        reply_markup=client_cancel_confirmation_keyboard(booking_id, current_version),
     )
     await call.answer()
 
 
-@client_router.callback_query(F.data.regexp(r"^client_cancel:\d+:confirm$"))
+@client_router.callback_query(F.data.regexp(r"^client_cancel:\d+(?::[0-9a-f]{10})?:confirm$"))
 async def cb_client_cancel_confirm(call: CallbackQuery) -> None:
     if not call.data:
         return
-    booking_id = parse_callback_int(call.data.split(":")[1])
+    parts = call.data.split(":")
+    booking_id = parse_callback_int(parts[1])
+    expected_version = parts[2] if len(parts) == 4 else None
     if booking_id is None:
         await call.answer("Некорректные данные", show_alert=True)
+        return
+    if expected_version is None:
+        await call.answer(
+            "Кнопка подтверждения устарела. Откройте «Мои записи» заново.",
+            show_alert=True,
+        )
         return
     async with get_session() as session:
         try:
@@ -232,6 +272,7 @@ async def cb_client_cancel_confirm(call: CallbackQuery) -> None:
                 booking_id=booking_id,
                 actor_telegram_id=call.from_user.id,
                 is_admin_action=False,
+                expected_version=expected_version,
                 outbox_payload={
                     "actor_role": "client",
                     "alert_admins": True,
@@ -261,7 +302,7 @@ async def cb_client_cancel_confirm(call: CallbackQuery) -> None:
             await call.answer("Запись отменена")
         except PermissionError as perm_err:
             await call.answer(str(perm_err)[:180], show_alert=True)
-        except (ValueError, LookupError) as val_err:
+        except (ValueError, LookupError, BookingConflictError) as val_err:
             if "уже была отменена" in str(val_err).lower():
                 await call.answer("Запись уже отменена")
                 await safe_edit_text(
@@ -291,6 +332,12 @@ async def cb_client_accept_any(call: CallbackQuery) -> None:
             booking = result.booking
             if not result.ok or not booking:
                 await call.answer(result.message[:180], show_alert=True)
+                if result.stale_card:
+                    await safe_edit_text(
+                        call.message,
+                        f"<b>Заявка #{booking_id}</b>\n\n{result.message}",
+                        reply_markup=back_to_menu_keyboard(),
+                    )
                 return
             if call.bot:
                 await notify_client_accepted_any_master(
