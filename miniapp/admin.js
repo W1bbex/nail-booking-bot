@@ -25,6 +25,7 @@
         this.loadAdminMasters();
       } else if (subtab === "studio") {
         this.loadAdminStudioSettings();
+        this.refreshAdminStudioSettings?.(true);
       } else if (subtab === "analytics") {
         this.renderAdminAnalytics();
       } else {
@@ -39,7 +40,11 @@
       } else if (this.state.admin.subtab === "masters") {
         await this.loadAdminMasters();
       } else if (this.state.admin.subtab === "studio") {
-        await this.loadAdminStudioSettings();
+        if (typeof this.refreshAdminStudioSettings === "function") {
+          await this.refreshAdminStudioSettings(false);
+        } else {
+          this.loadAdminStudioSettings();
+        }
       } else {
         await this.loadAdminSchedule();
       }
@@ -66,6 +71,7 @@
 
     setAdminDate(modeOrIso) {
       const todayIso = getLocalDateString();
+      this._adminTodayDate = todayIso;
       let target = modeOrIso;
       const todayBtn = document.getElementById("adminDateToday");
       const tmrBtn = document.getElementById("adminDateTomorrow");
@@ -163,11 +169,21 @@
         if (totalEl) totalEl.textContent = stats.total ?? (data.bookings || []).length;
         if (pendingEl) pendingEl.textContent = stats.pending ?? 0;
 
+        const blockModal = document.getElementById("blockModal");
+        const isBlockModalOpen = Boolean(blockModal && !blockModal.classList?.contains?.("hidden"));
         const masterSelect = document.getElementById("blockMasterSelect");
-        if (masterSelect && Array.isArray(this.state.masters)) {
+        if (masterSelect && Array.isArray(this.state.masters) && !isBlockModalOpen) {
+          const prevBlockMaster = masterSelect.value;
           masterSelect.innerHTML =
             this.state.masters.map((m) => `<option value="${m.id}">${escapeHtml(m.full_name)}</option>`).join("") +
             `<option value="0">Все мастера студии</option>`;
+          if (
+            prevBlockMaster !== undefined &&
+            prevBlockMaster !== "" &&
+            Array.from(masterSelect.options || []).some((opt) => String(opt.value) === String(prevBlockMaster))
+          ) {
+            masterSelect.value = prevBlockMaster;
+          }
         }
         const filterSelect = document.getElementById("adminMasterFilterSelect");
         if (filterSelect && Array.isArray(this.state.masters)) {

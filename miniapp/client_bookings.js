@@ -4,10 +4,20 @@
 (function () {
   const ClientBookingsModule = {
     async loadMyBookings() {
+      if (this._myBookingsAbort) {
+        this._myBookingsAbort.abort();
+      }
+      this._myBookingsAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+      this._myBookingsSeq = (this._myBookingsSeq || 0) + 1;
+      const reqSeq = this._myBookingsSeq;
       this.elements.myBookingsList.innerHTML = `<div class="slots-loading">Загружаем ваши записи...</div>`;
 
       try {
-        const bookings = await this.apiRequest("/api/bookings");
+        const fetchOpts = this._myBookingsAbort ? { signal: this._myBookingsAbort.signal } : {};
+        const bookings = await this.apiRequest("/api/bookings", fetchOpts);
+        if (reqSeq !== this._myBookingsSeq) {
+          return;
+        }
         this.state.myBookings = Array.isArray(bookings) ? bookings : [];
         if (bookings.length === 0) {
           this.elements.myBookingsList.innerHTML = `
@@ -68,6 +78,9 @@
           })
           .join("");
       } catch (err) {
+        if (err?.name === "AbortError" || reqSeq !== this._myBookingsSeq) {
+          return;
+        }
         this.elements.myBookingsList.innerHTML = `<div class="slots-empty">Ошибка загрузки: ${escapeHtml(err.message)}</div>`;
       }
     },
@@ -91,6 +104,10 @@
         try {
           await this.apiRequest(`/api/bookings/${bookingId}/cancel`, { method: "POST" });
           this.showToast(`Запись #${bookingId} отменена`);
+          if (this._myBookingsAbort) {
+            this._myBookingsAbort.abort();
+          }
+          this._myBookingsSeq = (this._myBookingsSeq || 0) + 1;
           await this.loadMyBookings();
         } catch (err) {
           this.showToast("Не удалось отменить запись: " + err.message);
@@ -98,14 +115,7 @@
         }
       };
 
-      const tg = window.Telegram?.WebApp;
-      if (tg?.showConfirm) {
-        tg.showConfirm(msg, (ok) => {
-          if (ok) doCancel();
-        });
-      } else if (confirm(msg)) {
-        doCancel();
-      }
+      this.confirmAction(msg, doCancel);
     },
   };
 

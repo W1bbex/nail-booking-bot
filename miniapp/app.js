@@ -370,9 +370,32 @@ const app = {
           detail = detail.map((e) => e.msg || JSON.stringify(e)).join(", ");
         }
       } catch (_) {}
-      throw new Error(detail);
+      const err = new Error(detail);
+      err.status = response.status;
+      err.detail = detail;
+      throw err;
     }
     return response.json();
+  },
+
+  confirmAction(message, onConfirm) {
+    const webApp = window.Telegram?.WebApp;
+    const canShowNative =
+      typeof webApp?.showConfirm === "function" &&
+      (typeof webApp.isVersionAtLeast !== "function" || webApp.isVersionAtLeast("6.2"));
+    if (canShowNative) {
+      try {
+        webApp.showConfirm(message, (ok) => {
+          if (ok) onConfirm();
+        });
+        return;
+      } catch (_) {
+        // Fallback to browser confirm when native WebApp dialog is unsupported
+      }
+    }
+    if (typeof confirm === "function" && confirm(message)) {
+      onConfirm();
+    }
   },
 
   async loadInitialData() {
@@ -383,8 +406,10 @@ const app = {
     ]);
 
     this.state.salonInfo = salon;
+    const todayIso = getLocalDateString();
+    this._adminTodayDate = todayIso;
     if (!this.state.admin.date) {
-      this.state.admin.date = getLocalDateString();
+      this.state.admin.date = todayIso;
     }
     const adminDateInput = document.getElementById("adminDateInput");
     if (adminDateInput && !adminDateInput.value) {
@@ -438,14 +463,14 @@ const app = {
     this.state.services = refreshedServices;
     const catSet = new Set(refreshedServices.map((s) => s.category));
     this.state.categories = ["Все", ...Array.from(catSet)];
-    this.renderCategories();
-    this.renderServices();
+    this.renderCategories?.();
+    this.renderServices?.();
   },
 
   async refreshMastersCatalog() {
     const refreshedMasters = await this.apiRequest("/api/masters");
     this.state.masters = refreshedMasters;
-    this.renderMasters();
+    this.renderMasters?.();
   },
 
   async loadUserData() {
@@ -510,6 +535,14 @@ const app = {
     if (tabName === "book" && this.state.client.currentStep === 5) {
       this.resetBookingFlow();
     }
+    const currentTodayIso = getLocalDateString();
+    if (tabName === "book" && this._datesStripBuiltForDate && currentTodayIso !== this._datesStripBuiltForDate) {
+      const prevSelectedDate = this.state.client.selectedDate;
+      this.initDateStrip?.({ preserveSelection: true });
+      if (this.state.client.currentStep === 3 && this.state.client.selectedDate !== prevSelectedDate) {
+        this.loadSlots?.();
+      }
+    }
     this.state.activeTab = tabName;
     this.syncBackButton();
 
@@ -525,8 +558,14 @@ const app = {
     if (tabName === "my_bookings") {
       await this.loadMyBookings();
     } else if (tabName === "admin") {
+      if (this._adminTodayDate && currentTodayIso !== this._adminTodayDate && this.state.admin.date === this._adminTodayDate) {
+        this.state.admin.date = currentTodayIso;
+        const adminDateInputEl = document.getElementById("adminDateInput");
+        if (adminDateInputEl) adminDateInputEl.value = currentTodayIso;
+      }
+      this._adminTodayDate = currentTodayIso;
       if (!this.state.admin.date) {
-        this.state.admin.date = getLocalDateString();
+        this.state.admin.date = currentTodayIso;
       }
       const adminDateInput = document.getElementById("adminDateInput");
       if (adminDateInput && !adminDateInput.value) {

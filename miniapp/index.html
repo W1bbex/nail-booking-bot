@@ -177,9 +177,9 @@
         <!-- Step 5: Success Screen -->
         <div id="stepSuccess" class="step-container hidden">
           <div class="success-card card">
-            <div class="success-icon">✓</div>
-            <h2 class="success-title">Заявка отправлена</h2>
-            <p class="success-desc">Запись ожидает подтверждения мастера. Статус можно проверить в разделе «Мои записи».</p>
+            <div class="success-icon" id="successIcon">✓</div>
+            <h2 class="success-title" id="successTitle">Заявка отправлена</h2>
+            <p class="success-desc" id="successDesc">Запись ожидает подтверждения мастера. Статус можно проверить в разделе «Мои записи».</p>
             
             <div class="success-details" id="successDetails">
               <!-- Filled dynamically -->
@@ -613,7 +613,7 @@
                 </div>
                 <div class="form-group" style="flex:1;">
                   <label>Стоимость (₽)</label>
-                  <input type="number" id="servicePriceInput" class="form-input" min="0" max="100000" step="50" value="2500" style="padding:8px 12px; border-radius:8px; border:1px solid var(--border-color); background:var(--bg-subtle); color:var(--text-main); width:100%;" required>
+                  <input type="number" id="servicePriceInput" class="form-input" min="0" max="100000" step="0.01" value="2500" style="padding:8px 12px; border-radius:8px; border:1px solid var(--border-color); background:var(--bg-subtle); color:var(--text-main); width:100%;" required>
                 </div>
               </div>
               <button type="submit" id="serviceSaveBtn" class="btn-primary btn-block" style="margin-top:16px;">Сохранить услугу</button>

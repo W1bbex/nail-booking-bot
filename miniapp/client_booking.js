@@ -55,12 +55,8 @@
         .join("");
     },
 
-    selectService(serviceId) {
-      const s = this.state.services.find((x) => x.id === serviceId);
-      if (!s) return;
-      this.state.client.selectedService = s;
-
-      // Update summary chip
+    _updateServiceSummaryChip(s) {
+      if (!s || !this.elements?.serviceSummaryChip) return;
       this.elements.serviceSummaryChip.innerHTML = `
         <div>
           <strong>${escapeHtml(s.name)}</strong>
@@ -68,7 +64,13 @@
         </div>
         <button class="back-link" style="margin:0;" onclick="app.setStep(1)">Изменить</button>
       `;
+    },
 
+    selectService(serviceId) {
+      const s = this.state.services.find((x) => x.id === serviceId);
+      if (!s) return;
+      this.state.client.selectedService = s;
+      this._updateServiceSummaryChip(s);
       this.setStep(2);
     },
 
@@ -125,10 +127,11 @@
       this.loadSlots();
     },
 
-    initDateStrip() {
+    initDateStrip(options = {}) {
       const rawHorizon = Number(this.state.salonInfo?.booking_rules?.horizon_days);
       const horizonDays = Number.isInteger(rawHorizon) && rawHorizon >= 0 ? rawHorizon : 14;
       const todayIso = getLocalDateString();
+      this._datesStripBuiltForDate = todayIso;
       const dates = [];
 
       const weekdays = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
@@ -144,12 +147,17 @@
         });
       }
 
-      this.state.client.selectedDate = dates[0].iso;
+      const prevSelected = this.state.client.selectedDate;
+      const canPreserve = Boolean(
+        options?.preserveSelection && prevSelected && dates.some((d) => d.iso === prevSelected)
+      );
+      this.state.client.selectedDate = canPreserve ? prevSelected : dates[0].iso;
 
+      if (!this.elements?.datesStrip) return;
       this.elements.datesStrip.innerHTML = dates
         .map(
-          (d, idx) => `
-          <div class="date-item ${idx === 0 ? "active" : ""}" 
+          (d) => `
+          <div class="date-item ${d.iso === this.state.client.selectedDate ? "active" : ""}" 
                data-date="${d.iso}"
                onclick="app.selectDate('${d.iso}', this)">
             <span class="date-weekday">${d.weekday}</span>
@@ -310,6 +318,8 @@
 
     startReassignBooking(booking) {
       if (!booking || !booking.id) return;
+      this._bookingSubmitSeq = (this._bookingSubmitSeq || 0) + 1;
+      this._isSubmittingBooking = false;
       if (this.state.activeTab !== "book" && typeof this.showTab === "function") {
         this.showTab("book");
       } else if (this.state.client.currentStep === 5) {
@@ -382,9 +392,11 @@
       this.syncBackButton?.();
       this._bookingSubmitSeq = (this._bookingSubmitSeq || 0) + 1;
       const submitSeq = this._bookingSubmitSeq;
+      this._activeBookingSubmitSeq = submitSeq;
       const reassignBookingId = this.state.client.reassignBookingId;
+      const submittedService = this.state.client.selectedService;
       const snapshot = {
-        serviceName: this.state.client.selectedService?.name || "",
+        serviceName: submittedService?.name || "",
         masterName: this.state.client.selectedMaster?.full_name || "",
         date: this.state.client.selectedDate || "",
         startTime: this.state.client.selectedSlot?.startTime || "",
@@ -399,14 +411,14 @@
         }
         const payload = {
           master_id: this.state.client.selectedMaster.id,
-          service_id: this.state.client.selectedService.id,
+          service_id: submittedService.id,
           date: snapshot.date,
           start_time: snapshot.startTime,
           client_name: name,
           client_phone: phone,
           comment: comment || null,
-          expected_price: this.state.client.selectedService.price,
-          expected_duration_minutes: this.state.client.selectedService.duration_minutes,
+          expected_price: submittedService.price,
+          expected_duration_minutes: submittedService.duration_minutes,
         };
 
         const endpoint = reassignBookingId
@@ -421,16 +433,21 @@
           body: JSON.stringify(payload),
         });
 
+        const isCurrentSubmit = this._bookingSubmitSeq === submitSeq;
+        if (!isCurrentSubmit) {
+          return;
+        }
+
         this._bookingIdempotencyKey = null;
         if (reassignBookingId) {
           this.clearReassignMode();
         }
         if (result.master) {
           snapshot.masterName = result.master.full_name || snapshot.masterName;
-          if (this._bookingSubmitSeq === submitSeq) {
-            this.state.client.selectedMaster = result.master;
-          }
+          this.state.client.selectedMaster = result.master;
         }
+        snapshot.status = result.status || null;
+        snapshot.message = result.message || null;
 
         if (this.state.activeTab === "book") {
           this.renderSuccess(result.booking_id, snapshot);
@@ -440,17 +457,62 @@
           this.showToast(`Заявка #${result.booking_id} успешно создана!`);
         }
       } catch (err) {
+        if (this._bookingSubmitSeq !== submitSeq) {
+          return;
+        }
+        if (err?.status === 409) {
+          this._bookingIdempotencyKey = null;
+          let refreshedSrv = null;
+          if (typeof this.refreshServicesCatalog === "function") {
+            try {
+              await this.refreshServicesCatalog();
+              refreshedSrv = this.state.services?.find((s) => s.id === submittedService?.id) || null;
+            } catch (_) {}
+          }
+          if (typeof this.refreshServicesCatalog === "function" && submittedService?.id && !refreshedSrv) {
+            this.resetBookingFlow(false);
+            this.showToast("Выбранная услуга больше недоступна. Выберите другую услугу.");
+            return;
+          }
+          const termsChanged = Boolean(
+            refreshedSrv &&
+              (Number(refreshedSrv.price) !== Number(submittedService?.price) ||
+                Number(refreshedSrv.duration_minutes) !== Number(submittedService?.duration_minutes))
+          );
+          if (termsChanged) {
+            this.state.client.selectedService = refreshedSrv;
+            this._updateServiceSummaryChip(refreshedSrv);
+            this.state.client.selectedSlot = null;
+            this._isSubmittingBooking = false;
+            this.setStep(3);
+            await this.loadSlots?.();
+            this.showToast(
+              `Условия услуги обновились: ${refreshedSrv.duration_minutes} мин · ${refreshedSrv.price} ₽. Выберите время заново.`
+            );
+            return;
+          }
+          if (/услуг|цен|длительн|обновите/i.test(err.message || "")) {
+            this.state.client.selectedSlot = null;
+            this._isSubmittingBooking = false;
+            this.setStep(3);
+            await this.loadSlots?.();
+            this.showToast(err.message);
+            return;
+          }
+        }
         this.showToast("Не удалось записаться: " + err.message);
       } finally {
-        this._isSubmittingBooking = false;
-        if (submitBtn) {
-          submitBtn.disabled = false;
-          submitBtn.textContent = this.state.client.reassignBookingId
-            ? "Обновить заявку"
-            : "Записаться на маникюр";
+        if (this._activeBookingSubmitSeq === submitSeq) {
+          this._isSubmittingBooking = false;
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = this.state.client.reassignBookingId
+              ? "Обновить заявку"
+              : "Записаться на маникюр";
+          }
+          if (backBtn) backBtn.disabled = false;
+          this.syncBackButton?.();
         }
-        if (backBtn) backBtn.disabled = false;
-        this.syncBackButton?.();
       }
     },
 
@@ -460,16 +522,80 @@
         masterName: this.state.client.selectedMaster?.full_name || "",
         date: this.state.client.selectedDate || "",
         startTime: this.state.client.selectedSlot?.startTime || "",
+        status: null,
+        message: null,
       };
       const parts = (view.date || "").split("-");
       const dFormatted = parts.length === 3 ? `${parts[2]}.${parts[1]}.${parts[0]}` : view.date;
+
+      const statusMeta = {
+        pending: {
+          icon: "✓",
+          title: "Заявка отправлена",
+          desc: "Запись ожидает подтверждения мастера. Статус можно проверить в разделе «Мои записи».",
+          label: "Ожидает подтверждения",
+        },
+        confirmed: {
+          icon: "✓",
+          title: "Запись подтверждена",
+          desc: "Мастер подтвердил вашу запись. Детали доступны в разделе «Мои записи».",
+          label: "Подтверждена",
+        },
+        awaiting_client_choice: {
+          icon: "✦",
+          title: "Требуется выбор мастера",
+          desc: "Прежний мастер не смог принять заявку. Выберите другого мастера в разделе «Мои записи».",
+          label: "Выбор другого мастера",
+        },
+        cancelled_by_client: {
+          icon: "✕",
+          title: "Запись отменена",
+          desc: "Вы отменили эту запись. При необходимости оформите новую заявку.",
+          label: "Отменена вами",
+        },
+        cancelled_by_admin: {
+          icon: "✕",
+          title: "Запись отменена студией",
+          desc: "Администратор или мастер отменил эту запись.",
+          label: "Отменена студией",
+        },
+        completed: {
+          icon: "✓",
+          title: "Визит завершён",
+          desc: "Эта запись уже отмечена как завершённая.",
+          label: "Завершена",
+        },
+      };
+      const meta = view.status ? statusMeta[view.status] : null;
+      const iconEl = document.getElementById("successIcon");
+      const titleEl = document.getElementById("successTitle");
+      const descEl = document.getElementById("successDesc");
+      if (meta) {
+        if (iconEl) iconEl.textContent = meta.icon;
+        if (titleEl) titleEl.textContent = meta.title;
+        if (descEl) descEl.textContent = meta.desc;
+      } else {
+        if (iconEl) iconEl.textContent = "✓";
+        if (titleEl) titleEl.textContent = "Заявка отправлена";
+        if (descEl) {
+          descEl.textContent =
+            "Запись ожидает подтверждения мастера. Статус можно проверить в разделе «Мои записи».";
+        }
+      }
+      const statusRow = view.status
+        ? `
+          <div class="receipt-row">
+            <span class="receipt-label">Статус:</span>
+            <span class="receipt-value">${escapeHtml(meta?.label || view.status)}</span>
+          </div>`
+        : "";
 
       document.getElementById("successDetails").innerHTML = `
         <div class="booking-receipt card" style="text-align:left; margin-bottom:16px;">
           <div class="receipt-row">
             <span class="receipt-label">Номер заявки:</span>
             <span class="receipt-value highlight">#${bookingId}</span>
-          </div>
+          </div>${statusRow}
           <div class="receipt-row">
             <span class="receipt-label">Услуга:</span>
             <span class="receipt-value">${escapeHtml(view.serviceName)}</span>
@@ -532,6 +658,9 @@
     },
 
     resetBookingFlow(switchToBookTab = true) {
+      this._bookingSubmitSeq = (this._bookingSubmitSeq || 0) + 1;
+      this._isSubmittingBooking = false;
+      this._bookingIdempotencyKey = null;
       this.state.client.selectedService = null;
       this.state.client.selectedMaster = null;
       this.state.client.selectedSlot = null;
@@ -545,6 +674,8 @@
         submitBtn.disabled = false;
         submitBtn.textContent = "Записаться на маникюр";
       }
+      const backBtn = document.getElementById("stepConfirmBackBtn");
+      if (backBtn) backBtn.disabled = false;
       this.setStep(1);
       if (switchToBookTab) {
         this.showTab("book");

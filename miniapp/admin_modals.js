@@ -18,8 +18,16 @@
         const comment = document.getElementById("manualComment");
 
         if (srvSelect && this.state.services) {
+          this._manualServicesSnapshot = {};
           srvSelect.innerHTML = this.state.services
-            .map((s) => `<option value="${s.id}">${escapeHtml(s.name)} (${s.price} ₽)</option>`)
+            .map((s) => {
+              this._manualServicesSnapshot[String(s.id)] = {
+                price: Number(s.price),
+                duration_minutes: Number(s.duration_minutes),
+                name: s.name,
+              };
+              return `<option value="${s.id}" data-price="${s.price}" data-duration="${s.duration_minutes}">${escapeHtml(s.name)} (${s.duration_minutes} мин · ${s.price} ₽)</option>`;
+            })
             .join("");
         }
         if (mSelect && this.state.masters) {
@@ -56,18 +64,30 @@
       const btn = document.getElementById("manualSubmitBtn");
       if (btn) btn.disabled = true;
 
+      const serviceSnapshot =
+        this._manualServicesSnapshot?.[String(srvId)] ||
+        this.state.services?.find((s) => s.id === srvId) ||
+        null;
+      const bodyPayload = {
+        service_id: srvId,
+        master_id: masterId,
+        date: bDate,
+        start_time: bTime,
+        client_name: cName,
+        client_phone: cPhone,
+        comment: comment || "Создано администратором через Mini App",
+      };
+      if (serviceSnapshot && serviceSnapshot.price !== undefined) {
+        bodyPayload.expected_price = Number(serviceSnapshot.price);
+      }
+      if (serviceSnapshot && serviceSnapshot.duration_minutes !== undefined) {
+        bodyPayload.expected_duration_minutes = Number(serviceSnapshot.duration_minutes);
+      }
+
       try {
         await this.apiRequest("/api/admin/manual-booking", {
           method: "POST",
-          body: JSON.stringify({
-            service_id: srvId,
-            master_id: masterId,
-            date: bDate,
-            start_time: bTime,
-            client_name: cName,
-            client_phone: cPhone,
-            comment: comment || "Создано администратором через Mini App",
-          }),
+          body: JSON.stringify(bodyPayload),
         });
 
         tg?.HapticFeedback?.notificationOccurred("success");
@@ -75,6 +95,28 @@
         this.showToast(`Клиент ${cName} успешно записан!`);
         await this.loadAdminSchedule();
       } catch (err) {
+        if (err?.status === 409 && typeof this.refreshServicesCatalog === "function") {
+          try {
+            await this.refreshServicesCatalog();
+            const srvSelect = document.getElementById("manualServiceSelect");
+            if (srvSelect && Array.isArray(this.state.services)) {
+              this._manualServicesSnapshot = {};
+              srvSelect.innerHTML = this.state.services
+                .map((s) => {
+                  this._manualServicesSnapshot[String(s.id)] = {
+                    price: Number(s.price),
+                    duration_minutes: Number(s.duration_minutes),
+                    name: s.name,
+                  };
+                  return `<option value="${s.id}" data-price="${s.price}" data-duration="${s.duration_minutes}">${escapeHtml(s.name)} (${s.duration_minutes} мин · ${s.price} ₽)</option>`;
+                })
+                .join("");
+              if (this.state.services.some((s) => s.id === srvId)) {
+                srvSelect.value = String(srvId);
+              }
+            }
+          } catch (_) {}
+        }
         this.showToast("Ошибка записи: " + err.message);
       } finally {
         if (btn) btn.disabled = false;
@@ -113,13 +155,7 @@
       };
 
       const msg = `Отменить запись #${bookingId}?`;
-      if (tg?.showConfirm) {
-        tg.showConfirm(msg, (ok) => {
-          if (ok) doCancel();
-        });
-      } else if (confirm(msg)) {
-        doCancel();
-      }
+      this.confirmAction(msg, doCancel);
     },
 
     async adminCompleteBooking(bookingId, btnEl = null) {
@@ -157,7 +193,7 @@
           masterSelect.innerHTML =
             this.state.masters.map((m) => `<option value="${m.id}">${escapeHtml(m.full_name)}</option>`).join("") +
             `<option value="0">Все мастера студии</option>`;
-          if (prevVal && Array.from(masterSelect.options).some((o) => o.value === prevVal)) {
+          if (prevVal !== undefined && prevVal !== "" && Array.from(masterSelect.options).some((o) => o.value === prevVal)) {
             masterSelect.value = prevVal;
           }
         }
