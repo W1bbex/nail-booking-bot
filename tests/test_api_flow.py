@@ -625,3 +625,74 @@ async def test_create_and_reassign_succeed_when_post_commit_notification_fails(
             app.dependency_overrides[get_bot] = prev_bot_override
         else:
             app.dependency_overrides.pop(get_bot, None)
+
+
+@pytest.mark.asyncio
+async def test_manual_booking_and_client_cancel_succeed_when_post_commit_notify_fails(
+    client: AsyncClient, db_session, monkeypatch
+):
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+
+    from api import routes_admin_bookings, routes_client
+    from api.app import app
+    from api.dependencies import get_bot
+    from core.models import Booking
+
+    target_date = (date.today() + timedelta(days=6)).strftime("%Y-%m-%d")
+
+    async def broken_manual_notify(*_args, **_kwargs):
+        raise RuntimeError("Lease lock failure")
+
+    async def broken_cancel_notify(*_args, **_kwargs):
+        raise RuntimeError("Cancel lease failure")
+
+    monkeypatch.setattr(routes_admin_bookings, "notify_manual_booking_created", broken_manual_notify)
+    monkeypatch.setattr(routes_client, "notify_booking_cancelled", broken_cancel_notify)
+
+    prev_bot_override = app.dependency_overrides.get(get_bot)
+    app.dependency_overrides[get_bot] = lambda: SimpleNamespace()
+    try:
+        res_manual = await client.post(
+            "/api/admin/manual-booking",
+            json={
+                "master_id": 1,
+                "service_id": 1,
+                "date": target_date,
+                "start_time": "10:00",
+                "client_name": "Тест Ручной",
+                "client_phone": "+79991112233",
+            },
+            headers={"X-Dev-User-Id": "5568814893"},
+        )
+        assert res_manual.status_code == 200
+        manual_id = res_manual.json()["booking_id"]
+        created_b = await db_session.get(Booking, manual_id)
+        assert created_b is not None and created_b.status == "confirmed"
+
+        res_client_create = await client.post(
+            "/api/bookings",
+            json={
+                "master_id": 1,
+                "service_id": 1,
+                "date": target_date,
+                "start_time": "12:00",
+                "client_name": "Клиент Отмена",
+                "client_phone": "+79995556677",
+            },
+            headers={"X-Dev-User-Id": "999000101"},
+        )
+        assert res_client_create.status_code == 200
+        client_booking_id = res_client_create.json()["booking_id"]
+
+        res_cancel = await client.post(
+            f"/api/bookings/{client_booking_id}/cancel",
+            headers={"X-Dev-User-Id": "999000101"},
+        )
+        assert res_cancel.status_code == 200
+        assert res_cancel.json()["status"] == "cancelled_by_client"
+    finally:
+        if prev_bot_override is not None:
+            app.dependency_overrides[get_bot] = prev_bot_override
+        else:
+            app.dependency_overrides.pop(get_bot, None)

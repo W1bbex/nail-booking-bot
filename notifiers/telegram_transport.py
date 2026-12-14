@@ -3,7 +3,7 @@ import math
 from typing import Any, List, Optional, Sequence, Set
 
 from aiogram.types import InlineKeyboardMarkup
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 from core.booking_assignment_service import is_booking_declinable_now
 from core.config import settings
 from core.logger import setup_logger
-from core.models import Booking, BookingMessage, Master
+from core.models import Booking, BookingMessage, Master, build_booking_version_token
 from core.schedule_service import get_free_active_masters
 from ui.dashboards import master_assigned_card, master_order_broadcast_card
 from ui.formatters import clamp_telegram_html
@@ -51,10 +51,15 @@ _MISSING_MESSAGE_EDIT_MARKERS = (
     "message_id_invalid",
 )
 
-_HARMLESS_EDIT_ERROR_MARKERS = (
-    "message is not modified",
+_UNEDITABLE_MESSAGE_EDIT_MARKERS = (
     "message can't be edited",
-) + _MISSING_MESSAGE_EDIT_MARKERS
+)
+
+_HARMLESS_EDIT_ERROR_MARKERS = (
+    ("message is not modified",)
+    + _UNEDITABLE_MESSAGE_EDIT_MARKERS
+    + _MISSING_MESSAGE_EDIT_MARKERS
+)
 
 
 def is_permanent_telegram_error(err: Exception | str) -> bool:
@@ -67,6 +72,15 @@ def is_missing_message_error(err: Exception | str) -> bool:
     """Return True when Telegram says the tracked message no longer exists."""
     msg = str(err).lower()
     return any(marker in msg for marker in _MISSING_MESSAGE_EDIT_MARKERS)
+
+
+def is_unrecoverable_edit_error(err: Exception | str) -> bool:
+    """Return True when the tracked message is gone or permanently uneditable by Telegram."""
+    msg = str(err).lower()
+    return any(
+        marker in msg
+        for marker in (_MISSING_MESSAGE_EDIT_MARKERS + _UNEDITABLE_MESSAGE_EDIT_MARKERS)
+    )
 
 
 def is_harmless_edit_error(err: Exception | str) -> bool:
@@ -213,56 +227,62 @@ async def notify_admins(
     errors: List[str] = []
     sent_chats = await existing_card_chats(session, booking_id, record_kind) if dedup_sent else set()
     effective_skip: Set[Any] = set(skip_keys or ())
-    for admin_id in settings.admin_telegram_ids:
-        if exclude_telegram_id is not None and admin_id == exclude_telegram_id:
-            continue
-        delivery_key = f"admin:{admin_id}"
-        if admin_id in sent_chats or is_delivery_handled(effective_skip, delivery_key, admin_id):
-            continue
-        try:
+    pending_records: List[tuple[int, int, str]] = []
+    try:
+        for admin_id in settings.admin_telegram_ids:
+            if exclude_telegram_id is not None and admin_id == exclude_telegram_id:
+                continue
+            delivery_key = f"admin:{admin_id}"
+            if admin_id in sent_chats or is_delivery_handled(effective_skip, delivery_key, admin_id):
+                continue
             try:
-                sent_msg = await send_telegram_message(
-                    bot,
-                    admin_id,
-                    text,
-                    reply_markup=reply_markup,
-                    positional=positional,
-                )
-            except Exception as send_err:
-                fallback_markup = (
-                    _strip_tg_user_buttons(reply_markup) if _is_button_user_error(send_err) else None
-                )
-                if fallback_markup is None:
-                    raise
-                sent_msg = await send_telegram_message(
-                    bot,
-                    admin_id,
-                    text,
-                    reply_markup=fallback_markup if fallback_markup.inline_keyboard else None,
-                    positional=positional,
-                )
-            if handled_keys is not None:
-                handled_keys.add(delivery_key)
-            msg_id = getattr(sent_msg, "message_id", None)
-            if session is not None and booking_id is not None and record_kind and isinstance(msg_id, int):
-                await record_booking_message(session, booking_id, admin_id, msg_id, record_kind)
-        except Exception as err:
-            err_entry = f"admin:{admin_id}:{err}"
-            if is_permanent_telegram_error(err):
+                try:
+                    sent_msg = await send_telegram_message(
+                        bot,
+                        admin_id,
+                        text,
+                        reply_markup=reply_markup,
+                        positional=positional,
+                    )
+                except Exception as send_err:
+                    fallback_markup = (
+                        _strip_tg_user_buttons(reply_markup) if _is_button_user_error(send_err) else None
+                    )
+                    if fallback_markup is None:
+                        raise
+                    sent_msg = await send_telegram_message(
+                        bot,
+                        admin_id,
+                        text,
+                        reply_markup=fallback_markup if fallback_markup.inline_keyboard else None,
+                        positional=positional,
+                    )
                 if handled_keys is not None:
                     handled_keys.add(delivery_key)
-                if permanent_errors is not None:
-                    permanent_errors.append(err_entry)
+                msg_id = getattr(sent_msg, "message_id", None)
+                if session is not None and booking_id is not None and record_kind and isinstance(msg_id, int):
+                    pending_records.append((admin_id, msg_id, record_kind))
+            except Exception as err:
+                err_entry = f"admin:{admin_id}:{err}"
+                if is_permanent_telegram_error(err):
+                    if handled_keys is not None:
+                        handled_keys.add(delivery_key)
+                    if permanent_errors is not None:
+                        permanent_errors.append(err_entry)
+                    else:
+                        errors.append(err_entry)
                 else:
+                    _record_retry_delay(retry_delays, err)
                     errors.append(err_entry)
-            else:
-                _record_retry_delay(retry_delays, err)
-                errors.append(err_entry)
-            logger.log(
-                log_level,
-                f"Failed to notify admin {admin_id} for booking #{booking_id}: {err}",
-                exc_info=(log_level >= logging.ERROR),
-            )
+                logger.log(
+                    log_level,
+                    f"Failed to notify admin {admin_id} for booking #{booking_id}: {err}",
+                    exc_info=(log_level >= logging.ERROR),
+                )
+    finally:
+        if session is not None and booking_id is not None and pending_records:
+            for chat_id, msg_id, rec_kind in pending_records:
+                await record_booking_message(session, booking_id, chat_id, msg_id, rec_kind)
     return errors
 
 
@@ -346,41 +366,46 @@ async def broadcast_to_free_masters(
     effective_skip: Set[Any] = set(skip_keys or ())
     claim_text = master_order_broadcast_card(booking)
     claim_kb = master_claim_keyboard(booking.id)
-    for fm in masters:
-        if not fm.telegram_id:
-            continue
-        delivery_key = f"master_claim:{fm.telegram_id}"
-        if fm.telegram_id in sent_chats or is_delivery_handled(effective_skip, delivery_key, fm.telegram_id):
-            continue
-        try:
-            sent_msg = await send_telegram_message(
-                bot,
-                fm.telegram_id,
-                claim_text,
-                reply_markup=claim_kb,
-            )
-            if handled_keys is not None:
-                handled_keys.add(delivery_key)
-            msg_id = getattr(sent_msg, "message_id", None)
-            if isinstance(msg_id, int):
-                await record_booking_message(session, booking.id, fm.telegram_id, msg_id, "master_claim")
-        except Exception as err:
-            err_entry = f"master_broadcast:{fm.telegram_id}:{err}"
-            if is_permanent_telegram_error(err):
+    pending_records: List[tuple[int, int]] = []
+    try:
+        for fm in masters:
+            if not fm.telegram_id:
+                continue
+            delivery_key = f"master_claim:{fm.telegram_id}"
+            if fm.telegram_id in sent_chats or is_delivery_handled(effective_skip, delivery_key, fm.telegram_id):
+                continue
+            try:
+                sent_msg = await send_telegram_message(
+                    bot,
+                    fm.telegram_id,
+                    claim_text,
+                    reply_markup=claim_kb,
+                )
                 if handled_keys is not None:
                     handled_keys.add(delivery_key)
-                if permanent_errors is not None:
-                    permanent_errors.append(err_entry)
+                msg_id = getattr(sent_msg, "message_id", None)
+                if isinstance(msg_id, int):
+                    pending_records.append((fm.telegram_id, msg_id))
+            except Exception as err:
+                err_entry = f"master_broadcast:{fm.telegram_id}:{err}"
+                if is_permanent_telegram_error(err):
+                    if handled_keys is not None:
+                        handled_keys.add(delivery_key)
+                    if permanent_errors is not None:
+                        permanent_errors.append(err_entry)
+                    else:
+                        errors.append(err_entry)
                 else:
+                    _record_retry_delay(retry_delays, err)
                     errors.append(err_entry)
-            else:
-                _record_retry_delay(retry_delays, err)
-                errors.append(err_entry)
-            logger.log(
-                log_level,
-                f"Failed to broadcast claim to master {fm.id} ({fm.telegram_id}) for booking #{booking.id}: {err}",
-                exc_info=(log_level >= logging.ERROR),
-            )
+                logger.log(
+                    log_level,
+                    f"Failed to broadcast claim to master {fm.id} ({fm.telegram_id}) for booking #{booking.id}: {err}",
+                    exc_info=(log_level >= logging.ERROR),
+                )
+    finally:
+        for chat_id, msg_id in pending_records:
+            await record_booking_message(session, booking.id, chat_id, msg_id, "master_claim")
     return errors
 
 
@@ -415,7 +440,11 @@ async def notify_assigned_master(
             bot,
             booking.master.telegram_id,
             master_assigned_card(booking, is_auto=is_auto, is_actionable=can_decline),
-            reply_markup=master_assigned_keyboard(booking.id) if can_decline else None,
+            reply_markup=(
+                master_assigned_keyboard(booking.id, build_booking_version_token(booking))
+                if can_decline
+                else None
+            ),
         )
         if handled_keys is not None:
             handled_keys.add(delivery_key)
@@ -493,107 +522,144 @@ async def sync_booking_messages(
         )
         declined_tg_ids = {int(tid) for tid in declined_res.scalars().all() if tid is not None}
 
+    current_admin_ids = set(settings.admin_telegram_ids)
+    stale_msg_ids: List[int] = []
     errors: List[str] = []
-    for tm in tracked_msgs:
-        sync_key = f"sync:{tm.chat_id}:{tm.message_id}"
-        if is_delivery_handled(skip_keys, sync_key, -1):
-            continue
-        try:
-            if tm.kind in ("master_card", "master_claim") and tm.chat_id in declined_tg_ids:
+    try:
+        for tm in tracked_msgs:
+            sync_key = f"sync:{tm.chat_id}:{tm.message_id}"
+            if is_delivery_handled(skip_keys, sync_key, -1):
                 continue
-            if tm.kind == "admin_card":
-                kb = admin_booking_keyboard(
-                    booking.id,
-                    booking.status,
-                    client_telegram_id=booking.client_user.telegram_id if booking.client_user else None,
-                )
-                try:
-                    await bot.edit_message_text(
-                        chat_id=tm.chat_id,
-                        message_id=tm.message_id,
-                        text=card_text,
-                        reply_markup=kb,
-                        parse_mode="HTML",
-                    )
-                except Exception as edit_err:
-                    fallback_kb = (
-                        _strip_tg_user_buttons(kb) if _is_button_user_error(edit_err) else None
-                    )
-                    if fallback_kb is None:
-                        raise
-                    await bot.edit_message_text(
-                        chat_id=tm.chat_id,
-                        message_id=tm.message_id,
-                        text=card_text,
-                        reply_markup=fallback_kb if fallback_kb.inline_keyboard else None,
-                        parse_mode="HTML",
-                    )
-            elif tm.kind == "master_card":
-                is_assigned = booking.master is not None and booking.master.telegram_id == tm.chat_id
-                is_actionable = is_booking_declinable_now(booking)
-                card_kb: Optional[InlineKeyboardMarkup] = (
-                    master_assigned_keyboard(booking.id) if is_assigned and is_actionable else None
-                )
-                text = clamp_telegram_html(
-                    render_master_card_text(
-                        booking,
-                        is_assigned=is_assigned,
-                        is_actionable=is_actionable,
-                    )
-                )
-                await bot.edit_message_text(
-                    chat_id=tm.chat_id,
-                    message_id=tm.message_id,
-                    text=text,
-                    reply_markup=card_kb,
-                    parse_mode="HTML",
-                )
-            elif tm.kind == "master_claim":
-                is_assigned_chat = bool(booking.master and booking.master.telegram_id == tm.chat_id)
-                text, kb_kind = render_master_claim_sync_text(
-                    booking,
-                    is_assigned_chat=is_assigned_chat,
-                    claim_summary=claim_summary,
-                )
-                text = clamp_telegram_html(text)
-                claim_kb: Optional[InlineKeyboardMarkup] = None
-                if kb_kind == "assigned":
-                    claim_kb = (
-                        master_assigned_keyboard(booking.id)
-                        if is_booking_declinable_now(booking)
+            is_current_master_chat = bool(
+                booking.master is not None and booking.master.telegram_id == tm.chat_id
+            )
+            try:
+                if (
+                    tm.kind in ("master_card", "master_claim")
+                    and tm.chat_id in declined_tg_ids
+                    and not is_current_master_chat
+                ):
+                    continue
+                if tm.kind == "admin_card":
+                    if tm.chat_id not in current_admin_ids:
+                        revoked_text = (
+                            f"<b>Доступ к заявке #{booking.id} закрыт</b>\n\n"
+                            "Вы больше не являетесь администратором студии."
+                        )
+                        await bot.edit_message_text(
+                            chat_id=tm.chat_id,
+                            message_id=tm.message_id,
+                            text=revoked_text,
+                            reply_markup=None,
+                            parse_mode="HTML",
+                        )
+                        stale_msg_ids.append(tm.id)
+                    else:
+                        kb = admin_booking_keyboard(
+                            booking.id,
+                            booking.status,
+                            client_telegram_id=booking.client_user.telegram_id if booking.client_user else None,
+                        )
+                        try:
+                            await bot.edit_message_text(
+                                chat_id=tm.chat_id,
+                                message_id=tm.message_id,
+                                text=card_text,
+                                reply_markup=kb,
+                                parse_mode="HTML",
+                            )
+                        except Exception as edit_err:
+                            fallback_kb = (
+                                _strip_tg_user_buttons(kb) if _is_button_user_error(edit_err) else None
+                            )
+                            if fallback_kb is None:
+                                raise
+                            await bot.edit_message_text(
+                                chat_id=tm.chat_id,
+                                message_id=tm.message_id,
+                                text=card_text,
+                                reply_markup=fallback_kb if fallback_kb.inline_keyboard else None,
+                                parse_mode="HTML",
+                            )
+                elif tm.kind == "master_card":
+                    is_assigned = is_current_master_chat
+                    is_actionable = is_booking_declinable_now(booking)
+                    card_kb: Optional[InlineKeyboardMarkup] = (
+                        master_assigned_keyboard(booking.id, build_booking_version_token(booking))
+                        if is_assigned and is_actionable
                         else None
                     )
-                elif kb_kind == "claim":
-                    claim_kb = master_claim_keyboard(booking.id)
-                await bot.edit_message_text(
-                    chat_id=tm.chat_id,
-                    message_id=tm.message_id,
-                    text=text,
-                    reply_markup=claim_kb,
-                    parse_mode="HTML",
-                )
-            if handled_keys is not None:
-                handled_keys.add(sync_key)
-        except Exception as e:
-            if is_harmless_edit_error(e):
-                logger.debug(f"Harmless booking card sync skip for message {tm.message_id} in chat {tm.chat_id}: {e}")
-                if is_missing_message_error(e):
-                    await session.delete(tm)
-                    await session.flush()
+                    text = clamp_telegram_html(
+                        render_master_card_text(
+                            booking,
+                            is_assigned=is_assigned,
+                            is_actionable=is_actionable,
+                        )
+                    )
+                    await bot.edit_message_text(
+                        chat_id=tm.chat_id,
+                        message_id=tm.message_id,
+                        text=text,
+                        reply_markup=card_kb,
+                        parse_mode="HTML",
+                    )
+                elif tm.kind == "master_claim":
+                    is_assigned_chat = is_current_master_chat
+                    text, kb_kind = render_master_claim_sync_text(
+                        booking,
+                        is_assigned_chat=is_assigned_chat,
+                        claim_summary=claim_summary,
+                    )
+                    text = clamp_telegram_html(text)
+                    claim_kb: Optional[InlineKeyboardMarkup] = None
+                    if kb_kind == "assigned":
+                        claim_kb = (
+                            master_assigned_keyboard(booking.id, build_booking_version_token(booking))
+                            if is_booking_declinable_now(booking)
+                            else None
+                        )
+                    elif kb_kind == "claim":
+                        claim_kb = master_claim_keyboard(booking.id)
+                    await bot.edit_message_text(
+                        chat_id=tm.chat_id,
+                        message_id=tm.message_id,
+                        text=text,
+                        reply_markup=claim_kb,
+                        parse_mode="HTML",
+                    )
                 if handled_keys is not None:
                     handled_keys.add(sync_key)
-                continue
-            err_entry = f"sync:{tm.chat_id}:{tm.message_id}:{e}"
-            if is_permanent_telegram_error(e):
-                logger.warning(f"Permanent booking card sync error for message {tm.message_id} in chat {tm.chat_id}: {e}")
-                if handled_keys is not None:
-                    handled_keys.add(sync_key)
-                if permanent_errors is not None:
-                    permanent_errors.append(err_entry)
+            except Exception as e:
+                if is_harmless_edit_error(e):
+                    logger.debug(f"Harmless booking card sync skip for message {tm.message_id} in chat {tm.chat_id}: {e}")
+                    if is_unrecoverable_edit_error(e):
+                        stale_msg_ids.append(tm.id)
+                    if handled_keys is not None:
+                        handled_keys.add(sync_key)
+                    continue
+                err_entry = f"sync:{tm.chat_id}:{tm.message_id}:{e}"
+                if is_permanent_telegram_error(e):
+                    logger.warning(f"Permanent booking card sync error for message {tm.message_id} in chat {tm.chat_id}: {e}")
+                    stale_msg_ids.append(tm.id)
+                    if handled_keys is not None:
+                        handled_keys.add(sync_key)
+                    if permanent_errors is not None:
+                        permanent_errors.append(err_entry)
+                    else:
+                        errors.append(err_entry)
                 else:
+                    _record_retry_delay(retry_delays, e)
+                    logger.warning(f"Could not sync booking message {tm.message_id} in chat {tm.chat_id}: {e}")
                     errors.append(err_entry)
-            else:
-                _record_retry_delay(retry_delays, e)
-                logger.warning(f"Could not sync booking message {tm.message_id} in chat {tm.chat_id}: {e}")
-                errors.append(err_entry)
+    finally:
+        if stale_msg_ids:
+            try:
+                await session.execute(
+                    delete(BookingMessage).where(BookingMessage.id.in_(stale_msg_ids))
+                )
+                await session.commit()
+            except SQLAlchemyError as del_err:
+                if session.in_transaction():
+                    await session.rollback()
+                logger.warning(f"Could not prune stale tracked messages for booking #{booking_id}: {del_err}")
     return errors

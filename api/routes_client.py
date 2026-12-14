@@ -21,6 +21,7 @@ from api.schemas import (
 )
 from core.booking_assignment_service import client_reassign_booking
 from core.booking_service import (
+    _is_deadline_expired,
     _parse_declined_master_ids,
     cancel_booking,
     create_booking,
@@ -141,6 +142,10 @@ async def list_available_slots(
             raise HTTPException(status_code=403, detail="Вы можете просматривать слоты только для своей записи")
         if booking.status != "awaiting_client_choice":
             raise HTTPException(status_code=400, detail="Запись больше не ожидает выбора другого мастера")
+        if _is_deadline_expired(
+            booking.client_reassign_deadline, booking.deadline_tz, now_salon=get_salon_now()
+        ):
+            raise HTTPException(status_code=400, detail="Время на выбор другого мастера истекло")
         exclude_booking_id = booking.id
         declined_ids = _parse_declined_master_ids(booking.declined_master_ids)
         if declined_ids:
@@ -398,20 +403,32 @@ async def api_cancel_booking(
             outbox_payload={"actor_role": actor_role, "alert_admins": True, "alert_client": True, "sync_cards": True},
         )
         booking = result.booking
+        booking_id_val = booking.id
+        booking_status = booking.status
         if bot:
-            await notify_booking_cancelled(
-                db,
-                bot,
-                booking,
-                actor_role=actor_role,
-                alert_admins=True,
-                outbox_id=result.outbox_id,
-            )
+            try:
+                await notify_booking_cancelled(
+                    db,
+                    bot,
+                    booking,
+                    actor_role=actor_role,
+                    alert_admins=True,
+                    outbox_id=result.outbox_id,
+                )
+            except Exception as notify_err:
+                logger.warning(
+                    f"Post-commit cancellation notification error for booking #{booking_id_val}: {notify_err}"
+                )
+                if db.in_transaction():
+                    try:
+                        await db.rollback()
+                    except Exception:
+                        pass
 
         return {
             "success": True,
-            "booking_id": booking.id,
-            "status": booking.status,
+            "booking_id": booking_id_val,
+            "status": booking_status,
             "message": "Запись успешно отменена",
         }
     except PermissionError as e:

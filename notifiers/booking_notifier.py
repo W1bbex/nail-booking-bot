@@ -1,16 +1,23 @@
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.booking_service import get_booking_with_relations
 from core.logger import setup_logger
-from core.models import Booking
-from notifiers.outbox_store import claim_outbox_lease_if_needed, sync_outbox_delivery
+from core.models import Booking, NotificationOutbox
+from notifiers.outbox_store import (
+    claim_outbox_lease_if_needed,
+    is_outbox_event_stale,
+    mark_outbox_terminal,
+    sync_outbox_delivery,
+)
 from notifiers.telegram_transport import (
     broadcast_to_free_masters,
     notify_admins,
@@ -58,6 +65,8 @@ class _DeliveryContext:
     booking: Booking
     skip_keys: Set[Any]
     handled_keys: Set[str]
+    stale_guard: Optional[Callable[[], Awaitable[bool]]] = None
+    aborted_stale: bool = False
     errors: List[str] = field(default_factory=list)
     permanent_errors: List[str] = field(default_factory=list)
     retry_delays: List[int] = field(default_factory=list)
@@ -71,7 +80,17 @@ class _DeliveryContext:
             "retry_delays": self.retry_delays,
         }
 
+    async def _is_aborted_stale(self) -> bool:
+        if self.aborted_stale:
+            return True
+        if self.stale_guard is not None and await self.stale_guard():
+            self.aborted_stale = True
+            return True
+        return False
+
     async def sync_cards(self) -> None:
+        if await self._is_aborted_stale():
+            return
         self.errors.extend(
             await sync_booking_messages(
                 self.session,
@@ -82,6 +101,8 @@ class _DeliveryContext:
         )
 
     async def notify_admins(self, text: str, **kwargs: Any) -> None:
+        if await self._is_aborted_stale():
+            return
         self.errors.extend(
             await notify_admins(
                 self.bot,
@@ -93,6 +114,8 @@ class _DeliveryContext:
         )
 
     async def notify_client(self, text: str, **kwargs: Any) -> None:
+        if await self._is_aborted_stale():
+            return
         self.errors.extend(
             await notify_client_message(
                 self.bot,
@@ -104,6 +127,8 @@ class _DeliveryContext:
         )
 
     async def notify_master(self, *, is_auto: bool = False, **kwargs: Any) -> None:
+        if await self._is_aborted_stale():
+            return
         self.errors.extend(
             await notify_assigned_master(
                 self.session,
@@ -116,6 +141,8 @@ class _DeliveryContext:
         )
 
     async def broadcast_masters(self, **kwargs: Any) -> None:
+        if await self._is_aborted_stale():
+            return
         self.errors.extend(
             await broadcast_to_free_masters(
                 self.session,
@@ -125,6 +152,14 @@ class _DeliveryContext:
                 **kwargs,
             )
         )
+
+
+def _parse_outbox_payload(raw_json: Optional[str]) -> Dict[str, Any]:
+    try:
+        payload = json.loads(raw_json or "{}")
+        return payload if isinstance(payload, dict) else {}
+    except ValueError:
+        return {}
 
 
 async def _run_outbox_notification(
@@ -148,23 +183,89 @@ async def _run_outbox_notification(
         claimed, effective_lease = await claim_outbox_lease_if_needed(session, outbox_id, False)
         if not claimed:
             return
+
     effective_skip, handled_keys = _init_delivery_tracking(skip_keys)
+    effective_booking = booking
+
+    async def _load_active_outbox_state() -> Optional[Booking]:
+        if outbox_id is None:
+            return effective_booking
+        entry = (
+            await session.execute(
+                select(NotificationOutbox)
+                .where(NotificationOutbox.id == outbox_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if entry is None or entry.status in ("sent", "skipped", "failed"):
+            return None
+        fresh = await get_booking_with_relations(session, booking.id, refresh=True)
+        if fresh is None:
+            await mark_outbox_terminal(
+                session,
+                outbox_id,
+                status="failed",
+                last_error="Booking record not found",
+                expected_lease=effective_lease,
+            )
+            return None
+        payload = _parse_outbox_payload(entry.payload_json)
+        for key in payload.get("handled_keys", []):
+            if isinstance(key, str):
+                effective_skip.add(key)
+                handled_keys.add(key)
+        if is_outbox_event_stale(
+            entry.event_type,
+            payload,
+            fresh.status,
+            booking_master_id=fresh.master_id,
+            booking_confirmed_at=fresh.confirmed_at,
+            booking_date=fresh.booking_date,
+            booking_start_time=fresh.start_time,
+            booking_declined_master_ids=fresh.declined_master_ids,
+            booking_client_reassign_deadline=fresh.client_reassign_deadline,
+            booking_assignment_deadline=fresh.assignment_deadline,
+        ):
+            await mark_outbox_terminal(
+                session,
+                outbox_id,
+                status="skipped",
+                last_error=(
+                    f"Superseded: booking status is '{fresh.status}', master_id={fresh.master_id}"
+                ),
+                expected_lease=effective_lease,
+            )
+            return None
+        return fresh
+
+    if outbox_id is not None:
+        fresh_loaded = await _load_active_outbox_state()
+        if fresh_loaded is None:
+            return
+        effective_booking = fresh_loaded
+
+    async def _stale_guard() -> bool:
+        return (await _load_active_outbox_state()) is None
+
     ctx = _DeliveryContext(
         session=session,
         bot=bot,
-        booking=booking,
+        booking=effective_booking,
         skip_keys=effective_skip,
         handled_keys=handled_keys,
+        stale_guard=_stale_guard if outbox_id is not None else None,
     )
     try:
         await deliver(ctx)
     except Exception as err:
         ctx.errors.append(f"unexpected:{err}")
         logger.log(error_level, f"{error_label}: {err}", exc_info=(error_level >= logging.ERROR))
+    if ctx.aborted_stale:
+        return
     max_retry_after = max(ctx.retry_delays) if ctx.retry_delays else None
     synced = await sync_outbox_delivery(
         session,
-        booking.id,
+        effective_booking.id,
         event_type,
         ctx.errors,
         outbox_id=outbox_id,
@@ -178,7 +279,7 @@ async def _run_outbox_notification(
             await session.commit()
         except SQLAlchemyError as db_err:
             await session.rollback()
-            logger.warning(f"Failed to commit notification side effects for booking #{booking.id}: {db_err}")
+            logger.warning(f"Failed to commit notification side effects for booking #{effective_booking.id}: {db_err}")
 
 
 async def notify_booking_created(
@@ -198,32 +299,33 @@ async def notify_booking_created(
     """Notify admins, target/free masters, and client about a newly created booking."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
+        b = ctx.booking
         if sync_cards:
             await ctx.sync_cards()
         client_user_loaded = (
-            "client_user" not in sa_inspect(booking).unloaded and booking.client_user is not None
+            "client_user" not in sa_inspect(b).unloaded and b.client_user is not None
         )
         effective_client_tg_id = (
-            booking.client_user.telegram_id
-            if (client_user_loaded and booking.client_user.telegram_id)
+            b.client_user.telegram_id
+            if (client_user_loaded and b.client_user.telegram_id)
             else client_telegram_id
         )
         await ctx.notify_admins(
-            notification_new_booking(booking),
+            notification_new_booking(b),
             reply_markup=admin_notification_keyboard(
-                booking.id,
+                b.id,
                 client_telegram_id=effective_client_tg_id,
             ),
             session=session,
             record_kind="admin_card",
             dedup_sent=dedup_sent,
         )
-        if booking.is_any_master:
+        if b.is_any_master:
             await ctx.broadcast_masters(exclude_ids=exclude_ids, dedup_sent=dedup_sent)
         else:
             await ctx.notify_master(is_auto=False, dedup_sent=dedup_sent)
         await ctx.notify_client(
-            notification_client_booking_created(booking),
+            notification_client_booking_created(b),
             client_telegram_id=client_telegram_id,
         )
 
@@ -255,15 +357,16 @@ async def notify_booking_confirmed(
     """Sync tracked cards (if requested) and notify client about booking confirmation."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
+        b = ctx.booking
         if sync_cards:
             await ctx.sync_cards()
-        if booking.status == "confirmed":
+        if b.status == "confirmed":
             await ctx.notify_master(
                 is_auto=False,
                 dedup_sent=True,
                 dedup_kinds=("master_card", "master_claim"),
             )
-        await ctx.notify_client(notification_booking_confirmed(booking))
+        await ctx.notify_client(notification_booking_confirmed(b))
 
     await _run_outbox_notification(
         session,
@@ -296,9 +399,10 @@ async def notify_booking_cancelled(
     """Sync tracked cards and alert admins/client about booking cancellation."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
+        b = ctx.booking
         if sync_cards:
             await ctx.sync_cards()
-        cancel_msg = notification_booking_cancelled(booking, actor_role)
+        cancel_msg = notification_booking_cancelled(b, actor_role)
         if alert_admins:
             await ctx.notify_admins(cancel_msg)
         if alert_client:
@@ -333,8 +437,9 @@ async def notify_manual_booking_created(
     """Notify peer admins and assigned master about an admin-created confirmed booking."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
+        b = ctx.booking
         await ctx.notify_admins(
-            notification_booking_confirmed(booking),
+            notification_booking_confirmed(b),
             exclude_telegram_id=actor_admin_id,
         )
         await ctx.notify_master(is_auto=False, dedup_sent=dedup_sent)
@@ -368,8 +473,9 @@ async def notify_booking_reassigned(
     """Notify newly assigned master, client, and sync existing booking cards."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
+        b = ctx.booking
         await ctx.notify_master(is_auto=False, dedup_sent=False)
-        await ctx.notify_client(notification_booking_confirmed(booking), positional=True)
+        await ctx.notify_client(notification_booking_confirmed(b), positional=True)
         if sync_cards:
             await ctx.sync_cards()
 
@@ -434,10 +540,11 @@ async def notify_client_accepted_any_master(
     """Sync cards and broadcast open booking to remaining free masters."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
+        b = ctx.booking
         if sync_cards:
             await ctx.sync_cards()
         await ctx.broadcast_masters(
-            exclude_ids=_parse_declined_ids(booking, exclude_ids),
+            exclude_ids=_parse_declined_ids(b, exclude_ids),
             dedup_sent=dedup_sent,
         )
 
@@ -471,9 +578,10 @@ async def notify_master_claimed(
     """Notify client and peer admins when a master claims a broadcast booking."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
-        await ctx.notify_client(notification_booking_confirmed(booking), positional=True)
+        b = ctx.booking
+        await ctx.notify_client(notification_booking_confirmed(b), positional=True)
         await ctx.notify_admins(
-            admin_master_claimed_message(booking),
+            admin_master_claimed_message(b),
             exclude_telegram_id=claimer_telegram_id or None,
             positional=True,
             dedup_sent=dedup_sent,
@@ -512,28 +620,29 @@ async def notify_master_declined(
     """Dispatch notifications for declined_specific, declined_any, and all_declined flows."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
+        b = ctx.booking
         if flow_status == "declined_specific":
             await ctx.notify_client(
-                client_master_declined_message(booking, master_name),
-                reply_markup=client_reassign_choice_keyboard(booking.id),
+                client_master_declined_message(b, master_name),
+                reply_markup=client_reassign_choice_keyboard(b.id),
             )
             await ctx.notify_admins(
-                admin_master_declined_message(booking, master_name),
+                admin_master_declined_message(b, master_name),
                 positional=True,
                 dedup_sent=dedup_sent,
             )
         elif flow_status == "declined_any":
             await ctx.broadcast_masters(
-                exclude_ids=_parse_declined_ids(booking),
+                exclude_ids=_parse_declined_ids(b),
                 dedup_sent=True,
             )
         elif flow_status == "all_declined":
             await ctx.notify_client(
-                notification_booking_cancelled(booking, "admin"),
+                notification_booking_cancelled(b, "admin"),
                 positional=True,
             )
             await ctx.notify_admins(
-                admin_all_declined_message(booking),
+                admin_all_declined_message(b),
                 positional=True,
                 dedup_sent=dedup_sent,
             )
@@ -571,10 +680,11 @@ async def notify_booking_awaiting_broadcast(
     """Sync cards and broadcast an expired awaiting_client_choice booking to free masters."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
+        b = ctx.booking
         if sync_cards:
             await ctx.sync_cards()
         await ctx.broadcast_masters(
-            exclude_ids=_parse_declined_ids(booking, exclude_ids),
+            exclude_ids=_parse_declined_ids(b, exclude_ids),
             free_masters=free_masters,
             log_level=logging.ERROR,
             dedup_sent=dedup_sent,
@@ -613,11 +723,12 @@ async def notify_booking_auto_assigned(
     """Notify auto-assigned master, client, and admins upon assignment timeout."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
+        b = ctx.booking
         if sync_cards:
             await ctx.sync_cards()
-        if best_master is not None and booking.master is None:
-            booking.master = best_master
-        resolved_master = best_master or booking.master
+        if best_master is not None and b.master is None:
+            b.master = best_master
+        resolved_master = best_master or b.master
         resolved_master_name = (
             resolved_master.full_name
             if resolved_master is not None
@@ -625,13 +736,13 @@ async def notify_booking_auto_assigned(
         )
         await ctx.notify_master(is_auto=True, dedup_sent=dedup_sent, log_level=logging.ERROR)
         await ctx.notify_client(
-            notification_booking_confirmed(booking),
+            notification_booking_confirmed(b),
             client_telegram_id=client_telegram_id,
             positional=True,
             log_level=logging.ERROR,
         )
         await ctx.notify_admins(
-            admin_auto_assigned_message(booking, resolved_master_name),
+            admin_auto_assigned_message(b, resolved_master_name),
             positional=True,
             log_level=logging.ERROR,
             dedup_sent=dedup_sent,
@@ -667,15 +778,16 @@ async def notify_booking_expired_cancelled(
     """Notify client and admins when an expired booking is cancelled."""
 
     async def _deliver(ctx: _DeliveryContext) -> None:
+        b = ctx.booking
         if sync_cards:
             await ctx.sync_cards()
         await ctx.notify_client(
-            notification_booking_cancelled(booking, "admin"),
+            notification_booking_cancelled(b, "admin"),
             positional=True,
             log_level=logging.ERROR,
         )
         await ctx.notify_admins(
-            admin_expired_cancelled_message(booking),
+            admin_expired_cancelled_message(b),
             positional=True,
             log_level=logging.ERROR,
             dedup_sent=dedup_sent,
@@ -708,7 +820,7 @@ async def dispatch_expired_booking_notifications(
     for action_type, payload in notifications_to_send:
         booking_id = payload["booking_id"]
         outbox_id = payload.get("outbox_id")
-        b = await get_booking_with_relations(session, booking_id)
+        b = await get_booking_with_relations(session, booking_id, refresh=True)
         if not b:
             continue
 

@@ -177,7 +177,11 @@ def contact_dashboard() -> str:
 
 def admin_schedule_dashboard(bookings: List[Booking], target_date: date, blocks: Optional[List[Any]] = None) -> str:
     active_count = sum(1 for b in bookings if b.status in ACTIVE_BOOKING_STATUSES)
-    total_rev = sum(get_booking_price(b) for b in bookings if b.status in ("confirmed", "completed"))
+    total_rev = sum(
+        get_booking_price(b)
+        for b in bookings
+        if b.status in ("confirmed", "completed", "pending", "awaiting_client_choice")
+    )
     done_rev = sum(get_booking_price(b) for b in bookings if b.status == "completed")
     done_count = sum(1 for b in bookings if b.status == "completed")
 
@@ -339,10 +343,6 @@ def master_order_broadcast_card(b: Booking) -> str:
         f" ├ Время: {format_time(b.start_time)} — {format_time(b.end_time)} ({get_booking_duration_minutes(b)} мин)",
         f" ├ Услуга: {escape(clip_text(b.service.name if b.service else 'Услуга', 80))}",
         f" └ Стоимость: {format_money(get_booking_price(b))}",
-        "",
-        "<b>Данные клиента:</b>",
-        f" ├ Имя: {escape(clip_text(b.client_name, 100))}",
-        f" └ Пожелания: {escape(clip_text(b.comment, 500)) if b.comment else 'Без комментария'}",
         "",
         "Нажмите кнопку ниже, чтобы забрать заказ себе:",
     ]

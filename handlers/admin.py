@@ -284,7 +284,7 @@ async def cb_admin_confirm(call: CallbackQuery) -> None:
                 back_target=back_target,
                 client_telegram_id=booking.client_user.telegram_id if booking.client_user else None,
             )
-            await safe_edit_text(call.message, text, reply_markup=kb)
+            edited = await safe_edit_text(call.message, text, reply_markup=kb)
             if call.bot and just_confirmed:
                 await notify_booking_confirmed(
                     session,
@@ -292,7 +292,7 @@ async def cb_admin_confirm(call: CallbackQuery) -> None:
                     booking,
                     sync_cards=True,
                     outbox_id=result.outbox_id,
-                    skip_keys=message_sync_skip_keys(call.message),
+                    skip_keys=message_sync_skip_keys(call.message) if edited else None,
                 )
             await call.answer(
                 "Запись подтверждена" if just_confirmed else "Запись уже была подтверждена",

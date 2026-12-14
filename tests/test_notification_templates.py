@@ -77,7 +77,8 @@ def test_render_master_claim_sync_text_all_statuses(status, assigned_chat, expec
     booking = _sample_booking(status=status)
     summary = master_claim_summary(booking)
     assert "Маникюр &amp; гель" in summary
-    assert "&lt;b&gt;Дизайн&lt;/b&gt;" in summary
+    assert "Оля" not in summary
+    assert "Дизайн" not in summary
 
     rendered, kb_kind = render_master_claim_sync_text(
         booking,
@@ -92,6 +93,14 @@ def test_render_card_helpers_for_admin_and_reassigned_master():
     booking = _sample_booking(status="confirmed")
     admin_text = render_admin_card_text(booking)
     assert "Заявка #42 подтверждена!" in admin_text
+    assert "&lt;b&gt;Дизайн&lt;/b&gt;" in admin_text
+
+    assigned = render_master_card_text(booking, is_assigned=True, is_actionable=True)
+    assert "&lt;b&gt;Дизайн&lt;/b&gt;" in assigned
+    assert "+79990001122" in assigned
 
     reassigned = render_master_card_text(booking, is_assigned=False, is_actionable=True)
     assert "переназначена другому мастеру" in reassigned
+    assert "+79990001122" not in reassigned
+    assert "Оля" not in reassigned
+    assert "Дизайн" not in reassigned

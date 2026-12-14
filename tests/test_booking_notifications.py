@@ -34,9 +34,12 @@ async def test_last_master_decline_cancels_booking_and_notifies_client(db_sessio
     async def session():
         yield db_session
 
+    from core.models import build_booking_version_token
+
     monkeypatch.setattr(handler, "get_session", session)
     bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
-    call = SimpleNamespace(data=f"master_decline:{booking.id}:confirm", from_user=SimpleNamespace(id=201),
+    v_token = build_booking_version_token(booking)
+    call = SimpleNamespace(data=f"master_decline:{booking.id}:{v_token}:confirm", from_user=SimpleNamespace(id=201),
                            bot=bot, answer=AsyncMock(), message=SimpleNamespace(edit_text=AsyncMock()))
     await handler.cb_master_decline(call)
     assert booking.status == "cancelled_by_admin"
@@ -677,10 +680,15 @@ async def test_client_booking_receipt_and_admin_cancellation_notifications(
     call_chat_ids = [call.kwargs.get("chat_id") for call in mock_bot.send_message.call_args_list]
     assert 999000101 in call_chat_ids, "Client must receive confirmation message in Telegram"
 
+    from core.models import build_booking_version_token
+
     booking_obj = await db_session.get(Booking, booking_id)
+    assert booking_obj is not None
     kb = client_my_bookings_keyboard([booking_obj])
     buttons = [btn.callback_data for row in kb.inline_keyboard for btn in row]
-    assert f"client_cancel:{booking_id}" in buttons, "Active booking must have cancel button in client keyboard"
+    assert f"client_cancel:{booking_id}:{build_booking_version_token(booking_obj)}" in buttons, (
+        "Active booking must have cancel button in client keyboard"
+    )
 
     mock_bot.send_message.reset_mock()
     res_cancel = await client.post(
@@ -857,3 +865,145 @@ async def test_circular_reassign_notifies_returning_master(db_session, monkeypat
     assert "master_card:301" in json.loads(reassign_row.payload_json).get("handled_keys", [])
 
 
+
+
+@pytest.mark.asyncio
+async def test_sync_booking_messages_redacts_revoked_admin_and_old_master_pii(db_session, monkeypatch):
+    from core.config import settings
+    from notifiers.telegram_transport import sync_booking_messages
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 201
+    masters[1].telegram_id = 202
+    await db_session.commit()
+
+    # Admin 9002 was revoked from allowlist, only 9001 remains
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+
+    booking = Booking(
+        client_user_id=1,
+        master_id=masters[1].id,
+        service_id=1,
+        booking_date=get_salon_now().date() + timedelta(days=3),
+        start_time=time(13, 0),
+        end_time=time(14, 0),
+        price=1500,
+        status="confirmed",
+        client_name="Секретный Клиент",
+        client_phone="+79998887766",
+        comment="Личный комментарий",
+    )
+    db_session.add(booking)
+    await db_session.commit()
+    db_session.add_all([
+        BookingMessage(booking_id=booking.id, chat_id=9001, message_id=10, kind="admin_card"),
+        BookingMessage(booking_id=booking.id, chat_id=9002, message_id=11, kind="admin_card"),
+        BookingMessage(booking_id=booking.id, chat_id=201, message_id=12, kind="master_card"),
+    ])
+    await db_session.commit()
+
+    bot = SimpleNamespace(edit_message_text=AsyncMock())
+    await sync_booking_messages(db_session, bot, booking.id)
+
+    calls = {c.kwargs["chat_id"]: c.kwargs for c in bot.edit_message_text.await_args_list}
+    assert set(calls) == {9001, 9002, 201}
+    assert "+79998887766" in calls[9001]["text"]
+    assert "закрыт" in calls[9002]["text"].lower()
+    assert "+79998887766" not in calls[9002]["text"]
+    assert "Секретный" not in calls[9002]["text"]
+    assert calls[9002]["reply_markup"] is None
+    assert "+79998887766" not in calls[201]["text"]
+    assert "Секретный" not in calls[201]["text"]
+    assert "Личный комментарий" not in calls[201]["text"]
+    assert calls[201]["reply_markup"] is None
+
+    revoked_rows = list(
+        (
+            await db_session.execute(
+                select(BookingMessage).where(BookingMessage.booking_id == booking.id, BookingMessage.chat_id == 9002)
+            )
+        ).scalars().all()
+    )
+    assert revoked_rows == []
+
+
+@pytest.mark.asyncio
+async def test_sync_booking_messages_does_not_hold_sqlite_write_lock_during_edit(tmp_path, monkeypatch):
+    import asyncio
+
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from core.config import settings
+    from core.models import Base, Service, User
+    from notifiers.telegram_transport import sync_booking_messages
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    db_file = tmp_path / "sync_wal_lock.db"
+    eng = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+
+    @event.listens_for(eng.sync_engine, "connect")
+    def _wal_pragmas(dbapi_conn, _):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA busy_timeout=50")
+        cur.close()
+
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sm = async_sessionmaker(eng, class_=AsyncSession, expire_on_commit=False)
+
+    try:
+        async with sm() as s_seed:
+            u = User(telegram_id=999000101, full_name="Клиент", phone="+79990001111")
+            m = Master(full_name="Мастер", is_active=True, telegram_id=301)
+            srv = Service(name="Услуга", duration_minutes=60, price=1500, is_active=True)
+            s_seed.add_all([u, m, srv])
+            await s_seed.flush()
+            b = Booking(
+                client_user_id=u.id,
+                master_id=m.id,
+                service_id=srv.id,
+                booking_date=get_salon_now().date() + timedelta(days=4),
+                start_time=time(11, 0),
+                end_time=time(12, 0),
+                price=1500,
+                status="confirmed",
+                client_name="Клиент",
+                client_phone="+79990001111",
+            )
+            s_seed.add(b)
+            await s_seed.flush()
+            b_id = int(b.id)
+            s_seed.add_all([
+                BookingMessage(booking_id=b_id, chat_id=9001, message_id=101, kind="admin_card"),
+                BookingMessage(booking_id=b_id, chat_id=301, message_id=102, kind="master_card"),
+            ])
+            await s_seed.commit()
+
+        concurrent_ok = False
+
+        async def slow_or_missing_edit(**kwargs):
+            nonlocal concurrent_ok
+            if kwargs["message_id"] == 101:
+                raise RuntimeError("Bad Request: message to edit not found")
+            # During slow second edit, another writer session must NOT hit database is locked
+            async with sm() as s_other:
+                other_b = await s_other.get(Booking, b_id)
+                assert other_b is not None
+                other_b.comment = "Concurrent update OK"
+                await s_other.commit()
+                concurrent_ok = True
+
+        bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=slow_or_missing_edit))
+        async with sm() as s_sync:
+            errs = await sync_booking_messages(s_sync, bot, b_id)
+            assert errs == []
+        assert concurrent_ok is True
+
+        async with sm() as s_check:
+            remaining = list((await s_check.execute(select(BookingMessage).where(BookingMessage.booking_id == b_id))).scalars().all())
+            assert [m.message_id for m in remaining] == [102]
+    finally:
+        await asyncio.sleep(0)
+        await eng.dispose()

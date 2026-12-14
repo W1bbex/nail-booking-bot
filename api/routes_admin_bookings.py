@@ -181,6 +181,8 @@ async def api_admin_manual_booking(
             outbox_event_type="manual_booking_created",
             auto_confirm=True,
             actor_admin_id=admin_user.telegram_id,
+            expected_price=payload.expected_price,
+            expected_duration_minutes=payload.expected_duration_minutes,
         )
         booking = result.booking
         outbox_id = result.outbox_id
@@ -188,15 +190,25 @@ async def api_admin_manual_booking(
         booking_result_status = booking.status
 
         if bot:
-            full_booking = await get_booking_with_relations(db, booking.id)
-            if full_booking:
-                await notify_manual_booking_created(
-                    db,
-                    bot,
-                    full_booking,
-                    actor_admin_id=admin_user.telegram_id,
-                    outbox_id=outbox_id,
+            try:
+                full_booking = await get_booking_with_relations(db, booking_result_id, refresh=True)
+                if full_booking:
+                    await notify_manual_booking_created(
+                        db,
+                        bot,
+                        full_booking,
+                        actor_admin_id=admin_user.telegram_id,
+                        outbox_id=outbox_id,
+                    )
+            except Exception as notify_err:
+                logger.warning(
+                    f"Post-commit manual booking notification error for booking #{booking_result_id}: {notify_err}"
                 )
+                if db.in_transaction():
+                    try:
+                        await db.rollback()
+                    except Exception:
+                        pass
 
         return {
             "success": True,

@@ -10,14 +10,11 @@ def master_claim_summary(booking: Booking) -> str:
     """Format compact booking summary used in master claim broadcast cards."""
     srv_name = escape(clip_text(booking.service.name if booking.service else "Услуга", 80))
     dur = get_booking_duration_minutes(booking)
-    comment = escape(clip_text(booking.comment, 400)) if booking.comment else "Без комментария"
     return (
         f" ├ Дата: {format_date(booking.booking_date)}\n"
         f" ├ Время: {format_time(booking.start_time)} — {format_time(booking.end_time)} ({dur} мин)\n"
         f" ├ Услуга: {srv_name}\n"
-        f" ├ Стоимость: {format_money(get_booking_price(booking))}\n"
-        f" ├ Клиент: {escape(clip_text(booking.client_name, 100))}\n"
-        f" └ Пожелания: {comment}"
+        f" └ Стоимость: {format_money(get_booking_price(booking))}"
     )
 
 
@@ -105,6 +102,14 @@ def render_master_card_text(booking: Booking, *, is_assigned: bool, is_actionabl
     title = booking_status_header(booking)
     if not is_assigned and is_actionable:
         title = f"<b>Заявка #{booking.id} переназначена другому мастеру</b>"
+    if not is_assigned:
+        srv_name = escape(clip_text(booking.service.name if booking.service else "Услуга", 80))
+        return (
+            f"{title}\n\n"
+            f" ├ Дата: {format_date(booking.booking_date)}\n"
+            f" ├ Время: {format_time(booking.start_time)} — {format_time(booking.end_time)}\n"
+            f" └ Услуга: {srv_name}"
+        )
     return f"{title}\n\n{admin_booking_card(booking)}"
 
 
