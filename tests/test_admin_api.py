@@ -372,3 +372,90 @@ async def test_unblock_interval_rejects_mismatched_expected_token_on_same_date(
     )
     assert right_token_res.status_code == 200
     assert await db_session.get(BlockedInterval, reused_id) is None
+
+
+@pytest.mark.asyncio
+async def test_admin_salon_update_rejects_stale_expected_version_and_preserves_hours(
+    client: AsyncClient, tmp_path, monkeypatch
+):
+    import core.config as core_config
+
+    temp_cfg = tmp_path / "config.json"
+    orig_cfg = core_config.CONFIG_PATH
+    orig_salon = dict(core_config.settings.salon)
+    orig_booking = dict(core_config.settings.booking)
+    monkeypatch.setattr(core_config, "CONFIG_PATH", temp_cfg)
+
+    try:
+        res_get = await client.get("/api/admin/salon", headers={"X-Dev-User-Id": "5568814893"})
+        assert res_get.status_code == 200
+        ver1 = res_get.json()["version"]
+        assert ver1
+
+        # First edit updates working hours (and gets new version)
+        res_put1 = await client.put(
+            "/api/admin/salon",
+            json={"work_start_hour": 12, "work_end_hour": 16, "expected_version": ver1},
+            headers={"X-Dev-User-Id": "5568814893"},
+        )
+        assert res_put1.status_code == 200
+        ver2 = res_put1.json()["version"]
+        assert ver2 != ver1
+
+        # Stale editor tries updating phone with ver1 -> 409 conflict
+        res_stale = await client.put(
+            "/api/admin/salon",
+            json={"phone": "+79991112233", "expected_version": ver1},
+            headers={"X-Dev-User-Id": "5568814893"},
+        )
+        assert res_stale.status_code == 409
+
+        # Fresh editor updates only phone with ver2 -> keeps 12..16 hours
+        res_put2 = await client.put(
+            "/api/admin/salon",
+            json={"phone": "+79991112233", "expected_version": ver2},
+            headers={"X-Dev-User-Id": "5568814893"},
+        )
+        assert res_put2.status_code == 200
+        assert res_put2.json()["booking_rules"]["work_start_hour"] == 12
+        assert res_put2.json()["booking_rules"]["work_end_hour"] == 16
+    finally:
+        core_config.settings.salon = orig_salon
+        core_config.settings.booking = orig_booking
+        monkeypatch.setattr(core_config, "CONFIG_PATH", orig_cfg)
+
+
+@pytest.mark.asyncio
+async def test_admin_toggle_service_and_master_support_idempotent_target_state(client: AsyncClient):
+    res_srv_1 = await client.post(
+        "/api/admin/services/1/toggle",
+        json={"is_active": False},
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res_srv_1.status_code == 200
+    assert res_srv_1.json()["is_active"] is False
+
+    # Repeating the same target state stays False (idempotent)
+    res_srv_2 = await client.post(
+        "/api/admin/services/1/toggle",
+        json={"is_active": False},
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res_srv_2.status_code == 200
+    assert res_srv_2.json()["is_active"] is False
+
+    res_m_1 = await client.post(
+        "/api/admin/masters/1/toggle",
+        json={"is_active": False},
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res_m_1.status_code == 200
+    assert res_m_1.json()["is_active"] is False
+
+    res_m_2 = await client.post(
+        "/api/admin/masters/1/toggle",
+        json={"is_active": False},
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res_m_2.status_code == 200
+    assert res_m_2.json()["is_active"] is False

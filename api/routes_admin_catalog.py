@@ -1,6 +1,6 @@
-from typing import List
+from typing import List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Body, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.admin_common import handle_admin_service_error
@@ -18,6 +18,7 @@ from api.schemas import (
     MasterUpdateRequest,
     ServiceCreateRequest,
     ServiceUpdateRequest,
+    ToggleActiveRequest,
     UpdatePriceRequest,
 )
 from core.catalog_service import (
@@ -63,11 +64,17 @@ async def list_admin_services(
 @router.post("/services/{service_id}/toggle", response_model=AdminServiceToggleResponse)
 async def api_admin_toggle_service(
     service_id: int,
+    payload: Optional[ToggleActiveRequest] = Body(default=None),
     admin_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     try:
-        service = await toggle_service_active(db, service_id, admin_user.telegram_id)
+        service = await toggle_service_active(
+            db,
+            service_id,
+            admin_user.telegram_id,
+            target_active=payload.is_active if payload else None,
+        )
         return {
             "success": True,
             "id": service.id,
@@ -263,11 +270,17 @@ async def api_admin_update_master(
 @router.post("/masters/{master_id}/toggle", response_model=AdminMasterToggleResponse)
 async def api_admin_toggle_master(
     master_id: int,
+    payload: Optional[ToggleActiveRequest] = Body(default=None),
     admin_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     try:
-        master = await toggle_master_active(db, master_id, admin_user.telegram_id)
+        master = await toggle_master_active(
+            db,
+            master_id,
+            admin_user.telegram_id,
+            target_active=payload.is_active if payload else None,
+        )
         return {
             "success": True,
             "id": master.id,

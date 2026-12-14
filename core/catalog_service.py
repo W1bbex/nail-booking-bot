@@ -153,6 +153,8 @@ async def toggle_master_active(
     session: AsyncSession,
     master_id: int,
     admin_telegram_id: Optional[int] = None,
+    *,
+    target_active: Optional[bool] = None,
 ) -> Master:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
@@ -163,10 +165,11 @@ async def toggle_master_active(
         if not master:
             raise EntityNotFoundError("Мастер не найден")
 
-        if master.is_active:
+        next_active = bool(target_active) if target_active is not None else not master.is_active
+        if not next_active and master.is_active:
             await _ensure_master_can_be_deactivated(session, master)
 
-        master.is_active = not master.is_active
+        master.is_active = next_active
         await session.commit()
         await session.refresh(master)
         logger.info(f"Master #{master.id} '{master.full_name}' active set to {master.is_active}")
@@ -278,42 +281,43 @@ async def update_service(
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
 
-    res = await session.execute(select(Service).where(Service.id == service_id, Service.archived_at.is_(None)))
-    service = res.scalar_one_or_none()
-    if not service:
-        raise EntityNotFoundError("Услуга не найдена")
+    async with booking_lock:
+        res = await session.execute(select(Service).where(Service.id == service_id, Service.archived_at.is_(None)))
+        service = res.scalar_one_or_none()
+        if not service:
+            raise EntityNotFoundError("Услуга не найдена")
 
-    if category is not None:
-        clean_cat = category.strip()
-        if not clean_cat:
-            raise ValueError("Категория не может быть пустой")
-        service.category = clean_cat
-    if name is not None:
-        clean_name = name.strip()
-        if not clean_name:
-            raise ValueError("Название услуги не может быть пустым")
-        service.name = clean_name
-    if clear_description:
-        service.description = None
-    elif description is not None:
-        clean_desc = description.strip()
-        service.description = clean_desc if clean_desc else None
-    if duration_minutes is not None:
-        if duration_minutes <= 0:
-            raise ValueError("Длительность услуги должна быть больше 0")
-        service.duration_minutes = int(duration_minutes)
-    if price is not None:
-        money_price = to_money(price)
-        if money_price < 0:
-            raise ValueError("Цена услуги не может быть отрицательной")
-        service.price = money_price
-    if is_active is not None:
-        service.is_active = bool(is_active)
+        if category is not None:
+            clean_cat = category.strip()
+            if not clean_cat:
+                raise ValueError("Категория не может быть пустой")
+            service.category = clean_cat
+        if name is not None:
+            clean_name = name.strip()
+            if not clean_name:
+                raise ValueError("Название услуги не может быть пустым")
+            service.name = clean_name
+        if clear_description:
+            service.description = None
+        elif description is not None:
+            clean_desc = description.strip()
+            service.description = clean_desc if clean_desc else None
+        if duration_minutes is not None:
+            if duration_minutes <= 0:
+                raise ValueError("Длительность услуги должна быть больше 0")
+            service.duration_minutes = int(duration_minutes)
+        if price is not None:
+            money_price = to_money(price)
+            if money_price < 0:
+                raise ValueError("Цена услуги не может быть отрицательной")
+            service.price = money_price
+        if is_active is not None:
+            service.is_active = bool(is_active)
 
-    await session.commit()
-    await session.refresh(service)
-    logger.info(f"Service #{service.id} '{service.name}' updated")
-    return service
+        await session.commit()
+        await session.refresh(service)
+        logger.info(f"Service #{service.id} '{service.name}' updated")
+        return service
 
 
 async def delete_service(
@@ -362,18 +366,19 @@ async def update_service_price(
     if money_price <= 0:
         raise ValueError("Цена услуги должна быть больше нуля")
 
-    res = await session.execute(
-        select(Service).where(Service.id == service_id, Service.archived_at.is_(None))
-    )
-    service = res.scalar_one_or_none()
-    if not service:
-        raise EntityNotFoundError("Услуга не найдена")
+    async with booking_lock:
+        res = await session.execute(
+            select(Service).where(Service.id == service_id, Service.archived_at.is_(None))
+        )
+        service = res.scalar_one_or_none()
+        if not service:
+            raise EntityNotFoundError("Услуга не найдена")
 
-    service.price = money_price
-    await session.commit()
-    await session.refresh(service)
-    logger.info(f"Service #{service.id} '{service.name}' price updated to {service.price} by admin {admin_telegram_id}")
-    return service
+        service.price = money_price
+        await session.commit()
+        await session.refresh(service)
+        logger.info(f"Service #{service.id} '{service.name}' price updated to {service.price} by admin {admin_telegram_id}")
+        return service
 
 
 async def toggle_service_active(
@@ -386,21 +391,22 @@ async def toggle_service_active(
     if not settings.is_admin(admin_telegram_id):
         raise PermissionError("Действие разрешено только администраторам")
 
-    res = await session.execute(
-        select(Service).where(Service.id == service_id, Service.archived_at.is_(None))
-    )
-    service = res.scalar_one_or_none()
-    if not service:
-        raise EntityNotFoundError("Услуга не найдена")
+    async with booking_lock:
+        res = await session.execute(
+            select(Service).where(Service.id == service_id, Service.archived_at.is_(None))
+        )
+        service = res.scalar_one_or_none()
+        if not service:
+            raise EntityNotFoundError("Услуга не найдена")
 
-    if target_active is not None:
-        service.is_active = bool(target_active)
-    else:
-        service.is_active = not service.is_active
-    await session.commit()
-    await session.refresh(service)
-    logger.info(f"Service #{service.id} '{service.name}' active state set to {service.is_active}")
-    return service
+        if target_active is not None:
+            service.is_active = bool(target_active)
+        else:
+            service.is_active = not service.is_active
+        await session.commit()
+        await session.refresh(service)
+        logger.info(f"Service #{service.id} '{service.name}' active state set to {service.is_active}")
+        return service
 
 
 async def bind_master_by_telegram(

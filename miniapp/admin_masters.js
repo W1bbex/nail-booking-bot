@@ -75,17 +75,12 @@
         }
       };
 
-      if (tg?.showConfirm) {
-        tg.showConfirm(msg, (ok) => {
-          if (ok) doDelete();
-        });
-      } else if (confirm(msg)) {
-        doDelete();
-      }
+      this.confirmAction(msg, doDelete);
     },
 
     openMasterModal(masterObj = null) {
       tg?.HapticFeedback?.impactOccurred("light");
+      this._masterModalSeq = (this._masterModalSeq || 0) + 1;
       const modal = document.getElementById("adminMasterModal");
       const titleEl = document.getElementById("adminMasterModalTitle");
       const idInput = document.getElementById("editMasterId");
@@ -93,8 +88,10 @@
       const specInput = document.getElementById("masterSpecInput");
       const expInput = document.getElementById("masterExpInput");
       const tgInput = document.getElementById("masterTelegramInput");
+      const btn = document.getElementById("masterSaveBtn");
 
       if (!modal) return;
+      if (btn) btn.disabled = false;
 
       if (masterObj) {
         if (titleEl) titleEl.textContent = "Редактировать мастера";
@@ -121,11 +118,15 @@
     },
 
     toggleMasterModal(show) {
+      if (!show) {
+        this._masterModalSeq = (this._masterModalSeq || 0) + 1;
+      }
       const modal = document.getElementById("adminMasterModal");
       modal?.classList.toggle("hidden", !show);
     },
 
     async submitMasterForm() {
+      const modalSeq = this._masterModalSeq || 0;
       const editId = document.getElementById("editMasterId")?.value;
       const fullName = document.getElementById("masterFullNameInput")?.value?.trim();
       const specialization = document.getElementById("masterSpecInput")?.value?.trim();
@@ -167,13 +168,17 @@
         }
 
         tg?.HapticFeedback?.notificationOccurred("success");
-        this.toggleMasterModal(false);
+        if ((this._masterModalSeq || 0) === modalSeq) {
+          this.toggleMasterModal(false);
+        }
         await this.loadAdminMasters();
         await this.refreshMastersCatalog();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
       } finally {
-        if (btn) btn.disabled = false;
+        if (btn && (this._masterModalSeq || 0) === modalSeq) {
+          btn.disabled = false;
+        }
       }
     },
 
@@ -181,13 +186,21 @@
       if (btnEl?.disabled) return;
       tg?.HapticFeedback?.impactOccurred("medium");
       if (btnEl) btnEl.disabled = true;
+      const existing = (this.state.admin.mastersRaw || []).find((m) => m.id === masterId);
+      const requestOpts = existing
+        ? { method: "POST", body: JSON.stringify({ is_active: !existing.is_active }) }
+        : { method: "POST" };
       try {
-        const res = await this.apiRequest(`/api/admin/masters/${masterId}/toggle`, { method: "POST" });
+        const res = await this.apiRequest(`/api/admin/masters/${masterId}/toggle`, requestOpts);
         this.showToast(`Мастер ${res.is_active ? "активирован" : "отключен"}`);
         await this.loadAdminMasters();
         await this.refreshMastersCatalog();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
+        if (!err?.status || err.status >= 500 || err.status === 409) {
+          await this.loadAdminMasters().catch(() => {});
+          await this.refreshMastersCatalog().catch(() => {});
+        }
       } finally {
         if (btnEl) btnEl.disabled = false;
       }

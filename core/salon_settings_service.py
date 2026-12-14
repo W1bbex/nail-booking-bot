@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,25 @@ _WORKING_HOURS_RANGE_RE = re.compile(
     r"(?<!\d)(\d{1,2}):00\s*(?:до|[-–—])\s*(\d{1,2}):00(?!\d)",
     re.IGNORECASE,
 )
+
+
+class SalonSettingsConflictError(ValueError):
+    """Raised when salon settings were modified concurrently before a save."""
+
+
+def compute_salon_settings_version(
+    salon_data: Dict[str, Any],
+    booking_rules: Dict[str, Any],
+) -> str:
+    """Compute a stable version token for the current salon and booking settings."""
+    canonical = json.dumps(
+        {"salon": dict(salon_data), "booking_rules": dict(booking_rules)},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def _extract_target_booking_hours(
@@ -52,11 +72,20 @@ def update_salon_settings(
 ) -> Dict[str, Any]:
     """Validate, atomically persist, and apply studio settings to runtime config."""
     payload = dict(salon_data)
+    expected_version = payload.pop("expected_version", None)
     if "timezone" in payload:
         get_salon_timezone(payload["timezone"])
 
     target_path = config_path or core_config.CONFIG_PATH
+    if config_path is None and core_config.is_local_preview_enabled() and target_path.name != "preview_config.json":
+        target_path = core_config.DATA_DIR / "preview_config.json"
     with _settings_lock:
+        if expected_version is not None:
+            current_version = compute_salon_settings_version(settings.salon, settings.booking)
+            if str(expected_version).strip() != current_version:
+                raise SalonSettingsConflictError(
+                    "Настройки студии уже были изменены. Обновите форму и повторите сохранение."
+                )
         target_hours = _extract_target_booking_hours(payload, settings.booking)
         new_salon = dict(settings.salon)
         new_salon.update(payload)

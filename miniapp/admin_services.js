@@ -54,13 +54,21 @@
       if (btnEl?.disabled) return;
       tg?.HapticFeedback?.impactOccurred("medium");
       if (btnEl) btnEl.disabled = true;
+      const existing = (this.state.admin.servicesRaw || []).find((s) => s.id === serviceId);
+      const requestOpts = existing
+        ? { method: "POST", body: JSON.stringify({ is_active: !existing.is_active }) }
+        : { method: "POST" };
       try {
-        const res = await this.apiRequest(`/api/admin/services/${serviceId}/toggle`, { method: "POST" });
+        const res = await this.apiRequest(`/api/admin/services/${serviceId}/toggle`, requestOpts);
         this.showToast(`Услуга ${res.is_active ? "активирована" : "скрыта из каталога"}`);
         await this.loadAdminServices();
         await this.refreshServicesCatalog();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
+        if (!err?.status || err.status >= 500 || err.status === 409) {
+          await this.loadAdminServices().catch(() => {});
+          await this.refreshServicesCatalog().catch(() => {});
+        }
       } finally {
         if (btnEl) btnEl.disabled = false;
       }
@@ -87,17 +95,12 @@
         }
       };
 
-      if (tg?.showConfirm) {
-        tg.showConfirm(msg, (ok) => {
-          if (ok) doDelete();
-        });
-      } else if (confirm(msg)) {
-        doDelete();
-      }
+      this.confirmAction(msg, doDelete);
     },
 
     openServiceModal(serviceObj = null) {
       tg?.HapticFeedback?.impactOccurred("light");
+      this._serviceModalSeq = (this._serviceModalSeq || 0) + 1;
       const modal = document.getElementById("adminServiceModal");
       const titleEl = document.getElementById("adminServiceModalTitle");
       const idInput = document.getElementById("editServiceId");
@@ -106,8 +109,10 @@
       const descInput = document.getElementById("serviceDescInput");
       const durInput = document.getElementById("serviceDurationInput");
       const priceInput = document.getElementById("servicePriceInput");
+      const btn = document.getElementById("serviceSaveBtn");
 
       if (!modal) return;
+      if (btn) btn.disabled = false;
 
       if (serviceObj) {
         if (titleEl) titleEl.textContent = "Редактировать услугу";
@@ -136,11 +141,15 @@
     },
 
     toggleServiceModal(show) {
+      if (!show) {
+        this._serviceModalSeq = (this._serviceModalSeq || 0) + 1;
+      }
       const modal = document.getElementById("adminServiceModal");
       modal?.classList.toggle("hidden", !show);
     },
 
     async submitServiceForm() {
+      const modalSeq = this._serviceModalSeq || 0;
       const editId = document.getElementById("editServiceId")?.value;
       const category = document.getElementById("serviceCatInput")?.value?.trim();
       const name = document.getElementById("serviceNameInput")?.value?.trim();
@@ -153,7 +162,7 @@
         this.showToast("Укажите категорию и название услуги");
         return;
       }
-      if (price < 0) {
+      if (!Number.isFinite(price) || price < 0) {
         this.showToast("Цена не может быть отрицательной");
         return;
       }
@@ -190,13 +199,17 @@
         }
 
         tg?.HapticFeedback?.notificationOccurred("success");
-        this.toggleServiceModal(false);
+        if ((this._serviceModalSeq || 0) === modalSeq) {
+          this.toggleServiceModal(false);
+        }
         await this.loadAdminServices();
         await this.refreshServicesCatalog();
       } catch (err) {
         this.showToast("Ошибка: " + err.message);
       } finally {
-        if (btn) btn.disabled = false;
+        if (btn && (this._serviceModalSeq || 0) === modalSeq) {
+          btn.disabled = false;
+        }
       }
     },
   };
