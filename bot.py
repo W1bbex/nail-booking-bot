@@ -1,10 +1,10 @@
 import asyncio
 import signal
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, Optional, Sequence, Tuple
 
 import uvicorn
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, Router
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 
 from api.app import app, db_ready_event
@@ -63,11 +63,12 @@ async def booking_watchdog_loop(bot: Bot | None, stop_event: asyncio.Event) -> N
     from core.database import get_session
     from notifiers.outbox_worker import process_notification_outbox
     while not stop_event.is_set():
+        active_bot = bot if bot is not None else getattr(app.state, "bot", None)
         try:
             async with get_session() as session:
-                await process_expired_bookings(session, bot)
-                if bot:
-                    await process_notification_outbox(session, bot)
+                await process_expired_bookings(session, active_bot)
+                if active_bot:
+                    await process_notification_outbox(session, active_bot)
         except Exception as e:
             logger.error(f"Error in booking watchdog loop: {e}", exc_info=True)
         try:
@@ -96,22 +97,153 @@ def _register_shutdown_signals(
 def attach_telegram_readiness_hooks(
     dp: Dispatcher,
     target_app: Any,
+    *,
+    failure_threshold: int = 3,
 ) -> Callable[[asyncio.Task[Any]], None]:
-    """Bind Dispatcher startup/shutdown lifecycle and task completion to app.state.telegram_ready."""
+    """Bind Dispatcher lifecycle and GetUpdates transport health to app.state.telegram_ready."""
+    state: dict[str, Any] = {
+        "failures": 0,
+        "shutting_down": False,
+        "wrapped_sessions": [],
+    }
+    threshold = max(1, int(failure_threshold))
 
-    async def _on_startup(*_args: Any, **_kwargs: Any) -> None:
+    def _wrap_bot_session(bot_obj: Any) -> None:
+        session = getattr(bot_obj, "session", None)
+        if session is None:
+            return
+        orig_make_request = getattr(session, "make_request", None)
+        if not callable(orig_make_request) or getattr(session, "_nail_readiness_wrapped", False):
+            return
+
+        async def _tracked_make_request(req_bot: Any, method: Any, timeout: Optional[int] = None) -> Any:
+            is_get_updates = getattr(method, "__api_method__", None) == "getUpdates"
+            try:
+                result = await orig_make_request(req_bot, method, timeout=timeout)
+            except Exception:
+                if is_get_updates:
+                    state["failures"] += 1
+                    if state["failures"] >= threshold and not state["shutting_down"]:
+                        target_app.state.telegram_ready = False
+                        logger.warning(
+                            f"Telegram polling connection failed {state['failures']} times in a row; marking readiness False."
+                        )
+                raise
+            if is_get_updates:
+                was_degraded = state["failures"] >= threshold or not getattr(target_app.state, "telegram_ready", False)
+                state["failures"] = 0
+                if not state["shutting_down"]:
+                    target_app.state.telegram_ready = True
+                    if was_degraded:
+                        logger.info("Telegram polling connection restored; readiness True.")
+            return result
+
+        session.make_request = _tracked_make_request
+        session._nail_readiness_wrapped = True
+        state["wrapped_sessions"].append((session, orig_make_request))
+
+    async def _on_startup(*_args: Any, **kwargs: Any) -> None:
+        state["failures"] = 0
+        state["shutting_down"] = False
+        bots_arg = kwargs.get("bots")
+        if bots_arg:
+            for item in bots_arg:
+                _wrap_bot_session(item)
+        elif kwargs.get("bot") is not None:
+            _wrap_bot_session(kwargs["bot"])
         target_app.state.telegram_ready = True
         logger.info("Telegram Bot polling confirmed ready.")
 
     async def _on_shutdown(*_args: Any, **_kwargs: Any) -> None:
+        state["shutting_down"] = True
         target_app.state.telegram_ready = False
+        for session, orig_make_request in state["wrapped_sessions"]:
+            try:
+                session.make_request = orig_make_request
+                if hasattr(session, "_nail_readiness_wrapped"):
+                    delattr(session, "_nail_readiness_wrapped")
+            except Exception:
+                pass
+        state["wrapped_sessions"].clear()
 
     def _on_polling_done(_task: asyncio.Task[Any]) -> None:
+        state["shutting_down"] = True
         target_app.state.telegram_ready = False
 
     dp.startup.register(_on_startup)
     dp.shutdown.register(_on_shutdown)
     return _on_polling_done
+
+
+async def start_telegram_polling_with_retry(
+    target_app: Any,
+    bot_token: str,
+    *,
+    stop_event: Optional[asyncio.Event] = None,
+    max_attempts: int = 4,
+    base_retry_delay: float = 2.0,
+    bot_factory: Callable[[str], Bot] = Bot,
+    dispatcher_factory: Callable[[], Dispatcher] = Dispatcher,
+    commands_setup: Optional[Callable[[Bot], Any]] = None,
+    routers: Optional[Sequence[Router]] = None,
+) -> Tuple[Optional[Bot], Optional[Dispatcher], Optional[asyncio.Task[Any]]]:
+    """Connect to Telegram with bounded exponential backoff, or raise if unreachable."""
+    attempts = max(1, int(max_attempts))
+    setup_cmds = commands_setup or setup_bot_commands
+    attach_routers = (client_router, admin_router) if routers is None else routers
+    last_err: Optional[Exception] = None
+
+    for attempt in range(1, attempts + 1):
+        if stop_event is not None and stop_event.is_set():
+            return None, None, None
+        candidate_bot: Optional[Bot] = None
+        try:
+            candidate_bot = bot_factory(bot_token)
+            await candidate_bot.get_me()
+            target_app.state.bot = candidate_bot
+            dp = dispatcher_factory()
+            for router in attach_routers:
+                dp.include_router(router)
+            on_polling_done = attach_telegram_readiness_hooks(dp, target_app)
+
+            await setup_cmds(candidate_bot)
+            logger.info("Starting Telegram Bot long-polling...")
+            bot_task = asyncio.create_task(
+                dp.start_polling(
+                    candidate_bot,
+                    allowed_updates=["message", "callback_query"],
+                    handle_signals=False,
+                    close_bot_session=False,
+                )
+            )
+            bot_task.add_done_callback(on_polling_done)
+            return candidate_bot, dp, bot_task
+        except Exception as bot_err:
+            last_err = bot_err
+            if candidate_bot is not None:
+                try:
+                    await candidate_bot.session.close()
+                except Exception:
+                    pass
+            target_app.state.bot = None
+            target_app.state.telegram_ready = False
+            logger.error(
+                f"Failed to start Telegram Bot polling (attempt {attempt}/{attempts}): {bot_err}"
+            )
+            if attempt < attempts:
+                delay = base_retry_delay * (2 ** (attempt - 1))
+                if stop_event is not None:
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                        return None, None, None
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(delay)
+
+    raise RuntimeError(
+        f"Failed to start Telegram Bot polling after {attempts} attempts: {last_err}"
+    )
 
 
 async def wait_for_db_ready(
@@ -170,10 +302,20 @@ async def main() -> None:
         lock.release()
         sys.exit(1)
 
-    # 4. Check Bot Token & Start Polling
+    # 4. Handle Shutdown Signals early so Telegram startup retries remain interruptible
+    stop_event = asyncio.Event()
+
+    def _signal_handler():
+        logger.info("Shutdown signal received. Finalizing gracefully...")
+        stop_event.set()
+
+    _register_shutdown_signals(asyncio.get_running_loop(), _signal_handler)
+
+    # 5. Check Bot Token & Start Polling
     bot_task = None
     bot = None
     dp = None
+    startup_failed = False
 
     is_dummy_token = settings.dev_mode or not is_configured_bot_token(settings.bot_token)
     app.state.bot = None
@@ -187,44 +329,16 @@ async def main() -> None:
         )
     else:
         try:
-            bot = Bot(token=settings.bot_token)
-            await bot.get_me()
-            app.state.bot = bot
-            dp = Dispatcher()
-            dp.include_router(client_router)
-            dp.include_router(admin_router)
-            on_polling_done = attach_telegram_readiness_hooks(dp, app)
-
-            await setup_bot_commands(bot)
-            logger.info("Starting Telegram Bot long-polling...")
-            bot_task = asyncio.create_task(
-                dp.start_polling(
-                    bot,
-                    allowed_updates=["message", "callback_query"],
-                    handle_signals=False,
-                    close_bot_session=False,
-                )
+            bot, dp, bot_task = await start_telegram_polling_with_retry(
+                app,
+                settings.bot_token,
+                stop_event=stop_event,
             )
-            bot_task.add_done_callback(on_polling_done)
         except Exception as bot_err:
-            if bot is not None:
-                try:
-                    await bot.session.close()
-                except Exception:
-                    pass
-                bot = None
+            logger.critical(f"Telegram startup aborted without polling: {bot_err}")
             app.state.bot = None
             app.state.telegram_ready = False
-            logger.error(f"Failed to start Telegram Bot polling: {bot_err}")
-
-    # 5. Handle Shutdown Signals
-    stop_event = asyncio.Event()
-
-    def _signal_handler():
-        logger.info("Shutdown signal received. Finalizing gracefully...")
-        stop_event.set()
-
-    _register_shutdown_signals(asyncio.get_running_loop(), _signal_handler)
+            startup_failed = True
 
     stop_task = asyncio.create_task(stop_event.wait())
     watchdog_task = asyncio.create_task(booking_watchdog_loop(bot, stop_event))
@@ -234,17 +348,18 @@ async def main() -> None:
         core_tasks.append(bot_task)
     all_tasks = core_tasks + [watchdog_task] + ([backup_task] if backup_task else [])
 
-    has_critical_error = False
+    has_critical_error = startup_failed
     try:
-        done, pending = await asyncio.wait(
-            core_tasks,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for t in done:
-            if not t.cancelled() and t.exception():
-                err = t.exception()
-                logger.critical(f"Critical task failure in core task: {err}", exc_info=err)
-                has_critical_error = True
+        if not startup_failed and not stop_event.is_set():
+            done, pending = await asyncio.wait(
+                core_tasks,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in done:
+                if not t.cancelled() and t.exception():
+                    err = t.exception()
+                    logger.critical(f"Critical task failure in core task: {err}", exc_info=err)
+                    has_critical_error = True
     except (asyncio.CancelledError, KeyboardInterrupt):
         pass
     finally:

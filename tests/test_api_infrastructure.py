@@ -137,3 +137,148 @@ async def test_attach_telegram_readiness_hooks_tracks_startup_shutdown_and_task_
     await t
     await asyncio.sleep(0)
     assert fake_app.state.telegram_ready is False
+
+
+@pytest.mark.asyncio
+async def test_attach_telegram_readiness_tracks_polling_connection_errors_and_recovery():
+    import asyncio
+    from types import SimpleNamespace
+
+    from aiogram import Bot, Dispatcher
+    from aiogram.client.session.base import BaseSession
+    from aiogram.methods import GetMe, GetUpdates
+    from aiogram.types import Update
+    from aiogram.types import User as TgUser
+
+    from bot import attach_telegram_readiness_hooks
+
+    dp = Dispatcher()
+    fake_app = SimpleNamespace(state=SimpleNamespace(telegram_ready=False))
+    on_done = attach_telegram_readiness_hooks(dp, fake_app, failure_threshold=3)
+
+    call_count = 0
+    recovered_event = asyncio.Event()
+
+    class StubPollingSession(BaseSession):
+        async def close(self) -> None:
+            return None
+
+        async def make_request(self, bot, method, timeout=None):
+            nonlocal call_count
+            if isinstance(method, GetMe):
+                return TgUser(id=123456, is_bot=True, first_name="TestBot", username="test_bot")
+            if isinstance(method, GetUpdates):
+                call_count += 1
+                if call_count <= 3:
+                    raise ConnectionError(f"Simulated network drop #{call_count}")
+                recovered_event.set()
+                await asyncio.sleep(0.01)
+                return list[Update]()
+            raise AssertionError(f"Unexpected method: {method}")
+
+        async def stream_content(self, url, headers=None, timeout=0, chunk_size=65536, raise_for_status=True):
+            if False:
+                yield b""
+
+    bot = Bot(token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi", session=StubPollingSession())
+    polling_task = asyncio.create_task(
+        dp.start_polling(
+            bot,
+            allowed_updates=["message", "callback_query"],
+            handle_signals=False,
+            close_bot_session=True,
+            backoff_config=__import__("aiogram.utils.backoff", fromlist=["BackoffConfig"]).BackoffConfig(
+                min_delay=0.01, max_delay=0.02, factor=1.1, jitter=0.0
+            ),
+        )
+    )
+    polling_task.add_done_callback(on_done)
+    try:
+        # Wait until 3rd error flips readiness False, then recovery flips it True
+        for _ in range(100):
+            if call_count >= 3 and fake_app.state.telegram_ready is False:
+                break
+            await asyncio.sleep(0.01)
+        assert fake_app.state.telegram_ready is False
+
+        await asyncio.wait_for(recovered_event.wait(), timeout=2.0)
+        await asyncio.sleep(0.02)
+        assert fake_app.state.telegram_ready is True
+    finally:
+        await dp.stop_polling()
+        await asyncio.wait_for(polling_task, timeout=2.0)
+    assert fake_app.state.telegram_ready is False
+
+
+@pytest.mark.asyncio
+async def test_start_telegram_polling_with_retry_recovers_and_raises_when_exhausted():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from aiogram import Dispatcher
+
+    from bot import start_telegram_polling_with_retry
+
+    # Case 1: Transient get_me failure recovers on 2nd attempt
+    attempts = 0
+
+    def _flaky_bot_factory(_token: str):
+        nonlocal attempts
+        attempts += 1
+        cur = attempts
+
+        async def _get_me():
+            if cur == 1:
+                raise ConnectionError("Temporary Telegram outage")
+            return SimpleNamespace(id=100, username="ok_bot")
+
+        return SimpleNamespace(
+            get_me=_get_me,
+            session=SimpleNamespace(close=AsyncMock()),
+        )
+
+    fake_app = SimpleNamespace(state=SimpleNamespace(bot=None, telegram_ready=False))
+    created_dps = []
+
+    def _dp_factory():
+        dp = Dispatcher()
+        dp.start_polling = AsyncMock(return_value=None)
+        created_dps.append(dp)
+        return dp
+
+    bot_obj, dp_obj, bot_task = await start_telegram_polling_with_retry(
+        fake_app,
+        "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
+        max_attempts=3,
+        base_retry_delay=0.01,
+        bot_factory=_flaky_bot_factory,
+        dispatcher_factory=_dp_factory,
+        commands_setup=AsyncMock(),
+        routers=(),
+    )
+    assert attempts == 2
+    assert bot_obj is not None and fake_app.state.bot is bot_obj
+    assert dp_obj is not None and bot_task is not None
+    await bot_task
+
+    # Case 2: All attempts fail -> raises RuntimeError for clean non-zero exit
+    def _failing_bot_factory(_token: str):
+        return SimpleNamespace(
+            get_me=AsyncMock(side_effect=ConnectionError("Persistent outage")),
+            session=SimpleNamespace(close=AsyncMock()),
+        )
+
+    fake_app2 = SimpleNamespace(state=SimpleNamespace(bot=None, telegram_ready=False))
+    with pytest.raises(RuntimeError, match="after 2 attempts"):
+        await start_telegram_polling_with_retry(
+            fake_app2,
+            "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
+            max_attempts=2,
+            base_retry_delay=0.01,
+            bot_factory=_failing_bot_factory,
+            dispatcher_factory=_dp_factory,
+            commands_setup=AsyncMock(),
+            routers=(),
+        )
+    assert fake_app2.state.bot is None
+    assert fake_app2.state.telegram_ready is False
