@@ -11,6 +11,7 @@ from core.booking_service import (
     BookingMutationResult,
     MasterActionResult,
     _add_outbox_event,
+    _current_salon_tz_name,
     _ensure_client_has_no_overlap,
     _ensure_master_interval_free,
     _ensure_service_offer_matches,
@@ -18,6 +19,7 @@ from core.booking_service import (
     _get_or_update_client_user,
     _is_active_slot_integrity_error,
     _is_client_overlap_integrity_error,
+    _is_deadline_expired,
     _next_confirmed_at,
     _parse_declined_master_ids,
     _resolve_booking_master,
@@ -34,6 +36,7 @@ from core.models import (
     Master,
     NotificationOutbox,
     Service,
+    build_booking_version_token,
     to_money,
 )
 from core.schedule_service import get_free_active_masters
@@ -163,6 +166,16 @@ async def claim_booking_by_master(
                 stale_card=True,
             )
 
+        if _is_deadline_expired(
+            booking.client_reassign_deadline, booking.deadline_tz, now_salon=get_salon_now()
+        ):
+            return MasterActionResult(
+                ok=False,
+                message="Время на выбор другого мастера истекло.",
+                booking=booking,
+                stale_card=True,
+            )
+
         if datetime.combine(booking.booking_date, booking.start_time) <= get_salon_now():
             return MasterActionResult(
                 ok=False,
@@ -208,6 +221,7 @@ async def claim_booking_by_master(
         booking.confirmed_at = confirmed_at
         booking.assignment_deadline = None
         booking.client_reassign_deadline = None
+        booking.deadline_tz = None
         outbox_entry: Optional[NotificationOutbox] = None
         if enqueue_outbox:
             outbox_entry = _add_outbox_event(
@@ -231,7 +245,7 @@ async def claim_booking_by_master(
                     message="У вас уже есть другая запись в это время",
                     booking=None,
                 )
-            logger.error(f"Неожиданная ошибка целостности базы данных при принятии записи #{booking_id}: {e}")
+            logger.error(f"Неожиданная ошибка целостности БД при принятии записи #{booking_id} ({type(e).__name__})")
             raise
         await session.refresh(booking)
         logger.info(f"Booking #{booking.id} claimed by master {master.full_name} (tg: {master_telegram_id})")
@@ -252,8 +266,15 @@ async def _decline_broadcast_master(
     enqueue_outbox: bool,
 ) -> MasterActionResult:
     cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
-    if master_id not in cur_declined:
-        cur_declined.append(master_id)
+    if master_id in cur_declined:
+        return MasterActionResult(
+            ok=True,
+            message="already_declined",
+            booking=booking,
+            outbox_id=None,
+            changed=False,
+        )
+    cur_declined.append(master_id)
     booking.declined_master_ids = ",".join(str(x) for x in cur_declined)
     outbox_entry = (
         _add_outbox_event(
@@ -302,6 +323,7 @@ async def _decline_assigned_any_master(
         booking.assignment_deadline = calculate_assignment_deadline(
             booking.booking_date, booking.start_time
         )
+        booking.deadline_tz = _current_salon_tz_name()
         booking.master_id = other_free[0].id
         booking.master = other_free[0]
         flow_status = "declined_any"
@@ -309,6 +331,7 @@ async def _decline_assigned_any_master(
     else:
         booking.status = "cancelled_by_admin"
         booking.assignment_deadline = None
+        booking.deadline_tz = None
         flow_status = "all_declined"
         logger.info(
             f"Master {master_name} declined booking #{booking.id} (any_master). "
@@ -356,6 +379,7 @@ async def _decline_specific_master(
     # Give client 10 minutes to choose another option or wait for auto-broadcast
     booking.status = "awaiting_client_choice"
     booking.client_reassign_deadline = get_salon_now() + timedelta(minutes=10)
+    booking.deadline_tz = _current_salon_tz_name()
     outbox_entry = (
         _add_outbox_event(
             session,
@@ -392,6 +416,7 @@ async def decline_booking_by_master(
     master_telegram_id: int,
     *,
     enqueue_outbox: bool = True,
+    expected_version: Optional[str] = None,
 ) -> MasterActionResult:
     async with booking_lock:
         master = (
@@ -418,6 +443,14 @@ async def decline_booking_by_master(
         ).scalar_one_or_none()
         if not booking:
             return MasterActionResult(ok=False, message="Запись не найдена", stale_card=True)
+
+        if expected_version is not None and build_booking_version_token(booking) != expected_version:
+            return MasterActionResult(
+                ok=False,
+                message="Параметры заказа изменились (например, визит был перенесён). Откройте актуальную карточку.",
+                booking=booking,
+                stale_card=True,
+            )
 
         block_reason = get_master_decline_block_reason(booking)
         if block_reason is not None:
@@ -497,6 +530,16 @@ async def client_accept_any_master(
                 booking=booking,
             )
 
+        if _is_deadline_expired(
+            booking.client_reassign_deadline, booking.deadline_tz, now_salon=get_salon_now()
+        ):
+            return MasterActionResult(
+                ok=False,
+                message="Время на выбор другого мастера истекло.",
+                booking=booking,
+                stale_card=True,
+            )
+
         if datetime.combine(booking.booking_date, booking.start_time) <= get_salon_now():
             return MasterActionResult(
                 ok=False,
@@ -527,6 +570,7 @@ async def client_accept_any_master(
         booking.status = "pending"
         booking.client_reassign_deadline = None
         booking.assignment_deadline = calculate_assignment_deadline(booking.booking_date, booking.start_time)
+        booking.deadline_tz = _current_salon_tz_name()
         booking.master_id = other_free[0].id
         booking.master = other_free[0]
 
@@ -618,6 +662,7 @@ async def admin_reassign_booking(
         booking.confirmed_at = confirmed_at
         booking.client_reassign_deadline = None
         booking.assignment_deadline = None
+        booking.deadline_tz = None
 
         outbox_entry: Optional[NotificationOutbox] = None
         try:
@@ -688,7 +733,9 @@ async def client_reassign_booking(
             raise ValueError("Запись больше не ожидает выбора другого мастера")
 
         now_salon = get_salon_now()
-        if booking.client_reassign_deadline is not None and booking.client_reassign_deadline <= now_salon:
+        if _is_deadline_expired(
+            booking.client_reassign_deadline, booking.deadline_tz, now_salon=now_salon
+        ):
             raise ValueError("Время на выбор другого мастера истекло")
 
         service = (
@@ -767,6 +814,7 @@ async def client_reassign_booking(
         booking.assignment_deadline = (
             calculate_assignment_deadline(booking_date, start_time) if is_any_master else None
         )
+        booking.deadline_tz = _current_salon_tz_name() if is_any_master else None
         booking.declined_master_ids = (
             ",".join(str(x) for x in declined_ids) if declined_ids else None
         ) if same_slot else None
@@ -804,7 +852,7 @@ async def client_reassign_booking(
                     "уже занято у выбранного мастера"
                 ) from e
             logger.error(
-                f"Неожиданная ошибка целостности базы данных при переоформлении записи #{booking_id}: {e}"
+                f"Неожиданная ошибка целостности БД при переоформлении записи #{booking_id} ({type(e).__name__})"
             )
             raise
         await session.refresh(booking)

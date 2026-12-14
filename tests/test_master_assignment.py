@@ -1320,3 +1320,136 @@ async def test_master_cannot_decline_started_confirmed_any_master_booking_while_
     reassigned = await admin_reassign_booking(db_session, booking.id, masters[1].id, admin_telegram_id=9001)
     assert reassigned.booking.status == "confirmed"
     assert reassigned.booking.master_id == masters[1].id
+
+
+@pytest.mark.asyncio
+async def test_repeat_broadcast_decline_is_idempotent_without_extra_outbox(db_session: AsyncSession):
+    from core.models import NotificationOutbox
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    created = await create_booking(
+        session=db_session,
+        client_telegram_id=999000777,
+        client_name="Алиса",
+        client_phone="+79990007788",
+        master_id=0,
+        service_id=1,
+        booking_date=get_salon_now().date() + timedelta(days=5),
+        start_time=time(13, 0),
+        outbox_event_type=None,
+    )
+    first_decline = await decline_booking_by_master(db_session, created.booking.id, 302)
+    assert first_decline.ok is True and first_decline.changed is True and first_decline.outbox_id is not None
+
+    second_decline = await decline_booking_by_master(db_session, created.booking.id, 302)
+    assert second_decline.ok is True and second_decline.changed is False and second_decline.outbox_id is None
+
+    outbox_rows = list(
+        (
+            await db_session.execute(
+                select(NotificationOutbox).where(
+                    NotificationOutbox.booking_id == created.booking.id,
+                    NotificationOutbox.event_type == "booking_declined",
+                )
+            )
+        ).scalars().all()
+    )
+    assert len(outbox_rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_expiration_reads_fresh_clock_after_acquiring_booking_lock(
+    db_session: AsyncSession, monkeypatch
+):
+    import asyncio
+
+    from core.booking_expiration_service import process_expired_bookings
+    from core.booking_lock import booking_lock
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    # Create any_master booking starting at 11:00 with already-expired deadline
+    created = await create_booking(
+        db_session,
+        999000701,
+        "Ирина",
+        "+79990007701",
+        0,
+        1,
+        target_date,
+        time(11, 0),
+        outbox_event_type=None,
+    )
+    b = created.booking
+    b.assignment_deadline = datetime.combine(target_date, time(10, 55))
+    await db_session.commit()
+
+    # Clock reads 10:59 before lock, but advances to 11:00:02 while waiting for booking_lock
+    cur_clock = datetime.combine(target_date, time(10, 59, 0))
+    monkeypatch.setattr("core.booking_expiration_service.get_salon_now", lambda: cur_clock)
+
+    await booking_lock.acquire()
+    watchdog_task = asyncio.create_task(process_expired_bookings(db_session, None))
+    await asyncio.sleep(0)
+    cur_clock = datetime.combine(target_date, time(11, 0, 2))
+    booking_lock.release()
+
+    processed = await watchdog_task
+    assert processed == 1
+    await db_session.refresh(b)
+    assert b.status == "cancelled_by_admin"
+
+
+@pytest.mark.asyncio
+async def test_client_accept_any_master_and_slots_api_enforce_reassign_deadline(
+    client, db_session: AsyncSession, monkeypatch
+):
+    from core.booking_assignment_service import client_accept_any_master, decline_booking_by_master
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    masters[1].telegram_id = 302
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=6)
+    created = await create_booking(
+        db_session,
+        999000101,
+        "Ксюша",
+        "+79990001199",
+        masters[0].id,
+        1,
+        target_date,
+        time(14, 0),
+        outbox_event_type=None,
+    )
+    b = created.booking
+    await decline_booking_by_master(db_session, b.id, 301, enqueue_outbox=False)
+
+    # Expire client_reassign_deadline (visit is still in future)
+    b.client_reassign_deadline = get_salon_now() - timedelta(seconds=1)
+    await db_session.commit()
+
+    res_any = await client_accept_any_master(db_session, b.id, 999000101, enqueue_outbox=False)
+    assert res_any.ok is False and res_any.stale_card is True
+    assert "истекло" in res_any.message.lower()
+
+    res_slots = await client.get(
+        "/api/slots",
+        params={
+            "master_id": masters[1].id,
+            "service_id": 1,
+            "date": target_date.isoformat(),
+            "reassign_booking_id": b.id,
+        },
+        headers={"X-Dev-User-Id": "999000101"},
+    )
+    assert res_slots.status_code == 400
+    assert "истекло" in res_slots.json()["detail"].lower()

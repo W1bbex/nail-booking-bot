@@ -151,3 +151,81 @@ def test_miniapp_date_helpers_follow_salon_timezone():
     assert payload["tomorrow"]["iso"] == "2026-11-22"
     assert payload["moscowToday"] == "2026-11-20"
 
+
+
+@pytest.mark.asyncio
+async def test_timezone_change_preserves_open_deadlines_and_rebases_via_api(client, db_session, tmp_path, monkeypatch):
+    from sqlalchemy import select
+
+    from core.booking_assignment_service import decline_booking_by_master
+    from core.booking_expiration_service import process_expired_bookings
+    from core.models import Master
+
+    cfg_path = tmp_path / "tz_rebase_config.json"
+    cfg_path.write_text(json.dumps({"salon": {"timezone": "Europe/Moscow"}}), encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(
+        settings,
+        "salon",
+        {**settings.salon, "timezone": "Europe/Moscow", "timeout_future_minutes": 30, "auto_assign_on_timeout": False},
+    )
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    # T = 2026-11-20 12:00 UTC (15:00 MSK)
+    t0_utc = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(sys.modules[__name__], "FIXED_UTC", t0_utc)
+    monkeypatch.setattr(config, "datetime", FrozenDateTime)
+
+    b_any = (
+        await create_booking(
+            db_session,
+            999000101,
+            "МСК Заявка",
+            "+79990001111",
+            0,
+            1,
+            date(2026, 11, 25),
+            time(12, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    assert b_any.deadline_tz == "Europe/Moscow"
+
+    b_spec = (
+        await create_booking(
+            db_session,
+            999000101,
+            "МСК Отказ",
+            "+79990001111",
+            masters[0].id,
+            1,
+            date(2026, 11, 26),
+            time(12, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    await decline_booking_by_master(db_session, b_spec.id, 301, enqueue_outbox=False)
+
+    # Switch to Asia/Vladivostok (+7h) 1 minute later (12:01 UTC -> 22:01 VLAT)
+    # 1) First test in-memory change via settings (without rebase): deadlines MUST NOT expire after 1 min
+    t1_utc = datetime(2026, 11, 20, 12, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(sys.modules[__name__], "FIXED_UTC", t1_utc)
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "timezone": "Asia/Vladivostok"})
+    assert await process_expired_bookings(db_session, None) == 0
+
+    # 2) Restore Moscow, switch via PUT /api/admin/salon -> deadlines rebase in DB cleanly to Vladivostok (+7h)
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "timezone": "Europe/Moscow"})
+    res = await client.put(
+        "/api/admin/salon",
+        json={"timezone": "Asia/Vladivostok"},
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res.status_code == 200
+    await db_session.refresh(b_any)
+    await db_session.refresh(b_spec)
+    assert b_any.deadline_tz == "Asia/Vladivostok"
+    assert b_any.assignment_deadline == datetime(2026, 11, 20, 22, 30)
+    assert b_spec.client_reassign_deadline == datetime(2026, 11, 20, 22, 10)

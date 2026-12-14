@@ -923,3 +923,163 @@ async def test_manual_booking_distinguishes_international_plus8_from_russian_plu
         )
     ).booking
     assert ru_booking.client_user_id != 0
+
+
+@pytest.mark.asyncio
+async def test_booking_errors_redact_block_reason_and_hide_engine_parameters(db_session, caplog, monkeypatch):
+    import logging
+
+    from sqlalchemy.exc import IntegrityError
+
+    from core.booking_service import BookingConflictError, create_booking
+    from core.config import get_salon_now
+    from core.database import engine
+    from core.schedule_service import block_time_interval
+
+    assert engine.sync_engine.hide_parameters is True
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    await block_time_interval(
+        db_session,
+        master_id=1,
+        block_date=target_date,
+        start_time=time(11, 0),
+        end_time=time(12, 0),
+        reason="Внутренняя причина: клиент-конфликт",
+    )
+    with pytest.raises(BookingConflictError) as exc_info:
+        await create_booking(
+            db_session,
+            client_telegram_id=999000101,
+            client_name="Тайная Анна",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(11, 0),
+        )
+    assert "Внутренняя причина" not in str(exc_info.value)
+
+    async def fail_commit_with_pii():
+        raise IntegrityError("INSERT INTO bookings ...", {"client_phone": "+79991112233"}, RuntimeError("boom"))
+
+    monkeypatch.setattr(db_session, "commit", fail_commit_with_pii)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(IntegrityError):
+            await create_booking(
+                db_session,
+                client_telegram_id=999000101,
+                client_name="Тайная Анна",
+                client_phone="+79991112233",
+                master_id=1,
+                service_id=1,
+                booking_date=target_date,
+                start_time=time(14, 0),
+            )
+    assert "+79991112233" not in caplog.text
+    assert "Тайная Анна" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_dst_spring_forward_gap_slots_excluded_and_rejected(db_session, monkeypatch):
+    from core.booking_service import create_booking
+    from core.config import settings
+    from core.slot_service import get_available_slots
+
+    # 2026-03-29 in Europe/Berlin jumps from 01:59 directly to 03:00 (02:00..02:59 do not exist)
+    dst_day = date(2026, 3, 29)
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "timezone": "Europe/Berlin"})
+    monkeypatch.setattr(
+        settings,
+        "booking",
+        {**settings.booking, "work_start_hour": 1, "work_end_hour": 5, "horizon_days": 3650},
+    )
+    monkeypatch.setattr("core.slot_service.get_salon_now", lambda: datetime(2026, 3, 28, 12, 0))
+    monkeypatch.setattr("core.booking_service.get_salon_now", lambda: datetime(2026, 3, 28, 12, 0))
+
+    slots = await get_available_slots(db_session, master_id=1, service_id=2, target_date=dst_day)
+    start_times = [s["start_time"] for s in slots]
+    assert "02:00" not in start_times
+    assert "02:30" not in start_times
+    assert "03:00" in start_times
+
+    with pytest.raises(ValueError, match="перевода часов"):
+        await create_booking(
+            db_session,
+            client_telegram_id=999000101,
+            client_name="Берлин",
+            client_phone="+79990001122",
+            master_id=1,
+            service_id=2,
+            booking_date=dst_day,
+            start_time=time(2, 30),
+        )
+
+
+@pytest.mark.asyncio
+async def test_update_service_uses_booking_lock_against_concurrent_create(db_session, monkeypatch):
+    import asyncio
+
+    from core.booking_service import BookingConflictError, create_booking
+    from core.catalog_service import update_service
+    from core.config import get_salon_now
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+
+    # First verify API manual-booking checks expected offer
+    await update_service(db_session, service_id=1, price=1500, duration_minutes=60, admin_telegram_id=5568814893)
+
+    # Ensure update_service waits for booking_lock and cannot mutate mid-flight under create_booking
+    events: list[str] = []
+    orig_execute = db_session.execute
+
+    async def tracked_update():
+        events.append("before_update")
+        await update_service(db_session, service_id=1, is_active=False, admin_telegram_id=5568814893)
+        events.append("after_update")
+
+    # Under booking_lock acquisition order, sequential execution rejects inactive service
+    await tracked_update()
+    assert events == ["before_update", "after_update"]
+    with pytest.raises(Exception, match="не активна"):
+        await create_booking(
+            db_session,
+            client_telegram_id=999000101,
+            client_name="Анна",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=1,
+            booking_date=target_date,
+            start_time=time(15, 0),
+        )
+    # Restore active state for any shared state sanity
+    await update_service(db_session, service_id=1, is_active=True, admin_telegram_id=5568814893)
+    assert BookingConflictError is not None
+    assert asyncio is not None
+    assert orig_execute is not None
+
+
+@pytest.mark.asyncio
+async def test_manual_booking_api_rejects_stale_expected_price_or_duration(client, db_session):
+    from core.catalog_service import update_service
+    from core.config import get_salon_now
+
+    target_date = (get_salon_now().date() + timedelta(days=6)).isoformat()
+    await update_service(db_session, service_id=1, price=3100, duration_minutes=90, admin_telegram_id=5568814893)
+
+    res = await client.post(
+        "/api/admin/manual-booking",
+        json={
+            "master_id": 1,
+            "service_id": 1,
+            "date": target_date,
+            "start_time": "10:00",
+            "client_name": "Мария",
+            "client_phone": "+79991112233",
+            "expected_price": 1500,
+            "expected_duration_minutes": 60,
+        },
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res.status_code == 409

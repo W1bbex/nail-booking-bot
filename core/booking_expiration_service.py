@@ -8,7 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.booking_lock import booking_lock
 from core.booking_service import (
     _add_outbox_event,
+    _current_salon_tz_name,
     _format_utc_iso,
+    _is_deadline_expired,
     _next_confirmed_at,
     _parse_declined_master_ids,
     calculate_assignment_deadline,
@@ -50,8 +52,9 @@ async def _process_expired_awaiting_booking(
             booking.status = "pending"
             booking.client_reassign_deadline = None
             booking.assignment_deadline = calculate_assignment_deadline(
-                booking.booking_date, booking.start_time
+                booking.booking_date, booking.start_time, now_salon=now_m
             )
+            booking.deadline_tz = _current_salon_tz_name()
             booking.master_id = other_free[0].id
             booking.master = other_free[0]
             outbox_entry = _add_outbox_event(
@@ -80,6 +83,7 @@ async def _process_expired_awaiting_booking(
         booking.status = "cancelled_by_admin"
         booking.client_reassign_deadline = None
         booking.assignment_deadline = None
+        booking.deadline_tz = None
         outbox_entry = _add_outbox_event(
             session,
             "booking_expired_cancelled",
@@ -143,6 +147,7 @@ async def _process_expired_pending_booking(
             booking.status = "confirmed"
             booking.confirmed_at = confirmed_at
             booking.assignment_deadline = None
+            booking.deadline_tz = None
             client_tg_id = booking.client_user.telegram_id if booking.client_user else None
             outbox_entry = _add_outbox_event(
                 session,
@@ -179,6 +184,7 @@ async def _process_expired_pending_booking(
 
         booking.status = "cancelled_by_admin"
         booking.assignment_deadline = None
+        booking.deadline_tz = None
         outbox_entry = _add_outbox_event(
             session,
             "booking_expired_cancelled",
@@ -210,12 +216,13 @@ async def _process_expired_pending_booking(
 
 
 async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
-    now_m = get_salon_now()
     processed_count = 0
     notifications_to_send: List[Tuple[str, Dict[str, Any]]] = []
     has_bot = bool(bot)
 
     async with booking_lock:
+        now_m = get_salon_now()
+        cur_tz = _current_salon_tz_name()
         # 1. Process awaiting_client_choice where deadline expired -> broadcast to other free masters
         awaiting_ids = list(
             (
@@ -223,17 +230,30 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
                     select(Booking.id).where(
                         Booking.status == "awaiting_client_choice",
                         Booking.client_reassign_deadline.is_not(None),
-                        Booking.client_reassign_deadline <= now_m,
+                        or_(
+                            Booking.client_reassign_deadline <= now_m,
+                            and_(
+                                Booking.deadline_tz.is_not(None),
+                                Booking.deadline_tz != cur_tz,
+                            ),
+                        ),
                     )
                 )
             ).scalars().all()
         )
         for booking_id in awaiting_ids:
-            b = await get_booking_with_relations(session, booking_id)
-            if b is None or b.status != "awaiting_client_choice":
+            cur_now = get_salon_now()
+            b = await get_booking_with_relations(session, booking_id, refresh=True)
+            if (
+                b is None
+                or b.status != "awaiting_client_choice"
+                or not _is_deadline_expired(
+                    b.client_reassign_deadline, b.deadline_tz, now_salon=cur_now
+                )
+            ):
                 continue
             changed, notif = await _process_expired_awaiting_booking(
-                session, b, now_m=now_m, has_bot=has_bot
+                session, b, now_m=cur_now, has_bot=has_bot
             )
             if changed:
                 processed_count += 1
@@ -241,6 +261,7 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
                 notifications_to_send.append(notif)
 
         # 2. Process pending bookings where assignment_deadline expired or visit start time has passed
+        now_m = get_salon_now()
         pending_ids = list(
             (
                 await session.execute(
@@ -249,7 +270,13 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
                         or_(
                             and_(
                                 Booking.assignment_deadline.is_not(None),
-                                Booking.assignment_deadline <= now_m,
+                                or_(
+                                    Booking.assignment_deadline <= now_m,
+                                    and_(
+                                        Booking.deadline_tz.is_not(None),
+                                        Booking.deadline_tz != cur_tz,
+                                    ),
+                                ),
                             ),
                             Booking.booking_date < now_m.date(),
                             and_(
@@ -263,13 +290,19 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
         )
         auto_assign_enabled = bool(settings.salon.get("auto_assign_on_timeout", True))
         for booking_id in pending_ids:
-            b = await get_booking_with_relations(session, booking_id)
+            cur_now = get_salon_now()
+            b = await get_booking_with_relations(session, booking_id, refresh=True)
             if b is None or b.status != "pending":
+                continue
+            visit_started = datetime.combine(b.booking_date, b.start_time) <= cur_now
+            if not visit_started and not _is_deadline_expired(
+                b.assignment_deadline, b.deadline_tz, now_salon=cur_now
+            ):
                 continue
             changed, notif = await _process_expired_pending_booking(
                 session,
                 b,
-                now_m=now_m,
+                now_m=cur_now,
                 auto_assign_enabled=auto_assign_enabled,
                 has_bot=has_bot,
             )

@@ -4,13 +4,19 @@ Pure domain logic: calculating free intervals, handling working hours,
 service duration matching, and master load balancing.
 """
 from collections import defaultdict
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.config import get_salon_now, settings
+from core.config import (
+    get_salon_now,
+    get_salon_timezone,
+    is_valid_salon_local_datetime,
+    salon_local_to_utc,
+    settings,
+)
 from core.logger import setup_logger
 from core.models import (
     ACTIVE_BOOKING_STATUSES,
@@ -70,18 +76,34 @@ def _calculate_master_slots(
     work_end = time(end_hour, 0)
 
     min_lead_minutes = 0 if ignore_lead_time else int(settings.booking.get("min_lead_minutes", 30))
-    earliest_allowed = current_dt + timedelta(minutes=min_lead_minutes)
+    tz = get_salon_timezone(str(settings.salon.get("timezone") or "Europe/Moscow"))
+    current_utc = (
+        current_dt.astimezone(timezone.utc)
+        if current_dt.tzinfo is not None
+        else current_dt.replace(tzinfo=tz, fold=0).astimezone(timezone.utc)
+    )
+    earliest_utc = current_utc + timedelta(minutes=min_lead_minutes)
 
     slots: List[Dict[str, Any]] = []
     cursor_dt = datetime.combine(target_date, work_start)
     work_end_dt = datetime.combine(target_date, work_end)
 
     while cursor_dt + timedelta(minutes=duration_minutes) <= work_end_dt:
+        slot_end_dt = cursor_dt + timedelta(minutes=duration_minutes)
         slot_start_time = cursor_dt.time()
-        slot_end_time = (cursor_dt + timedelta(minutes=duration_minutes)).time()
+        slot_end_time = slot_end_dt.time()
 
-        # Check if in past or inside lead-time window (also covers midnight crossings)
-        if cursor_dt < earliest_allowed:
+        # Skip non-existent wall-clock times during DST spring-forward transitions
+        if not is_valid_salon_local_datetime(target_date, slot_start_time) or (
+            slot_end_dt.date() == target_date
+            and not is_valid_salon_local_datetime(target_date, slot_end_time)
+        ):
+            cursor_dt += timedelta(minutes=step_minutes)
+            continue
+
+        # Check if in past or inside lead-time window using true UTC instant
+        slot_start_utc = salon_local_to_utc(target_date, slot_start_time)
+        if slot_start_utc < earliest_utc:
             cursor_dt += timedelta(minutes=step_minutes)
             continue
 

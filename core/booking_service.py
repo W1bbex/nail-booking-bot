@@ -10,7 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from core.booking_lock import booking_lock
-from core.config import get_salon_now, settings
+from core.config import (
+    convert_salon_naive_datetime,
+    get_salon_now,
+    is_valid_salon_local_datetime,
+    salon_local_to_utc,
+    settings,
+)
 from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import (
@@ -22,6 +28,7 @@ from core.models import (
     NotificationOutbox,
     Service,
     User,
+    build_booking_version_token,
     to_money,
 )
 from core.schedule_service import get_masters_sorted_by_daily_load
@@ -169,8 +176,13 @@ def _parse_declined_master_ids(raw: Optional[str]) -> List[int]:
     return [int(x) for x in (raw or "").split(",") if x.strip().isdigit()]
 
 
-async def get_booking_with_relations(session: AsyncSession, booking_id: int) -> Optional[Booking]:
-    res = await session.execute(
+async def get_booking_with_relations(
+    session: AsyncSession,
+    booking_id: int,
+    *,
+    refresh: bool = False,
+) -> Optional[Booking]:
+    stmt = (
         select(Booking)
         .options(
             selectinload(Booking.client_user),
@@ -179,6 +191,9 @@ async def get_booking_with_relations(session: AsyncSession, booking_id: int) -> 
         )
         .where(Booking.id == booking_id)
     )
+    if refresh:
+        stmt = stmt.execution_options(populate_existing=True)
+    res = await session.execute(stmt)
     return res.scalar_one_or_none()
 
 
@@ -233,8 +248,74 @@ async def list_client_bookings_by_telegram_id(session: AsyncSession, telegram_id
     return await list_client_bookings(session, user.id)
 
 
-def calculate_assignment_deadline(booking_date: date, start_time: Optional[time] = None) -> datetime:
-    now_m = get_salon_now()
+def _current_salon_tz_name() -> str:
+    return str(settings.salon.get("timezone") or "Europe/Moscow")
+
+
+def _is_deadline_expired(
+    deadline: Optional[datetime],
+    deadline_tz: Optional[str],
+    now_salon: Optional[datetime] = None,
+) -> bool:
+    """Compare a stored naive salon-local deadline against current time, handling timezone shifts."""
+    if deadline is None:
+        return False
+    cur_tz = _current_salon_tz_name()
+    cur_now = (now_salon or get_salon_now()).replace(tzinfo=None)
+    if deadline_tz and deadline_tz != cur_tz:
+        anchored = convert_salon_naive_datetime(deadline, deadline_tz, cur_tz)
+    else:
+        anchored = deadline.replace(tzinfo=None)
+    return anchored <= cur_now
+
+
+async def rebase_active_deadlines_for_timezone(
+    session: AsyncSession,
+    old_tz_name: str,
+    new_tz_name: str,
+) -> int:
+    """Re-anchor open assignment and reassign deadlines after a studio timezone change."""
+    if old_tz_name == new_tz_name:
+        return 0
+    async with booking_lock:
+        rows = list(
+            (
+                await session.execute(
+                    select(Booking).where(
+                        Booking.status.in_(("pending", "awaiting_client_choice")),
+                        (
+                            Booking.assignment_deadline.is_not(None)
+                            | Booking.client_reassign_deadline.is_not(None)
+                        ),
+                    )
+                )
+            ).scalars().all()
+        )
+        updated = 0
+        for b in rows:
+            src_tz = b.deadline_tz or old_tz_name
+            if b.assignment_deadline is not None:
+                b.assignment_deadline = convert_salon_naive_datetime(
+                    b.assignment_deadline, src_tz, new_tz_name
+                )
+            if b.client_reassign_deadline is not None:
+                b.client_reassign_deadline = convert_salon_naive_datetime(
+                    b.client_reassign_deadline, src_tz, new_tz_name
+                )
+            b.deadline_tz = new_tz_name
+            updated += 1
+        if updated:
+            await session.commit()
+        return updated
+
+
+def calculate_assignment_deadline(
+    booking_date: date,
+    start_time: Optional[time] = None,
+    *,
+    now_salon: Optional[datetime] = None,
+) -> datetime:
+    now_m = now_salon or get_salon_now()
     if booking_date == now_m.date():
         timeout_mins = int(settings.salon.get("timeout_today_minutes", 10))
     else:
@@ -302,14 +383,20 @@ def _validate_booking_time_window(
         raise ValueError(f"Время записи должно быть кратно шагу слота ({slot_step} мин)")
 
     now_moscow = get_salon_now()
+    if not is_valid_salon_local_datetime(booking_date, start_time) or not is_valid_salon_local_datetime(
+        booking_date, end_time
+    ):
+        raise ValueError("Выбранное время недоступно в часовом поясе студии из-за перевода часов")
+
     slot_dt = datetime.combine(booking_date, start_time)
     if booking_date < now_moscow.date() or (booking_date == now_moscow.date() and slot_dt < now_moscow):
         raise ValueError("Нельзя записаться на прошедшее время")
 
     if not ignore_lead_time:
         min_lead_minutes = int(settings.booking.get("min_lead_minutes", 30))
-        earliest_allowed = now_moscow + timedelta(minutes=min_lead_minutes)
-        if slot_dt < earliest_allowed:
+        slot_utc = salon_local_to_utc(booking_date, start_time)
+        now_utc = salon_local_to_utc(now_moscow.date(), now_moscow.time())
+        if slot_utc < now_utc + timedelta(minutes=min_lead_minutes):
             raise ValueError(
                 f"Запись возможна минимум за {min_lead_minutes} минут до визита"
             )
@@ -458,7 +545,7 @@ async def _ensure_master_interval_free(
     ).scalars().first()
     if existing_block is not None:
         raise BookingConflictError(
-            f"Интервал времени заблокирован мастером ({existing_block.reason or 'перерыв'})"
+            "Выбранный интервал времени недоступен у данного мастера"
         )
 
 
@@ -565,6 +652,7 @@ async def create_booking(
         )
 
         now_utc = datetime.now(timezone.utc)
+        has_deadline = (not auto_confirm) and is_any_master
         clean_comment = comment.strip() if isinstance(comment, str) else None
         booking = Booking(
             client_user_id=user.id,
@@ -576,7 +664,10 @@ async def create_booking(
             price=to_money(service.price),
             status="confirmed" if auto_confirm else "pending",
             is_any_master=is_any_master,
-            assignment_deadline=None if auto_confirm else (calculate_assignment_deadline(booking_date, start_time) if is_any_master else None),
+            assignment_deadline=(
+                calculate_assignment_deadline(booking_date, start_time) if has_deadline else None
+            ),
+            deadline_tz=_current_salon_tz_name() if has_deadline else None,
             client_name=clean_name,
             client_phone=clean_phone,
             comment=clean_comment or None,
@@ -624,7 +715,10 @@ async def create_booking(
                     f"Выбранное время ({start_time.strftime('%H:%M')} — {end_time.strftime('%H:%M')}) "
                     f"уже занято другим клиентом у мастера {master_name}"
                 )
-            logger.error(f"Неожиданная ошибка целостности базы данных при создании брони: {e}")
+            sqlite_err_name = getattr(getattr(e, "orig", None), "sqlite_errorname", None)
+            logger.error(
+                f"Неожиданная ошибка целостности БД при создании брони ({type(e).__name__}: {sqlite_err_name})"
+            )
             raise
         await session.refresh(booking)
 
@@ -667,6 +761,7 @@ async def cancel_booking(
     is_admin_action: bool = False,
     outbox_payload: Optional[Dict[str, Any]] = None,
     enqueue_outbox: bool = True,
+    expected_version: Optional[str] = None,
 ) -> BookingMutationResult:
     async with booking_lock:
         res = await session.execute(
@@ -683,6 +778,11 @@ async def cancel_booking(
 
         if booking.status == "completed":
             raise ValueError("Нельзя отменить уже завершённый визит")
+
+        if expected_version is not None and build_booking_version_token(booking) != expected_version:
+            raise BookingConflictError(
+                "Параметры записи изменились (например, визит был перенесён). Откройте список записей заново."
+            )
 
         is_admin_actor = bool(is_admin_action or settings.is_admin(actor_telegram_id))
         if is_admin_actor:
@@ -758,6 +858,7 @@ async def confirm_booking(
         booking.confirmed_at = confirmed_at
         booking.assignment_deadline = None
         booking.client_reassign_deadline = None
+        booking.deadline_tz = None
         outbox_entry: Optional[NotificationOutbox] = None
         if enqueue_outbox:
             outbox_entry = _add_outbox_event(

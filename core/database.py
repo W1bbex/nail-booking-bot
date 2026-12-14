@@ -18,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 logger = setup_logger("database")
 
-engine = create_async_engine(settings.database_url, echo=False)
+engine = create_async_engine(settings.database_url, echo=False, hide_parameters=True)
 async_session_maker = async_sessionmaker(engine, expire_on_commit=False)
 
 
@@ -54,6 +54,13 @@ def _run_alembic_upgrade(database_url: str | None = None) -> None:
 
 
 async def init_db() -> None:
+    from core.backup import backup_sqlite_database
+
+    if settings.db_path.is_file() and settings.db_path.stat().st_size > 0:
+        backup_file = await asyncio.to_thread(backup_sqlite_database, db_path=settings.db_path)
+        if backup_file is None:
+            logger.warning("Pre-migration safety backup skipped or failed; proceeding with Alembic upgrade.")
+
     logger.info("Applying database migrations via Alembic...")
     await asyncio.to_thread(_run_alembic_upgrade, settings.database_url)
 

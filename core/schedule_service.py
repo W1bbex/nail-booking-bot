@@ -299,12 +299,14 @@ async def block_all_masters_time_interval(
 
 
 def build_block_fingerprint(interval: Any) -> str:
-    """Return a compact 12-hex-char fingerprint tying an unblock action to its exact interval slot."""
+    """Return a compact 12-hex-char fingerprint tying an unblock action to a specific break instance."""
+    token_part = getattr(interval, "mutation_token", None) or getattr(interval, "reason", None) or ""
     raw = (
         f"{getattr(interval, 'master_id', 0)}|"
         f"{interval.booking_date.isoformat()}|"
         f"{interval.start_time.strftime('%H:%M')}|"
-        f"{interval.end_time.strftime('%H:%M')}"
+        f"{interval.end_time.strftime('%H:%M')}|"
+        f"{token_part}"
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 

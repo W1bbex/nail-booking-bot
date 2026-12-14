@@ -3,9 +3,9 @@ import logging
 import os
 import sys
 import tempfile
-from datetime import datetime
+from datetime import date, datetime, time, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -33,23 +33,7 @@ def is_configured_bot_token(token: str | None) -> bool:
     )
 
 
-DB_PATH = DATA_DIR / ("preview.db" if is_local_preview_enabled() else "studio.db")
-BUNDLED_CONFIG_PATH = BASE_DIR / "config.json"
-
 _env_loaded = False
-
-
-def resolve_config_path(base_dir: Path = BASE_DIR, override: str | None = None) -> Path:
-    raw = (os.getenv("NAIL_CONFIG_PATH", "") if override is None else override).strip()
-    if not raw:
-        if is_local_preview_enabled() and not os.getenv("NAIL_BASE_DIR"):
-            return base_dir / "data" / "preview_config.json"
-        return base_dir / "config.json"
-    candidate = Path(raw)
-    return candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
-
-
-CONFIG_PATH = resolve_config_path(BASE_DIR)
 
 
 def ensure_env_loaded(*, force: bool = False) -> None:
@@ -61,9 +45,43 @@ def ensure_env_loaded(*, force: bool = False) -> None:
     _env_loaded = True
 
 
+ensure_env_loaded()
+
+DB_PATH = DATA_DIR / ("preview.db" if is_local_preview_enabled() else "studio.db")
+BUNDLED_CONFIG_PATH = BASE_DIR / "config.json"
+
+
+def resolve_config_path(base_dir: Path = BASE_DIR, override: str | None = None) -> Path:
+    raw = (os.getenv("NAIL_CONFIG_PATH", "") if override is None else override).strip()
+    if not raw:
+        if is_local_preview_enabled():
+            return base_dir / "data" / "preview_config.json"
+        persisted = base_dir / "data" / "config.json"
+        if persisted.is_file():
+            return persisted
+        return base_dir / "config.json"
+    candidate = Path(raw)
+    return candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+
+
+CONFIG_PATH = resolve_config_path(BASE_DIR)
+
+
 def ensure_runtime_dirs() -> None:
-    """Create runtime data directory on demand."""
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    """Create runtime data directories and verify write permissions before startup."""
+    logs_dir = BASE_DIR / "logs"
+    for runtime_dir in (DATA_DIR, logs_dir):
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            fd, probe_path = tempfile.mkstemp(dir=runtime_dir, prefix=".write_check_", suffix=".tmp")
+            os.close(fd)
+            os.unlink(probe_path)
+        except OSError as exc:
+            uid = os.getuid() if hasattr(os, "getuid") else "n/a"
+            gid = os.getgid() if hasattr(os, "getgid") else "n/a"
+            raise PermissionError(
+                f"Каталог {runtime_dir} недоступен для записи текущему процессу (uid={uid}, gid={gid}): {exc}"
+            ) from exc
 
 
 def ensure_persisted_config(config_path: Path, seed_path: Path = BUNDLED_CONFIG_PATH) -> Path:
@@ -98,6 +116,46 @@ def get_salon_timezone(name: str) -> ZoneInfo:
 def get_salon_now() -> datetime:
     tz_name = settings.salon.get("timezone") or "Europe/Moscow"
     return datetime.now(get_salon_timezone(tz_name)).replace(tzinfo=None)
+
+
+def is_valid_salon_local_datetime(
+    target_date: date,
+    local_time: time,
+    tz_name: Optional[str] = None,
+) -> bool:
+    """Return False when a local wall-clock time falls inside a DST spring-forward gap."""
+    effective_tz = tz_name or str(settings.salon.get("timezone") or "Europe/Moscow")
+    tz = get_salon_timezone(effective_tz)
+    naive = datetime.combine(target_date, local_time)
+    aware = naive.replace(tzinfo=tz, fold=0)
+    roundtrip = aware.astimezone(timezone.utc).astimezone(tz).replace(tzinfo=None)
+    return roundtrip == naive
+
+
+def salon_local_to_utc(
+    target_date: date,
+    local_time: time,
+    tz_name: Optional[str] = None,
+    *,
+    fold: int = 0,
+) -> datetime:
+    """Convert a salon-local date/time into an aware UTC datetime."""
+    effective_tz = tz_name or str(settings.salon.get("timezone") or "Europe/Moscow")
+    tz = get_salon_timezone(effective_tz)
+    return datetime.combine(target_date, local_time).replace(tzinfo=tz, fold=fold).astimezone(timezone.utc)
+
+
+def convert_salon_naive_datetime(
+    value: datetime,
+    from_tz_name: str,
+    to_tz_name: str,
+) -> datetime:
+    """Re-anchor a naive salon-local timestamp from one IANA timezone into another."""
+    from_tz = get_salon_timezone(from_tz_name)
+    to_tz = get_salon_timezone(to_tz_name)
+    if value.tzinfo is not None:
+        return value.astimezone(to_tz).replace(tzinfo=None)
+    return value.replace(tzinfo=from_tz, fold=0).astimezone(to_tz).replace(tzinfo=None)
 
 
 class Settings:
@@ -140,6 +198,13 @@ class Settings:
         self.bot_token: str = os.getenv("BOT_TOKEN", "").strip()
 
         target_path = config_path or self._explicit_config_path or CONFIG_PATH
+        if (
+            is_local_preview_enabled()
+            and config_path is None
+            and self._explicit_config_path is None
+            and target_path in (BUNDLED_CONFIG_PATH, BASE_DIR / "data" / "config.json")
+        ):
+            target_path = ensure_persisted_config(DATA_DIR / "preview_config.json", seed_path=target_path)
 
         # Tier 2: Operational config from JSON
         if not target_path.is_file():
@@ -269,10 +334,16 @@ settings: Settings = Settings(lazy=True)
 
 def init_config(config_path: Path | None = None) -> Settings:
     """Explicitly prepare runtime directories, environment variables, and configuration."""
-    ensure_runtime_dirs()
     ensure_env_loaded()
-    target_path = config_path or CONFIG_PATH
-    persisted_path = ensure_persisted_config(target_path, BUNDLED_CONFIG_PATH)
+    ensure_runtime_dirs()
+    global DB_PATH, CONFIG_PATH
+    if is_local_preview_enabled():
+        DB_PATH = DATA_DIR / "preview.db"
+        if config_path is None:
+            CONFIG_PATH = DATA_DIR / "preview_config.json"
+    target_path = config_path or resolve_config_path(BASE_DIR)
+    seed_path = (BASE_DIR / "data" / "config.json") if (BASE_DIR / "data" / "config.json").is_file() else BUNDLED_CONFIG_PATH
+    persisted_path = ensure_persisted_config(target_path, seed_path)
     return settings.load(config_path=persisted_path)
 
 

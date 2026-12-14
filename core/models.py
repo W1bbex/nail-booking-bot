@@ -1,4 +1,6 @@
+import hashlib
 import math
+import uuid
 from datetime import date, datetime, time, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, List, Optional
@@ -43,6 +45,24 @@ def to_money(value: Decimal | float | int | str | None) -> Decimal:
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def build_booking_version_token(booking: Any) -> str:
+    """Return a compact 10-hex-char fingerprint tying user/master confirmations to the current slot state."""
+    booking_date = getattr(booking, "booking_date", None)
+    start_time = getattr(booking, "start_time", None)
+    end_time = getattr(booking, "end_time", None)
+    date_part = booking_date.isoformat() if isinstance(booking_date, date) else str(booking_date or "")
+    start_part = start_time.strftime("%H:%M") if isinstance(start_time, time) else str(start_time or "")
+    end_part = end_time.strftime("%H:%M") if isinstance(end_time, time) else str(end_time or "")
+    raw = (
+        f"{getattr(booking, 'id', 0)}|"
+        f"{getattr(booking, 'master_id', 0) or 0}|"
+        f"{getattr(booking, 'service_id', 0) or 0}|"
+        f"{date_part}|{start_part}|{end_part}|"
+        f"{getattr(booking, 'status', '') or ''}"
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
 
 
 ACTIVE_BOOKING_STATUSES: tuple[str, ...] = (
@@ -147,6 +167,7 @@ class Booking(Base):
     declined_master_ids: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     assignment_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
     client_reassign_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    deadline_tz: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
 
     client_name: Mapped[str] = mapped_column(String(160), default="")
     client_phone: Mapped[str] = mapped_column(String(40), default="")
@@ -181,6 +202,11 @@ class BlockedInterval(Base):
     start_time: Mapped[time] = mapped_column(Time)
     end_time: Mapped[time] = mapped_column(Time)
     reason: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    mutation_token: Mapped[Optional[str]] = mapped_column(
+        String(32),
+        nullable=True,
+        default=lambda: uuid.uuid4().hex[:12],
+    )
 
     master: Mapped["Master"] = relationship("Master", back_populates="blocked_intervals")
 
