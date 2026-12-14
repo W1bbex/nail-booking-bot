@@ -280,3 +280,60 @@ def test_backup_preserves_data_under_hash_directory_and_isolates_rotation_errors
     )
     snap2 = backup_sqlite_database(db_file, backup_dir)
     assert snap2 is not None and snap2.exists()
+
+
+def test_corrupted_backup_fails_quick_check_and_lock_prefers_os_lock(tmp_path: Path, monkeypatch):
+    import sqlite3
+
+    import core.backup as backup_mod
+    from core.lock import SingleInstanceLock
+
+    db_file = tmp_path / "studio.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO t DEFAULT VALUES")
+    conn.commit()
+    conn.close()
+
+    backup_dir = tmp_path / "backups"
+    good_snap = backup_sqlite_database(db_file, backup_dir, max_backups=1)
+    assert good_snap is not None and good_snap.exists()
+
+    # Simulate backup copy failing PRAGMA quick_check
+    real_connect = backup_mod.sqlite3.connect
+
+    class CorruptCheckConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args, **kwargs):
+            if "PRAGMA quick_check" in sql:
+                class BadCur:
+                    def fetchone(self):
+                        return ("*** in database main *** corruption",)
+                return BadCur()
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, item):
+            return getattr(self._inner, item)
+
+    def wrapped_connect(target, *args, **kwargs):
+        c = real_connect(target, *args, **kwargs)
+        if str(target).endswith(".tmp"):
+            return CorruptCheckConn(c)
+        return c
+
+    monkeypatch.setattr(backup_mod.sqlite3, "connect", wrapped_connect)
+    # Must fail, leave no corrupted backup, and keep existing good backup untouched
+    assert backup_sqlite_database(db_file, backup_dir, max_backups=1) is None
+    assert [p.name for p in backup_dir.glob("studio_*.db")] == [good_snap.name]
+
+    # SingleInstanceLock must trust successful exclusive OS lock even when stale PID is reused
+    lock_path = tmp_path / "bot.lock"
+    lock_path.write_text("999999", encoding="utf-8")
+    lock = SingleInstanceLock(lock_path)
+    monkeypatch.setattr(lock, "_is_pid_running", lambda _pid: True)
+    try:
+        assert lock.acquire() is True
+    finally:
+        lock.release()

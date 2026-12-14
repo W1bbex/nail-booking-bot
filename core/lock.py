@@ -79,11 +79,8 @@ class SingleInstanceLock:
             os.lseek(fd, 0, os.SEEK_SET)
             content = os.read(fd, 64).decode("utf-8", errors="replace").strip()
             old_pid = int(content) if (content.isascii() and content.isdigit()) else None
-            if old_pid is not None and old_pid != current_pid and self._is_pid_running(old_pid):
-                logger.warning(f"Another instance is already running with PID {old_pid}.")
-                _unlock_fd(fd)
-                os.close(fd)
-                return False
+            if old_pid is not None and old_pid != current_pid:
+                logger.info(f"Replacing stale lock PID {old_pid} after acquiring exclusive OS file lock.")
 
             os.lseek(fd, 0, os.SEEK_SET)
             os.ftruncate(fd, 0)

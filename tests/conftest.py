@@ -77,8 +77,18 @@ atexit.register(_cleanup_test_runtime_dir)
     encoding="utf-8",
 )
 (_TEST_RUNTIME_DIR / ".env").write_text("BOT_TOKEN=123456789:AAFakeTestToken\n", encoding="utf-8")
-os.environ.setdefault("NAIL_BASE_DIR", str(_TEST_RUNTIME_DIR))
+for _polluted_var in (
+    "NAIL_LOCAL_PREVIEW",
+    "NAIL_CONFIG_PATH",
+    "NAIL_SERVER_HOST",
+    "NAIL_SERVER_PORT",
+    "NAIL_DEV_MODE",
+    "BOT_TOKEN",
+):
+    os.environ.pop(_polluted_var, None)
+os.environ["NAIL_BASE_DIR"] = str(_TEST_RUNTIME_DIR)
 
+import core.config as core_config  # noqa: E402
 from api.app import app  # noqa: E402
 from core.config import settings  # noqa: E402
 from core.database import get_db  # noqa: E402
@@ -105,7 +115,12 @@ def _set_test_sqlite_pragma(dbapi_connection, _connection_record):
 
 @pytest.fixture(autouse=True)
 def setup_test_settings():
+    old_cfg_path = core_config.CONFIG_PATH
+    old_db_path = core_config.DB_PATH
     old_dev = settings.dev_mode
+    old_host = settings.host
+    old_port = settings.port
+    old_pub = settings.public_url
     old_admins = list(settings.admin_telegram_ids)
     old_salon = dict(settings.salon)
     old_booking = dict(settings.booking)
@@ -114,7 +129,12 @@ def setup_test_settings():
         if test_admin_id not in settings.admin_telegram_ids:
             settings.admin_telegram_ids.append(test_admin_id)
     yield
+    core_config.CONFIG_PATH = old_cfg_path
+    core_config.DB_PATH = old_db_path
     settings.dev_mode = old_dev
+    settings.host = old_host
+    settings.port = old_port
+    settings.public_url = old_pub
     settings.admin_telegram_ids = old_admins
     settings.salon = old_salon
     settings.booking = old_booking

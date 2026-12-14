@@ -99,3 +99,57 @@ def test_container_runtime_env_overrides_persisted_server_binding(tmp_path: Path
     assert loaded.salon["name"] == "Legacy Studio"
     assert persisted.read_text(encoding="utf-8") == raw_before
 
+
+def test_compose_prepares_volume_permissions_and_alembic_percent_path_and_active_master_dedup(
+    tmp_path: Path,
+):
+    import sqlite3
+
+    from alembic.config import Config
+
+    from alembic import command
+
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "init-permissions" in compose
+    assert "service_completed_successfully" in compose
+    assert "chown -R" in compose
+
+    # Windows/POSIX folder containing '%' and spaces must work through Alembic without ConfigParser error
+    pct_dir = tmp_path / "Salon 100% Real"
+    pct_dir.mkdir(parents=True)
+    db_file = pct_dir / "studio.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    alembic_cfg = Config(str(ROOT / "alembic.ini"))
+    alembic_cfg.attributes["database_url"] = db_url
+    command.upgrade(alembic_cfg, "c4e2d9a71b03")
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        # Insert active master #1 AND newer inactive master #2 sharing telegram_id=777000
+        conn.execute(
+            "INSERT INTO masters (id, full_name, specialization, experience_years, is_active, telegram_id) "
+            "VALUES (1, 'Active Master', 'Top', 5, 1, 777000), "
+            "(2, 'Inactive Duplicate', 'Junior', 1, 0, 777000)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    command.upgrade(alembic_cfg, "head")
+    conn = sqlite3.connect(str(db_file))
+    try:
+        rows = conn.execute("SELECT id, is_active, telegram_id FROM masters ORDER BY id").fetchall()
+        assert rows == [(1, 1, 777000), (2, 0, None)]
+    finally:
+        conn.close()
+
+    # Downgrade below d7f1a4e82c19 restores recorded cleared binding cleanly
+    command.downgrade(alembic_cfg, "c4e2d9a71b03")
+    conn = sqlite3.connect(str(db_file))
+    try:
+        rows_after_down = conn.execute("SELECT id, is_active, telegram_id FROM masters ORDER BY id").fetchall()
+        assert rows_after_down == [(1, 1, 777000), (2, 0, 777000)]
+    finally:
+        conn.close()
+

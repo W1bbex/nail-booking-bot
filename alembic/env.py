@@ -6,7 +6,7 @@ from pathlib import Path
 
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import async_engine_from_config
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from alembic import context
 
@@ -22,11 +22,8 @@ from core.models import Base  # noqa: E402
 # access to the values within the .ini file in use.
 config = context.config
 
-# Dynamically set sqlalchemy.url from invocation attribute override or project settings
-config.set_main_option(
-    "sqlalchemy.url",
-    config.attributes.get("database_url") or settings.database_url,
-)
+# Resolve URL directly without ConfigParser interpolation so paths containing '%' never fail.
+_DATABASE_URL: str = str(config.attributes.get("database_url") or settings.database_url)
 
 # Interpret the config file for Python logging only when root logger is not already configured.
 if config.config_file_name is not None and not logging.getLogger().handlers:
@@ -37,7 +34,7 @@ target_metadata = Base.metadata
 
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
-    url = config.get_main_option("sqlalchemy.url")
+    url = config.attributes.get("database_url") or _DATABASE_URL
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -66,10 +63,9 @@ async def run_async_migrations() -> None:
     and associate a connection with the context.
 
     """
-
-    connectable = async_engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
+    effective_url = str(config.attributes.get("database_url") or _DATABASE_URL)
+    connectable = create_async_engine(
+        effective_url,
         poolclass=pool.NullPool,
     )
 

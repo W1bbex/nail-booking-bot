@@ -78,12 +78,15 @@ def backup_sqlite_database(
         os.close(fd)
         tmp_path = Path(tmp_name)
 
-        # sqlite3 native online backup into unique temp file, then atomic replace
+        # sqlite3 native online backup into unique temp file, verify integrity, then atomic replace
         src_conn = sqlite3.connect(f"{src_file.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
         try:
             dst_conn = sqlite3.connect(str(tmp_path), timeout=30.0)
             try:
                 src_conn.backup(dst_conn)
+                quick_row = dst_conn.execute("PRAGMA quick_check(1)").fetchone()
+                if not quick_row or str(quick_row[0]).strip().lower() != "ok":
+                    raise sqlite3.DatabaseError(f"Backup failed PRAGMA quick_check: {quick_row}")
             finally:
                 dst_conn.close()
         finally:
@@ -118,15 +121,22 @@ def get_backup_stats(backup_dir: Optional[Path | str] = None) -> Dict[str, Any]:
     if not dest_dir.exists():
         return {"count": 0, "total_kb": 0.0, "latest": None, "backups": []}
 
-    backups = [p for p in dest_dir.glob("studio_*.db") if p.is_file()]
-    backups.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    stat_entries: List[tuple[Path, float, int]] = []
+    for p in dest_dir.glob("studio_*.db"):
+        try:
+            if not p.is_file():
+                continue
+            st = p.stat()
+            stat_entries.append((p, st.st_mtime, st.st_size))
+        except OSError:
+            continue
+    stat_entries.sort(key=lambda item: item[1], reverse=True)
 
     items = []
     total_bytes = 0
-    for b in backups:
-        sz = b.stat().st_size
+    for b, mtime_ts, sz in stat_entries:
         total_bytes += sz
-        mtime = datetime.fromtimestamp(b.stat().st_mtime)
+        mtime = datetime.fromtimestamp(mtime_ts)
         items.append({
             "name": b.name,
             "size_kb": round(sz / 1024, 1),
@@ -134,7 +144,7 @@ def get_backup_stats(backup_dir: Optional[Path | str] = None) -> Dict[str, Any]:
         })
 
     return {
-        "count": len(backups),
+        "count": len(items),
         "total_kb": round(total_bytes / 1024, 1),
         "latest": items[0] if items else None,
         "backups": items,

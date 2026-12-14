@@ -1,4 +1,18 @@
 services:
+  init-permissions:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_UID: ${APP_UID:-1000}
+        APP_GID: ${APP_GID:-1000}
+    user: "0:0"
+    restart: "no"
+    command: ["sh", "-c", "mkdir -p /app/data /app/logs && chown -R ${APP_UID:-1000}:${APP_GID:-1000} /app/data /app/logs"]
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+
   booking-bot:
     build:
       context: .
@@ -8,6 +22,9 @@ services:
         APP_GID: ${APP_GID:-1000}
     container_name: nail-booking-bot
     restart: unless-stopped
+    depends_on:
+      init-permissions:
+        condition: service_completed_successfully
     ports:
       - "8080:8080"
     env_file:

@@ -445,7 +445,7 @@ async def cb_admin_cancel(call: CallbackQuery) -> None:
                 back_target=back_target,
                 client_telegram_id=booking.client_user.telegram_id if booking.client_user else None,
             )
-            await safe_edit_text(call.message, text, reply_markup=kb)
+            edited = await safe_edit_text(call.message, text, reply_markup=kb)
             if call.bot:
                 await notify_booking_cancelled(
                     session,
@@ -454,7 +454,7 @@ async def cb_admin_cancel(call: CallbackQuery) -> None:
                     actor_role="admin",
                     sync_cards=True,
                     outbox_id=result.outbox_id,
-                    skip_keys=message_sync_skip_keys(call.message),
+                    skip_keys=message_sync_skip_keys(call.message) if edited else None,
                 )
             await call.answer("Запись отменена")
         except (ValueError, LookupError) as e:
@@ -530,9 +530,13 @@ async def cmd_admin_backup(message: Message, state: FSMContext | None = None) ->
         f"{tg_icon('clock')} Выполняю безопасный онлайн-снапшот базы данных SQLite...",
         parse_mode="HTML",
     )
-    backup_file = await asyncio.to_thread(backup_sqlite_database)
-    stats = await asyncio.to_thread(get_backup_stats)
-    size_kb = await asyncio.to_thread(_read_backup_size_kb, backup_file)
+    try:
+        backup_file = await asyncio.to_thread(backup_sqlite_database)
+        stats = await asyncio.to_thread(get_backup_stats)
+        size_kb = await asyncio.to_thread(_read_backup_size_kb, backup_file)
+    except Exception:
+        await status_msg.edit_text("Ошибка при создании резервной копии базы данных.")
+        return
 
     if backup_file is not None and size_kb is not None:
         lines = [
