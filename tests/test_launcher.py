@@ -311,3 +311,83 @@ def test_launcher_preview_defaults_null_port_and_rejects_bool_port(tmp_path, mon
     monkeypatch.setattr("builtins.input", lambda _p="": opened.wait(timeout=2) and "" or "")
     launcher.preview()
     assert captured_urls == ["http://127.0.0.1:8080/miniapp/"]
+
+
+def test_preview_syncs_env_port_and_regular_launch_clears_preview_env(tmp_path, monkeypatch):
+    import io
+    import threading
+    from pathlib import Path
+
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "data" / "config.json").write_text(
+        json.dumps({"server": {"host": "127.0.0.1", "port": 8080, "dev_mode": False}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    monkeypatch.setenv("NAIL_SERVER_PORT", "18080")
+    monkeypatch.setenv("NAIL_LOCAL_PREVIEW", "1")
+
+    seen_urls: list[str] = []
+    preview_envs: list[dict] = []
+    opened = threading.Event()
+
+    class FakeProc:
+        def poll(self):
+            return None
+
+        def send_signal(self, _sig):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    class FakeResponse(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+            return False
+
+    def fake_popen(_cmd, *, cwd=None, env=None, creationflags=0):
+        preview_envs.append(dict(env or {}))
+        return FakeProc()
+
+    def fake_urlopen(url, timeout=0.5):
+        seen_urls.append(url)
+        return FakeResponse(json.dumps({"service": "nail-booking-bot", "dev_mode": True}).encode("utf-8"))
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(launcher.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(launcher.webbrowser, "open", lambda _u: (opened.set(), True)[-1])
+    monkeypatch.setattr("builtins.input", lambda _p="": opened.wait(timeout=2) and "" or "")
+    launcher.preview()
+
+    assert preview_envs[0]["NAIL_SERVER_PORT"] == "18080"
+    assert any(":18080/api/health" in u for u in seen_urls)
+
+    # Choosing option "3" (regular run) clears NAIL_LOCAL_PREVIEW even if set in current shell
+    launched_envs: list[dict] = []
+
+    class DoneProc:
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(
+        launcher.subprocess,
+        "Popen",
+        lambda _cmd, *, cwd=None, env=None, creationflags=0: (launched_envs.append(dict(env or {})), DoneProc())[-1],
+    )
+    choices = iter(["3", "0"])
+    monkeypatch.setattr(launcher, "choose_action", lambda: next(choices))
+    monkeypatch.setattr("wizard_ui.clear", lambda: None)
+    monkeypatch.setattr("wizard_ui.field", lambda _p="": "")
+    launcher.main()
+
+    assert launched_envs[0]["NAIL_LOCAL_PREVIEW"] == "0"
+    run_bat = (Path(__file__).resolve().parents[1] / "run.bat").read_text(encoding="utf-8")
+    assert "sys.version_info >= (3, 11)" in run_bat
+    assert '"py -3.12"' in run_bat

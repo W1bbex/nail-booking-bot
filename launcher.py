@@ -152,9 +152,26 @@ def _stop_process(process: subprocess.Popen) -> None:
                 pass
 
 
+def _resolve_launcher_config_path(root: Path) -> Path:
+    from dotenv import dotenv_values
+
+    env_path = root / ".env"
+    env_map = dotenv_values(env_path) if env_path.is_file() else {}
+    raw_override = (os.getenv("NAIL_CONFIG_PATH") or str(env_map.get("NAIL_CONFIG_PATH") or "")).strip()
+    if raw_override:
+        candidate = Path(raw_override)
+        resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+        if resolved.is_file():
+            return resolved
+    persisted = root / "data" / "config.json"
+    if persisted.is_file():
+        return persisted
+    return root / "config.json"
+
+
 def preview() -> None:
     from wizard_ui import panel
-    config_path = ROOT / "config.json"
+    config_path = _resolve_launcher_config_path(ROOT)
     if not config_path.is_file():
         panel("Файл конфигурации не найден", ("Сначала выполните настройку бота (пункт 2).",))
         return
@@ -169,7 +186,8 @@ def preview() -> None:
             raise ValueError("Поле server должно быть объектом")
         from setup_wizard import parse_server_port
 
-        port = parse_server_port(server.get("port"))
+        env_port_raw = os.getenv("NAIL_SERVER_PORT", "").strip()
+        port = parse_server_port(env_port_raw) if env_port_raw else parse_server_port(server.get("port"))
     except (json.JSONDecodeError, ValueError, TypeError, OSError) as err:
         panel("Ошибка в config.json", (f"Не удалось прочитать параметры сервера: {err}",))
         return
@@ -180,6 +198,7 @@ def preview() -> None:
     env = os.environ.copy()
     env["NAIL_LOCAL_PREVIEW"] = "1"
     env["NAIL_BASE_DIR"] = preview_dir
+    env["NAIL_SERVER_PORT"] = str(port)
     env.pop("NAIL_CONFIG_PATH", None)
     print("\n  Открываем пример. Подождите несколько секунд.\n"
           "  Чтобы закончить просмотр, вернитесь сюда и нажмите Enter.\n")
@@ -232,7 +251,7 @@ def main() -> None:
                 if not configure(telegram_only=True):
                     continue
             elif choice == "3":
-                config_path = ROOT / "config.json"
+                config_path = _resolve_launcher_config_path(ROOT)
                 if not config_path.is_file():
                     panel("Файл конфигурации не найден", ("Сначала выполните настройку бота (пункт 2).",))
                     field("Enter — вернуться в меню")
@@ -258,9 +277,13 @@ def main() -> None:
                     creationflags = 0
                     if sys.platform == "win32":
                         creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+                    run_env = os.environ.copy()
+                    run_env["NAIL_LOCAL_PREVIEW"] = "0"
+                    run_env.pop("NAIL_BASE_DIR", None)
                     process = subprocess.Popen(
                         [sys.executable, "-u", str(ROOT / "bot.py")],
                         cwd=ROOT,
+                        env=run_env,
                         creationflags=creationflags,
                     )
                     try:

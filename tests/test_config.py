@@ -258,3 +258,36 @@ def test_local_preview_isolates_database_config_and_enables_demo_admin(tmp_path:
     prod_payload = json.loads(res_prod.stdout.strip())
     assert prod_payload["url"].endswith("/data/studio.db")
     assert prod_payload["demo_admin"] is False
+
+
+def test_dotenv_local_preview_isolates_config_and_db_paths(tmp_path: Path):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"salon": {"name": "Live", "timezone": "Europe/Moscow"}, "admin_telegram_ids": []}),
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text("NAIL_LOCAL_PREVIEW=1\n", encoding="utf-8")
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            (
+                "import json; from core.config import init_config; "
+                "s = init_config(); "
+                "from core import config as c; "
+                "print(json.dumps({'cfg': str(c.CONFIG_PATH), 'db': str(s.db_path), 'dev': s.dev_mode}))"
+            ),
+        ],
+        cwd=str(ROOT),
+        env=_subprocess_env(tmp_path),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    payload = json.loads(res.stdout.strip())
+    assert payload["cfg"].replace("\\", "/").endswith("/data/preview_config.json")
+    assert payload["db"].replace("\\", "/").endswith("/data/preview.db")
+    assert payload["dev"] is True
