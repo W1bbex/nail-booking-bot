@@ -192,6 +192,15 @@ async def _run_outbox_notification(
         ).scalar_one_or_none()
         if entry is None or entry.status in ("sent", "skipped", "failed"):
             return None
+        if effective_lease is not None:
+            exp_lease = effective_lease.replace(tzinfo=None)
+            cur_lease = (
+                entry.next_attempt_at.replace(tzinfo=None)
+                if entry.next_attempt_at is not None
+                else None
+            )
+            if entry.status != "processing" or cur_lease != exp_lease:
+                return None
         fresh = await get_booking_with_relations(session, booking.id, refresh=True)
         if fresh is None:
             await mark_outbox_terminal(

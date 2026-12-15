@@ -1459,6 +1459,79 @@ async def test_uneditable_master_claim_pruned_and_reassigned_decliner_gets_cance
 
 
 @pytest.mark.asyncio
+async def test_stale_worker_aborts_delivery_when_lease_reclaimed(db_session, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+    from notifiers import booking_notifier
+    from notifiers.outbox_store import OUTBOX_LEASE_SECONDS
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    created = await create_booking(
+        db_session,
+        999000101,
+        "Оля",
+        "+79991112244",
+        masters[0].id,
+        1,
+        get_salon_now().date() + timedelta(days=5),
+        time(16, 0),
+        outbox_event_type=None,
+    )
+    confirm_res = await confirm_booking(db_session, created.booking.id, 9001)
+    outbox_id = confirm_res.outbox_id
+    assert outbox_id is not None
+
+    engine = AsyncEngine(db_session.get_bind())
+    maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    lease1 = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=OUTBOX_LEASE_SECONDS)
+    lease2 = lease1 + timedelta(seconds=120)
+    row = await db_session.get(NotificationOutbox, outbox_id)
+    assert row is not None
+    row.status = "processing"
+    row.next_attempt_at = lease1
+    await db_session.commit()
+
+    orig_sync = booking_notifier.sync_booking_messages
+
+    async def _reclaim_during_sync(session, bot, booking_id, **kwargs):
+        async with maker() as s2:
+            other = await s2.get(NotificationOutbox, outbox_id)
+            assert other is not None
+            other.status = "processing"
+            other.next_attempt_at = lease2
+            await s2.commit()
+        return await orig_sync(session, bot, booking_id, **kwargs)
+
+    monkeypatch.setattr(booking_notifier, "sync_booking_messages", _reclaim_during_sync)
+
+    stale_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=801)),
+        edit_message_text=AsyncMock(),
+    )
+    await booking_notifier.notify_booking_confirmed(
+        db_session,
+        stale_bot,
+        confirm_res.booking,
+        sync_cards=True,
+        outbox_id=outbox_id,
+        _already_claimed=True,
+        _claimed_lease=lease1,
+    )
+    # Must abort before sending duplicate client/master/admin notifications
+    assert stale_bot.send_message.await_count == 0
+    async with maker() as s_check:
+        refreshed = await s_check.get(NotificationOutbox, outbox_id)
+        assert refreshed is not None
+        assert refreshed.status == "processing"
+        assert refreshed.next_attempt_at == lease2
+
+
+@pytest.mark.asyncio
 async def test_malformed_outbox_payload_null_lists_and_non_dict_quarantined(db_session, monkeypatch):
     from notifiers.outbox_worker import process_notification_outbox
 
