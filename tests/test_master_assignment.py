@@ -1453,3 +1453,48 @@ async def test_client_accept_any_master_and_slots_api_enforce_reassign_deadline(
     )
     assert res_slots.status_code == 400
     assert "истекло" in res_slots.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_expiration_rechecks_visit_start_after_free_masters_lookup(
+    db_session: AsyncSession, monkeypatch
+):
+    from core import booking_expiration_service
+    from core.booking_expiration_service import process_expired_bookings
+
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    created = await create_booking(
+        db_session,
+        999000702,
+        "Марина",
+        "+79990007702",
+        0,
+        1,
+        target_date,
+        time(11, 0),
+        outbox_event_type=None,
+    )
+    b = created.booking
+    b.assignment_deadline = datetime.combine(target_date, time(10, 55))
+    await db_session.commit()
+
+    cur_clock = datetime.combine(target_date, time(10, 59, 59))
+    monkeypatch.setattr(booking_expiration_service, "get_salon_now", lambda: cur_clock)
+    orig_get_free = booking_expiration_service.get_free_active_masters
+
+    async def _advancing_get_free(*args, **kwargs):
+        nonlocal cur_clock
+        result = await orig_get_free(*args, **kwargs)
+        cur_clock = datetime.combine(target_date, time(11, 0, 1))
+        return result
+
+    monkeypatch.setattr(booking_expiration_service, "get_free_active_masters", _advancing_get_free)
+
+    processed = await process_expired_bookings(db_session, None)
+    assert processed == 1
+    await db_session.refresh(b)
+    assert b.status == "cancelled_by_admin"
