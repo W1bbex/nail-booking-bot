@@ -360,3 +360,19 @@ def test_setup_wizard_detects_concurrent_config_edit_and_respects_env_config_pat
     saved = json.loads(custom_cfg.read_text(encoding="utf-8"))
     assert saved["salon"]["name"] == "Updated Studio"
     assert saved["admin_telegram_ids"] == [10, 777]
+
+
+def test_atomic_write_text_cleans_up_temp_file_on_keyboard_interrupt(tmp_path, monkeypatch):
+    from setup_wizard import _atomic_write_text
+
+    env_path = tmp_path / ".env"
+
+    def _interrupt_replace(_src, _dst):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("setup_wizard.os.replace", _interrupt_replace)
+    with pytest.raises(KeyboardInterrupt):
+        _atomic_write_text(env_path, "BOT_TOKEN=secret\n")
+
+    assert not env_path.exists()
+    assert list(tmp_path.glob("*.tmp")) == []

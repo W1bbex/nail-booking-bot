@@ -180,17 +180,18 @@ def _atomic_write_text(target: Path, content: str) -> None:
     if target.parent:
         target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    replaced = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
         os.replace(tmp_name, str(target))
-    except Exception:
-        if os.path.exists(tmp_name):
+        replaced = True
+    finally:
+        if not replaced and os.path.exists(tmp_name):
             try:
                 os.unlink(tmp_name)
             except OSError:
                 pass
-        raise
 
 
 def _resolve_live_config_path(root: Path, env_path: Path) -> Path:
