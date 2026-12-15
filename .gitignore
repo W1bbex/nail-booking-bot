@@ -23,6 +23,8 @@ bot.lock
 # Secrets & Local Config
 .env
 .env.*
+..env.*
+*.tmp
 !.env.example
 
 # Pytest / Coverage
