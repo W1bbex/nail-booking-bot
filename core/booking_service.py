@@ -275,8 +275,6 @@ async def rebase_active_deadlines_for_timezone(
     new_tz_name: str,
 ) -> int:
     """Re-anchor open assignment and reassign deadlines after a studio timezone change."""
-    if old_tz_name == new_tz_name:
-        return 0
     async with booking_lock:
         rows = list(
             (
@@ -287,6 +285,10 @@ async def rebase_active_deadlines_for_timezone(
                             Booking.assignment_deadline.is_not(None)
                             | Booking.client_reassign_deadline.is_not(None)
                         ),
+                        (
+                            Booking.deadline_tz.is_(None)
+                            | (Booking.deadline_tz != new_tz_name)
+                        ),
                     )
                 )
             ).scalars().all()
@@ -294,14 +296,15 @@ async def rebase_active_deadlines_for_timezone(
         updated = 0
         for b in rows:
             src_tz = b.deadline_tz or old_tz_name
-            if b.assignment_deadline is not None:
-                b.assignment_deadline = convert_salon_naive_datetime(
-                    b.assignment_deadline, src_tz, new_tz_name
-                )
-            if b.client_reassign_deadline is not None:
-                b.client_reassign_deadline = convert_salon_naive_datetime(
-                    b.client_reassign_deadline, src_tz, new_tz_name
-                )
+            if src_tz != new_tz_name:
+                if b.assignment_deadline is not None:
+                    b.assignment_deadline = convert_salon_naive_datetime(
+                        b.assignment_deadline, src_tz, new_tz_name
+                    )
+                if b.client_reassign_deadline is not None:
+                    b.client_reassign_deadline = convert_salon_naive_datetime(
+                        b.client_reassign_deadline, src_tz, new_tz_name
+                    )
             b.deadline_tz = new_tz_name
             updated += 1
         if updated:

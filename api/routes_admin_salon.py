@@ -17,6 +17,7 @@ from core.salon_settings_service import (
     SalonSettingsConflictError,
     compute_salon_settings_version,
     update_salon_settings,
+    validate_salon_settings_update,
 )
 from core.security import require_admin
 
@@ -49,10 +50,11 @@ async def api_admin_update_salon(
         raise HTTPException(status_code=400, detail="Нет данных для обновления")
     old_tz = str(settings.salon.get("timezone") or "Europe/Moscow")
     try:
+        preview = await asyncio.to_thread(validate_salon_settings_update, update_data)
+        target_tz = str(preview.get("timezone") or "Europe/Moscow")
+        if target_tz != old_tz or "timezone" in update_data:
+            await rebase_active_deadlines_for_timezone(db, old_tz, target_tz)
         updated = await asyncio.to_thread(update_salon_settings, update_data)
-        new_tz = str(updated.get("timezone") or "Europe/Moscow")
-        if new_tz != old_tz:
-            await rebase_active_deadlines_for_timezone(db, old_tz, new_tz)
         rules_copy = dict(settings.booking)
         return {
             "success": True,

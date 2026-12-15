@@ -66,6 +66,25 @@ def _extract_target_booking_hours(
     return start_h, end_h
 
 
+def validate_salon_settings_update(salon_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate and preview studio settings changes without persisting or mutating runtime state."""
+    payload = dict(salon_data)
+    expected_version = payload.pop("expected_version", None)
+    if "timezone" in payload:
+        get_salon_timezone(payload["timezone"])
+    with _settings_lock:
+        if expected_version is not None:
+            current_version = compute_salon_settings_version(settings.salon, settings.booking)
+            if str(expected_version).strip() != current_version:
+                raise SalonSettingsConflictError(
+                    "Настройки студии уже были изменены. Обновите форму и повторите сохранение."
+                )
+        _extract_target_booking_hours(dict(payload), settings.booking)
+        new_salon = dict(settings.salon)
+        new_salon.update(payload)
+        return new_salon
+
+
 def update_salon_settings(
     salon_data: Dict[str, Any],
     config_path: Optional[Path] = None,

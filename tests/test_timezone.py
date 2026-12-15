@@ -229,3 +229,74 @@ async def test_timezone_change_preserves_open_deadlines_and_rebases_via_api(clie
     assert b_any.deadline_tz == "Asia/Vladivostok"
     assert b_any.assignment_deadline == datetime(2026, 11, 20, 22, 30)
     assert b_spec.client_reassign_deadline == datetime(2026, 11, 20, 22, 10)
+
+
+@pytest.mark.asyncio
+async def test_timezone_change_failure_preserves_config_and_allows_idempotent_retry(
+    client, db_session, monkeypatch
+):
+    from sqlalchemy import select
+
+    import api.routes_admin_salon as routes_salon
+    from core import config
+    from core.booking_service import _is_deadline_expired, create_booking, rebase_active_deadlines_for_timezone
+    from core.config import settings
+    from core.models import Master
+
+    monkeypatch.setattr(
+        settings,
+        "salon",
+        {**settings.salon, "timezone": "Europe/Moscow", "timeout_future_minutes": 30},
+    )
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    # T = 2026-11-20 12:00 UTC (15:00 MSK)
+    t0_utc = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(sys.modules[__name__], "FIXED_UTC", t0_utc)
+    monkeypatch.setattr(config, "datetime", FrozenDateTime)
+
+    b = (
+        await create_booking(
+            db_session,
+            999000101,
+            "МСК Заявка",
+            "+79990001111",
+            0,
+            1,
+            date(2026, 11, 25),
+            time(12, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    # Simulate legacy booking row with deadline_tz=None (15:30 MSK)
+    b.deadline_tz = None
+    await db_session.commit()
+
+    async def _fail_rebase(*_args, **_kwargs):
+        raise RuntimeError("Simulated DB failure during rebase")
+
+    monkeypatch.setattr(routes_salon, "rebase_active_deadlines_for_timezone", _fail_rebase)
+    res_fail = await client.put(
+        "/api/admin/salon",
+        json={"timezone": "Asia/Vladivostok"},
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res_fail.status_code == 500
+    assert settings.salon["timezone"] == "Europe/Moscow"
+    assert _is_deadline_expired(b.assignment_deadline, b.deadline_tz) is False
+
+    # Retry the exact same PUT once DB recovers -> completes rebase cleanly
+    monkeypatch.setattr(routes_salon, "rebase_active_deadlines_for_timezone", rebase_active_deadlines_for_timezone)
+    res_ok = await client.put(
+        "/api/admin/salon",
+        json={"timezone": "Asia/Vladivostok"},
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res_ok.status_code == 200
+    assert settings.salon["timezone"] == "Asia/Vladivostok"
+    await db_session.refresh(b)
+    assert b.deadline_tz == "Asia/Vladivostok"
+    assert b.assignment_deadline == datetime(2026, 11, 20, 22, 30)
+    assert _is_deadline_expired(b.assignment_deadline, b.deadline_tz) is False
