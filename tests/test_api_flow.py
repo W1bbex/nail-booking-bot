@@ -1,7 +1,23 @@
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 
 import pytest
 from httpx import AsyncClient
+
+from core.config import get_salon_now
+
+
+def _freeze_salon_clock(monkeypatch: pytest.MonkeyPatch) -> date:
+    """Pin all service and router get_salon_now() callers to 10:00 of the current salon date."""
+    salon_day = get_salon_now().date()
+    fixed_now = datetime.combine(salon_day, time(10, 0))
+    for target in (
+        "core.booking_service.get_salon_now",
+        "core.slot_service.get_salon_now",
+        "core.booking_assignment_service.get_salon_now",
+        "api.routes_client.get_salon_now",
+    ):
+        monkeypatch.setattr(target, lambda: fixed_now)
+    return salon_day
 
 
 @pytest.mark.asyncio
@@ -356,8 +372,6 @@ async def test_client_bookings_list_exposes_server_cancel_availability(
 async def test_reassign_slots_and_any_master_respect_old_booking_and_declined_masters(
     client: AsyncClient, db_session, monkeypatch
 ):
-    from datetime import datetime, time
-
     from sqlalchemy import select
 
     from core.booking_assignment_service import decline_booking_by_master
@@ -369,19 +383,8 @@ async def test_reassign_slots_and_any_master_respect_old_booking_and_declined_ma
     masters[1].telegram_id = 302
     await db_session.commit()
 
-    target_date = date.today() + timedelta(days=6)
-    monkeypatch.setattr(
-        "core.booking_service.get_salon_now",
-        lambda: datetime.combine(date.today(), time(10, 0)),
-    )
-    monkeypatch.setattr(
-        "core.slot_service.get_salon_now",
-        lambda: datetime.combine(date.today(), time(10, 0)),
-    )
-    monkeypatch.setattr(
-        "core.booking_assignment_service.get_salon_now",
-        lambda: datetime.combine(date.today(), time(10, 0)),
-    )
+    salon_day = _freeze_salon_clock(monkeypatch)
+    target_date = salon_day + timedelta(days=6)
 
     res_book = await client.post(
         "/api/bookings",
@@ -442,8 +445,6 @@ async def test_reassign_slots_and_any_master_respect_old_booking_and_declined_ma
 async def test_booking_and_reassign_reject_stale_service_offer_mismatch(
     client: AsyncClient, db_session, monkeypatch
 ):
-    from datetime import datetime, time
-
     from sqlalchemy import select
 
     from core.booking_assignment_service import decline_booking_by_master
@@ -456,19 +457,8 @@ async def test_booking_and_reassign_reject_stale_service_offer_mismatch(
     orig_dur = int(service.duration_minutes)
     await db_session.commit()
 
-    target_date = (date.today() + timedelta(days=7)).isoformat()
-    monkeypatch.setattr(
-        "core.booking_service.get_salon_now",
-        lambda: datetime.combine(date.today(), time(10, 0)),
-    )
-    monkeypatch.setattr(
-        "core.slot_service.get_salon_now",
-        lambda: datetime.combine(date.today(), time(10, 0)),
-    )
-    monkeypatch.setattr(
-        "core.booking_assignment_service.get_salon_now",
-        lambda: datetime.combine(date.today(), time(10, 0)),
-    )
+    salon_day = _freeze_salon_clock(monkeypatch)
+    target_date = (salon_day + timedelta(days=7)).isoformat()
 
     bad_price = await client.post(
         "/api/bookings",
@@ -527,7 +517,6 @@ async def test_booking_and_reassign_reject_stale_service_offer_mismatch(
 async def test_create_and_reassign_succeed_when_post_commit_notification_fails(
     client: AsyncClient, db_session, monkeypatch
 ):
-    from datetime import datetime, time
     from types import SimpleNamespace
 
     from sqlalchemy import select
@@ -543,19 +532,8 @@ async def test_create_and_reassign_succeed_when_post_commit_notification_fails(
     master_2_id = masters[1].id
     await db_session.commit()
 
-    target_date = (date.today() + timedelta(days=8)).isoformat()
-    monkeypatch.setattr(
-        "core.booking_service.get_salon_now",
-        lambda: datetime.combine(date.today(), time(10, 0)),
-    )
-    monkeypatch.setattr(
-        "core.slot_service.get_salon_now",
-        lambda: datetime.combine(date.today(), time(10, 0)),
-    )
-    monkeypatch.setattr(
-        "core.booking_assignment_service.get_salon_now",
-        lambda: datetime.combine(date.today(), time(10, 0)),
-    )
+    salon_day = _freeze_salon_clock(monkeypatch)
+    target_date = (salon_day + timedelta(days=8)).isoformat()
 
     async def failing_notify(*_args, **_kwargs):
         raise RuntimeError("sqlite3.OperationalError: database is locked")
