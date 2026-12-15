@@ -1,4 +1,3 @@
-import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -14,8 +13,10 @@ from core.logger import setup_logger
 from core.models import Booking, NotificationOutbox
 from notifiers.outbox_store import (
     claim_outbox_lease_if_needed,
+    extract_str_list,
     is_outbox_event_stale,
     mark_outbox_terminal,
+    parse_outbox_payload,
     sync_outbox_delivery,
 )
 from notifiers.telegram_transport import (
@@ -154,14 +155,6 @@ class _DeliveryContext:
         )
 
 
-def _parse_outbox_payload(raw_json: Optional[str]) -> Dict[str, Any]:
-    try:
-        payload = json.loads(raw_json or "{}")
-        return payload if isinstance(payload, dict) else {}
-    except ValueError:
-        return {}
-
-
 async def _run_outbox_notification(
     session: AsyncSession,
     bot: Any,
@@ -209,11 +202,11 @@ async def _run_outbox_notification(
                 expected_lease=effective_lease,
             )
             return None
-        payload = _parse_outbox_payload(entry.payload_json)
-        for key in payload.get("handled_keys", []):
-            if isinstance(key, str):
-                effective_skip.add(key)
-                handled_keys.add(key)
+        payload, _ = parse_outbox_payload(entry.payload_json)
+        handled_list, _ = extract_str_list(payload, "handled_keys")
+        for key in handled_list:
+            effective_skip.add(key)
+            handled_keys.add(key)
         if is_outbox_event_stale(
             entry.event_type,
             payload,

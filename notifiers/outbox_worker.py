@@ -1,4 +1,3 @@
-import json
 from typing import Any, Set
 
 from sqlalchemy import select
@@ -23,9 +22,12 @@ from notifiers.booking_notifier import (
 )
 from notifiers.outbox_store import (
     claim_outbox_with_lease,
+    extract_int_list,
+    extract_str_list,
     fetch_due_outbox_entries,
     is_outbox_event_stale,
     mark_outbox_terminal,
+    parse_outbox_payload,
     sync_outbox_delivery,
 )
 
@@ -86,12 +88,17 @@ async def process_notification_outbox(
                 )
                 continue
 
-            try:
-                payload = json.loads(entry.payload_json or "{}")
-                if not isinstance(payload, dict):
-                    payload = {}
-            except ValueError:
-                payload = {}
+            payload, valid_payload = parse_outbox_payload(entry.payload_json)
+            if not valid_payload:
+                await mark_outbox_terminal(
+                    session,
+                    entry_id,
+                    status="failed",
+                    last_error="Invalid outbox payload_json structure",
+                    expected_lease=lease_until,
+                )
+                processed += 1
+                continue
 
             if is_outbox_event_stale(
                 entry.event_type,
@@ -117,9 +124,9 @@ async def process_notification_outbox(
                 processed += 1
                 continue
 
-            skip_keys: Set[Any] = {
-                str(x) for x in payload.get("handled_keys", []) if isinstance(x, str)
-            }
+            handled_list, _ = extract_str_list(payload, "handled_keys")
+            skip_keys: Set[Any] = set(handled_list)
+            exclude_ids = extract_int_list(payload, "exclude_ids")
 
             if entry.event_type == "booking_created":
                 await notify_booking_created(
@@ -128,7 +135,7 @@ async def process_notification_outbox(
                     booking,
                     client_telegram_id=payload.get("client_telegram_id"),
                     sync_cards=bool(payload.get("sync_cards", False)),
-                    exclude_ids=payload.get("exclude_ids"),
+                    exclude_ids=exclude_ids,
                     dedup_sent=True,
                     outbox_id=entry_id,
                     skip_keys=skip_keys,
@@ -227,7 +234,7 @@ async def process_notification_outbox(
                     session,
                     bot,
                     booking,
-                    exclude_ids=payload.get("exclude_ids"),
+                    exclude_ids=exclude_ids,
                     sync_cards=bool(payload.get("sync_cards", True)),
                     dedup_sent=True,
                     outbox_id=entry_id,
@@ -240,7 +247,7 @@ async def process_notification_outbox(
                     session,
                     bot,
                     booking,
-                    exclude_ids=payload.get("exclude_ids"),
+                    exclude_ids=exclude_ids,
                     sync_cards=bool(payload.get("sync_cards", True)),
                     dedup_sent=True,
                     outbox_id=entry_id,

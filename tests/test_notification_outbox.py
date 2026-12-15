@@ -1456,3 +1456,59 @@ async def test_uneditable_master_claim_pruned_and_reassigned_decliner_gets_cance
     edited_301 = [c.kwargs for c in cancel_bot.edit_message_text.await_args_list if c.kwargs.get("chat_id") == 301]
     assert len(edited_301) == 1
     assert "отменена" in edited_301[0]["text"].lower()
+
+
+@pytest.mark.asyncio
+async def test_malformed_outbox_payload_null_lists_and_non_dict_quarantined(db_session, monkeypatch):
+    from notifiers.outbox_worker import process_notification_outbox
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
+    masters[0].telegram_id = 301
+    await db_session.commit()
+
+    created = await create_booking(
+        db_session,
+        999000101,
+        "Света",
+        "+79991112255",
+        masters[0].id,
+        1,
+        get_salon_now().date() + timedelta(days=5),
+        time(17, 0),
+        outbox_event_type=None,
+    )
+    confirm_res = await confirm_booking(db_session, created.booking.id, 9001, enqueue_outbox=False)
+    assert confirm_res.booking.status == "confirmed"
+
+    # 1) Dict with null list fields + failing delivery -> repairs lists & increments attempts cleanly
+    null_row = NotificationOutbox(
+        event_type="booking_confirmed",
+        booking_id=created.booking.id,
+        payload_json='{"handled_keys": null, "permanent_errors": null}',
+        status="pending",
+    )
+    # 2) Non-dict JSON -> immediately quarantined as failed without blocking valid rows
+    corrupt_row = NotificationOutbox(
+        event_type="booking_confirmed",
+        booking_id=created.booking.id,
+        payload_json='["corrupt-array"]',
+        status="pending",
+    )
+    db_session.add_all([null_row, corrupt_row])
+    await db_session.commit()
+
+    failing_bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=RuntimeError("temporary network failure")),
+        edit_message_text=AsyncMock(),
+    )
+    await process_notification_outbox(db_session, failing_bot)
+
+    await db_session.refresh(null_row)
+    await db_session.refresh(corrupt_row)
+    assert null_row.status == "pending"
+    assert null_row.attempts == 1
+    assert '"handled_keys": []' in null_row.payload_json
+    assert '"permanent_errors": []' in null_row.payload_json
+    assert corrupt_row.status == "failed"
+    assert corrupt_row.last_error == "Invalid outbox payload_json structure"

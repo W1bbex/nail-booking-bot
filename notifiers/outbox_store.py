@@ -25,6 +25,38 @@ def _utc_now_naive() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def parse_outbox_payload(raw_json: Optional[str]) -> Tuple[Dict[str, Any], bool]:
+    """Safely parse outbox payload_json into a dict and report whether its top-level structure is valid."""
+    if raw_json is None or not str(raw_json).strip():
+        return {}, True
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError:
+        return {}, False
+    if not isinstance(parsed, dict):
+        return {}, False
+    return parsed, True
+
+
+def extract_str_list(payload: Dict[str, Any], key: str) -> Tuple[List[str], bool]:
+    """Extract a list of strings from payload[key], returning (items, needed_repair)."""
+    if key not in payload:
+        return [], False
+    raw = payload.get(key)
+    if not isinstance(raw, list):
+        return [], True
+    cleaned = [x for x in raw if isinstance(x, str)]
+    return cleaned, len(cleaned) != len(raw)
+
+
+def extract_int_list(payload: Dict[str, Any], key: str) -> Optional[List[int]]:
+    """Extract an optional list of ints from payload[key], returning None if missing or non-list."""
+    raw = payload.get(key)
+    if not isinstance(raw, list):
+        return None
+    return [x for x in raw if isinstance(x, int) and not isinstance(x, bool)]
+
+
 def _normalize_utc_iso(value: Any) -> Optional[str]:
     if isinstance(value, datetime):
         dt = value
@@ -364,22 +396,25 @@ async def sync_outbox_delivery(
         if row.status != "processing" or cur_lease != exp_lease:
             return False
 
-    payload_changed = False
-    try:
-        payload = json.loads(row.payload_json or "{}")
-        if not isinstance(payload, dict):
-            payload = {}
-    except ValueError:
-        payload = {}
+    payload, valid_payload = parse_outbox_payload(row.payload_json)
+    payload_changed = not valid_payload
+
+    prev_key_list, keys_repaired = extract_str_list(payload, "handled_keys")
+    if keys_repaired:
+        payload["handled_keys"] = prev_key_list
+        payload_changed = True
 
     if handled_keys:
-        prev_keys = {str(x) for x in payload.get("handled_keys", []) if isinstance(x, str)}
+        prev_keys = set(prev_key_list)
         merged_keys = sorted(prev_keys | handled_keys)
         if merged_keys != payload.get("handled_keys"):
             payload["handled_keys"] = merged_keys
             payload_changed = True
 
-    stored_perm = [str(x) for x in payload.get("permanent_errors", []) if isinstance(x, str)]
+    stored_perm, perm_repaired = extract_str_list(payload, "permanent_errors")
+    if perm_repaired:
+        payload["permanent_errors"] = stored_perm
+        payload_changed = True
     if permanent_errors:
         for err_msg in permanent_errors:
             if err_msg not in stored_perm:
