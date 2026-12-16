@@ -10,7 +10,6 @@ from typing import AsyncGenerator
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -92,6 +91,7 @@ import core.config as core_config  # noqa: E402
 from api.app import app  # noqa: E402
 from core.config import settings  # noqa: E402
 from core.database import get_db  # noqa: E402
+from core.db_transactions import configure_sqlite_engine  # noqa: E402
 from core.models import Base, Master, Service, User  # noqa: E402
 
 # In-memory test SQLite DB
@@ -104,13 +104,12 @@ test_engine = create_async_engine(
     connect_args={"check_same_thread": False},
 )
 TestingSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)
-
-
-@event.listens_for(test_engine.sync_engine, "connect")
-def _set_test_sqlite_pragma(dbapi_connection, _connection_record):
-    cursor = dbapi_connection.cursor()
-    cursor.execute("PRAGMA foreign_keys=ON")
-    cursor.close()
+configure_sqlite_engine(
+    test_engine.sync_engine,
+    enable_wal=False,
+    busy_timeout_ms=0,
+    enable_immediate=False,
+)
 
 
 @pytest.fixture(autouse=True)

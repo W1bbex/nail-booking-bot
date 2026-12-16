@@ -7,7 +7,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import ColumnElement
 
-from core.booking_lock import booking_lock
 from core.booking_service import (
     _add_outbox_event,
     _current_salon_tz_name,
@@ -19,6 +18,7 @@ from core.booking_service import (
     get_booking_with_relations,
 )
 from core.config import get_salon_now, get_salon_timezone, settings
+from core.db_transactions import serializable_write
 from core.logger import setup_logger
 from core.models import Booking
 from core.schedule_service import get_free_active_masters
@@ -261,7 +261,7 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
     notifications_to_send: List[Tuple[str, Dict[str, Any]]] = []
     has_bot = bool(bot)
 
-    async with booking_lock:
+    async with serializable_write(session, exclusive=True):
         now_m = get_salon_now()
         cur_tz = _current_salon_tz_name()
         ceiling = _wall_candidate_ceiling(now_m, cur_tz)

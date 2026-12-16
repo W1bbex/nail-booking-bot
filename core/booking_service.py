@@ -9,7 +9,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from core.booking_lock import booking_lock
 from core.config import (
     convert_salon_naive_datetime,
     get_salon_now,
@@ -18,6 +17,7 @@ from core.config import (
     salon_local_to_utc,
     settings,
 )
+from core.db_transactions import booking_record_write, date_lock_key, serializable_write
 from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import (
@@ -282,7 +282,7 @@ async def rebase_active_deadlines_for_timezone(
     new_tz_name: str,
 ) -> int:
     """Re-anchor open assignment and reassign deadlines after a studio timezone change."""
-    async with booking_lock:
+    async with serializable_write(session, exclusive=True):
         rows = list(
             (
                 await session.execute(
@@ -700,7 +700,7 @@ async def create_booking_from_request(
     booking_date, start_time = request.booking_date, request.start_time
     comment = request.comment
     auto_confirm = options.auto_confirm
-    async with booking_lock:
+    async with serializable_write(session, keys=(date_lock_key(booking_date),)):
         existing_idem, existing_booking = await _find_idempotent_replay(
             session, client_telegram_id, options.idempotency_key, options.idempotency_hash
         )
@@ -860,13 +860,7 @@ async def cancel_booking(
     enqueue_outbox: bool = True,
     expected_version: Optional[str] = None,
 ) -> BookingMutationResult:
-    async with booking_lock:
-        res = await session.execute(
-            select(Booking)
-            .options(selectinload(Booking.client_user), selectinload(Booking.master), selectinload(Booking.service))
-            .where(Booking.id == booking_id)
-        )
-        booking = res.scalar_one_or_none()
+    async with booking_record_write(session, booking_id) as booking:
         if not booking:
             raise EntityNotFoundError("Запись не найдена")
 
@@ -931,13 +925,7 @@ async def confirm_booking(
     if not settings.is_admin(admin_telegram_id):
         raise DomainPermissionError("Действие разрешено только администратору или мастеру")
 
-    async with booking_lock:
-        res = await session.execute(
-            select(Booking)
-            .options(selectinload(Booking.client_user), selectinload(Booking.master), selectinload(Booking.service))
-            .where(Booking.id == booking_id)
-        )
-        booking = res.scalar_one_or_none()
+    async with booking_record_write(session, booking_id) as booking:
         if not booking:
             raise EntityNotFoundError("Запись не найдена")
 
@@ -988,13 +976,7 @@ async def complete_booking(
     if not settings.is_admin(admin_telegram_id):
         raise DomainPermissionError("Действие разрешено только администратору или мастеру")
 
-    async with booking_lock:
-        res = await session.execute(
-            select(Booking)
-            .options(selectinload(Booking.client_user), selectinload(Booking.master), selectinload(Booking.service))
-            .where(Booking.id == booking_id)
-        )
-        booking = res.scalar_one_or_none()
+    async with booking_record_write(session, booking_id) as booking:
         if not booking:
             raise EntityNotFoundError("Запись не найдена")
 

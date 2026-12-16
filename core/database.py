@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncGenerator
 
-from sqlalchemy import event, select, text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from core.config import settings
+from core.db_transactions import configure_sqlite_engine
 from core.logger import setup_logger
 from core.models import Master, Service, to_money
 
@@ -20,15 +21,7 @@ logger = setup_logger("database")
 
 engine = create_async_engine(settings.database_url, echo=False, hide_parameters=True)
 async_session_maker = async_sessionmaker(engine, expire_on_commit=False)
-
-
-@event.listens_for(engine.sync_engine, "connect")
-def set_sqlite_pragma(dbapi_connection, _connection_record):
-    cursor = dbapi_connection.cursor()
-    cursor.execute("PRAGMA journal_mode=WAL")
-    cursor.execute("PRAGMA busy_timeout=30000")
-    cursor.execute("PRAGMA foreign_keys=ON")
-    cursor.close()
+configure_sqlite_engine(engine.sync_engine)
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

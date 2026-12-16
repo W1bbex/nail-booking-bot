@@ -4,9 +4,7 @@ from typing import Optional, Tuple
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
-from core.booking_lock import booking_lock
 from core.booking_service import (
     BookingMutationResult,
     MasterActionResult,
@@ -27,6 +25,7 @@ from core.booking_service import (
     calculate_assignment_deadline,
 )
 from core.config import get_salon_now, settings
+from core.db_transactions import booking_record_write
 from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import (
@@ -115,7 +114,7 @@ async def claim_booking_by_master(
     *,
     enqueue_outbox: bool = True,
 ) -> MasterActionResult:
-    async with booking_lock:
+    async with booking_record_write(session, booking_id) as booking:
         master = (
             await session.execute(
                 select(Master).where(
@@ -128,17 +127,6 @@ async def claim_booking_by_master(
         if not master:
             return MasterActionResult(ok=False, message="Вы не зарегистрированы как мастер студии")
 
-        booking = (
-            await session.execute(
-                select(Booking)
-                .options(
-                    selectinload(Booking.client_user),
-                    selectinload(Booking.master),
-                    selectinload(Booking.service),
-                )
-                .where(Booking.id == booking_id)
-            )
-        ).scalar_one_or_none()
         if not booking:
             return MasterActionResult(ok=False, message="Запись не найдена", stale_card=True)
 
@@ -416,7 +404,7 @@ async def decline_booking_by_master(
     enqueue_outbox: bool = True,
     expected_version: Optional[str] = None,
 ) -> MasterActionResult:
-    async with booking_lock:
+    async with booking_record_write(session, booking_id) as booking:
         master = (
             await session.execute(
                 select(Master).where(
@@ -428,17 +416,6 @@ async def decline_booking_by_master(
         if not master:
             return MasterActionResult(ok=False, message="Вы не зарегистрированы как мастер студии")
 
-        booking = (
-            await session.execute(
-                select(Booking)
-                .options(
-                    selectinload(Booking.client_user),
-                    selectinload(Booking.master),
-                    selectinload(Booking.service),
-                )
-                .where(Booking.id == booking_id)
-            )
-        ).scalar_one_or_none()
         if not booking:
             return MasterActionResult(ok=False, message="Запись не найдена", stale_card=True)
 
@@ -500,18 +477,7 @@ async def client_accept_any_master(
     *,
     enqueue_outbox: bool = True,
 ) -> MasterActionResult:
-    async with booking_lock:
-        booking = (
-            await session.execute(
-                select(Booking)
-                .options(
-                    selectinload(Booking.client_user),
-                    selectinload(Booking.master),
-                    selectinload(Booking.service),
-                )
-                .where(Booking.id == booking_id)
-            )
-        ).scalar_one_or_none()
+    async with booking_record_write(session, booking_id) as booking:
         if not booking:
             return MasterActionResult(ok=False, message="Запись не найдена")
 
@@ -604,18 +570,7 @@ async def admin_reassign_booking(
     if not settings.is_admin(admin_telegram_id):
         raise DomainPermissionError("Действие разрешено только администраторам")
 
-    async with booking_lock:
-        booking = (
-            await session.execute(
-                select(Booking)
-                .options(
-                    selectinload(Booking.client_user),
-                    selectinload(Booking.master),
-                    selectinload(Booking.service),
-                )
-                .where(Booking.id == booking_id)
-            )
-        ).scalar_one_or_none()
+    async with booking_record_write(session, booking_id) as booking:
         if not booking:
             raise EntityNotFoundError("Запись не найдена")
 
@@ -708,18 +663,7 @@ async def client_reassign_booking(
     expected_duration_minutes: Optional[int] = None,
 ) -> BookingMutationResult:
     """Atomically replace a booking in awaiting_client_choice with a new master/time selection."""
-    async with booking_lock:
-        booking = (
-            await session.execute(
-                select(Booking)
-                .options(
-                    selectinload(Booking.client_user),
-                    selectinload(Booking.master),
-                    selectinload(Booking.service),
-                )
-                .where(Booking.id == booking_id)
-            )
-        ).scalar_one_or_none()
+    async with booking_record_write(session, booking_id, extra_dates=(booking_date,)) as booking:
         if not booking:
             raise EntityNotFoundError("Запись не найдена")
 

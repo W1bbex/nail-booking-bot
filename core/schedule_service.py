@@ -8,9 +8,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from core.booking_lock import booking_lock
 from core.catalog_service import get_all_masters
 from core.config import get_salon_now, settings
+from core.db_transactions import date_lock_key, serializable_write
 from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import (
@@ -148,7 +148,7 @@ async def block_time_interval(
     if block_date == now_dt.date() and end_time <= now_dt.time():
         raise ValueError("Нельзя установить перерыв в прошедшем времени")
 
-    async with booking_lock:
+    async with serializable_write(session, keys=(date_lock_key(block_date),)):
         master = (await session.execute(
             select(Master).where(Master.id == master_id, Master.archived_at.is_(None))
         )).scalar_one_or_none()
@@ -231,7 +231,7 @@ async def block_all_masters_time_interval(
     if block_date == now_dt.date() and end_time <= now_dt.time():
         raise ValueError("Нельзя установить перерыв в прошедшем времени")
 
-    async with booking_lock:
+    async with serializable_write(session, keys=(date_lock_key(block_date),)):
         masters = await get_all_masters(session, include_inactive=False)
         if not masters:
             raise ValueError("Нет активных мастеров для блокировки времени")
@@ -334,10 +334,20 @@ async def unblock_time_interval(
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Разблокировка времени доступна только администраторам")
 
-    async with booking_lock:
+    peek_date = expected_date
+    if peek_date is None:
+        peek_date = (
+            await session.execute(
+                select(BlockedInterval.booking_date).where(BlockedInterval.id == interval_id)
+            )
+        ).scalar_one_or_none()
+    lock_keys = [date_lock_key(peek_date)] if peek_date is not None else [f"block:{interval_id}"]
+
+    async with serializable_write(session, keys=lock_keys):
         res = await session.execute(
             select(BlockedInterval)
             .options(selectinload(BlockedInterval.master))
+            .execution_options(populate_existing=True)
             .where(BlockedInterval.id == interval_id)
         )
         interval = res.scalar_one_or_none()

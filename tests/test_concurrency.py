@@ -438,3 +438,163 @@ async def test_create_booking_maps_client_overlap_trigger_to_conflict_error(
             booking_date=target_date,
             start_time=time(10, 30),
         )
+
+
+@pytest.mark.asyncio
+async def test_independent_dates_acquire_distinct_locks_without_blocking(tmp_path):
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from core.db_transactions import configure_sqlite_engine, date_lock_key, serializable_write
+    from core.models import Base
+
+    db_file = tmp_path / "independent_dates.db"
+    file_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    configure_sqlite_engine(file_engine.sync_engine)
+    async with file_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(file_engine, expire_on_commit=False)
+    date_a = date.today() + timedelta(days=3)
+    date_b = date.today() + timedelta(days=4)
+    entered_a = asyncio.Event()
+    entered_b = asyncio.Event()
+    release_a = asyncio.Event()
+
+    async def hold_date_a() -> None:
+        async with session_factory() as s_a:
+            async with serializable_write(s_a, keys=(date_lock_key(date_a),)):
+                entered_a.set()
+                await release_a.wait()
+
+    async def enter_date_b() -> None:
+        await entered_a.wait()
+        from core.db_transactions import transaction_manager
+
+        async with transaction_manager.scoped_lock(keys=(date_lock_key(date_b),)):
+            entered_b.set()
+
+    try:
+        t_a = asyncio.create_task(hold_date_a())
+        t_b = asyncio.create_task(enter_date_b())
+        await asyncio.wait_for(entered_b.wait(), timeout=2.0)
+        assert entered_b.is_set()
+        release_a.set()
+        await asyncio.gather(t_a, t_b)
+    finally:
+        await file_engine.dispose()
+
+
+def _mp_booking_worker(
+    base_dir_str: str,
+    db_path_str: str,
+    slot_date_iso: str,
+    client_id: int,
+    master_id: int,
+    service_id: int,
+) -> tuple[str, str]:
+    import os
+    from pathlib import Path
+
+    os.environ["NAIL_BASE_DIR"] = base_dir_str
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from core.booking_service import create_booking
+    from core.db_transactions import configure_sqlite_engine
+    from core.exceptions import BookingConflictError
+
+    async def _run() -> tuple[str, str]:
+        eng = create_async_engine(f"sqlite+aiosqlite:///{Path(db_path_str).as_posix()}")
+        configure_sqlite_engine(eng.sync_engine)
+        sm = async_sessionmaker(eng, expire_on_commit=False)
+        try:
+            async with sm() as s:
+                res = await create_booking(
+                    session=s,
+                    client_telegram_id=client_id,
+                    client_name=f"MP Client {client_id}",
+                    client_phone=f"+7999{client_id % 10000000:07d}",
+                    master_id=master_id,
+                    service_id=service_id,
+                    booking_date=date.fromisoformat(slot_date_iso),
+                    start_time=time(14, 0),
+                )
+                return ("ok", str(res.booking.id))
+        except BookingConflictError as exc:
+            return ("conflict", str(exc))
+        except Exception as exc:
+            return ("error", repr(exc))
+        finally:
+            await eng.dispose()
+
+    return asyncio.run(_run())
+
+
+def test_multiprocess_sqlite_wal_prevents_double_booking(tmp_path):
+    import json
+    import multiprocessing
+
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    cfg = {
+        "salon": {"name": "Nail Atelier", "timezone": "Europe/Moscow"},
+        "server": {"host": "127.0.0.1", "port": 8080},
+        "booking": {
+            "slot_step_minutes": 30,
+            "work_start_hour": 10,
+            "work_end_hour": 21,
+            "horizon_days": 14,
+            "allow_client_cancel_hours": 2,
+            "min_lead_minutes": 30,
+        },
+        "admin_telegram_ids": [],
+        "initial_masters": [],
+        "initial_services": [],
+    }
+    (runtime_dir / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    (runtime_dir / ".env").write_text("BOT_TOKEN=123456789:AAFakeTestToken\n", encoding="utf-8")
+
+    db_file = tmp_path / "mp_studio.db"
+
+    async def _seed_db() -> None:
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        from core.db_transactions import configure_sqlite_engine
+        from core.models import Base, Master, Service
+
+        eng = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+        configure_sqlite_engine(eng.sync_engine)
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        sm = async_sessionmaker(eng, expire_on_commit=False)
+        async with sm() as s:
+            s.add(Master(id=1, full_name="Мастер 1", specialization="Топ", experience_years=5, is_active=True))
+            s.add(Service(id=1, category="Маникюр", name="Комплекс", duration_minutes=60, price=2000, is_active=True))
+            await s.commit()
+        await eng.dispose()
+
+    asyncio.run(_seed_db())
+
+    ctx = multiprocessing.get_context("spawn")
+    conflict_day = (date.today() + timedelta(days=5)).isoformat()
+    with ctx.Pool(processes=4) as pool:
+        same_slot_outcomes = pool.starmap(
+            _mp_booking_worker,
+            [
+                (str(runtime_dir), str(db_file), conflict_day, 999100001 + i, 1, 1)
+                for i in range(4)
+            ],
+        )
+        distinct_days = [(date.today() + timedelta(days=6 + i)).isoformat() for i in range(4)]
+        distinct_outcomes = pool.starmap(
+            _mp_booking_worker,
+            [
+                (str(runtime_dir), str(db_file), distinct_days[i], 999200001 + i, 1, 1)
+                for i in range(4)
+            ],
+        )
+
+    assert [k for k, _ in same_slot_outcomes].count("ok") == 1, same_slot_outcomes
+    assert [k for k, _ in same_slot_outcomes].count("conflict") == 3, same_slot_outcomes
+    assert [k for k, _ in same_slot_outcomes].count("error") == 0, same_slot_outcomes
+    assert [k for k, _ in distinct_outcomes].count("ok") == 4, distinct_outcomes
+    assert [k for k, _ in distinct_outcomes].count("error") == 0, distinct_outcomes

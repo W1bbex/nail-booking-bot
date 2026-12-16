@@ -7,8 +7,8 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_lock import booking_lock
 from core.config import settings
+from core.db_transactions import serializable_write
 from core.exceptions import EntityNotFoundError
 from core.logger import setup_logger
 from core.models import (
@@ -117,7 +117,7 @@ async def update_master(
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
 
-    async with booking_lock:
+    async with serializable_write(session, exclusive=True):
         res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
         master = res.scalar_one_or_none()
         if not master:
@@ -159,7 +159,7 @@ async def toggle_master_active(
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
 
-    async with booking_lock:
+    async with serializable_write(session, exclusive=True):
         res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
         master = res.scalar_one_or_none()
         if not master:
@@ -184,7 +184,7 @@ async def delete_master(
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Удаление мастера доступно только администраторам")
 
-    async with booking_lock:
+    async with serializable_write(session, exclusive=True):
         res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
         master = res.scalar_one_or_none()
         if not master:
@@ -281,7 +281,7 @@ async def update_service(
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
 
-    async with booking_lock:
+    async with serializable_write(session, exclusive=True):
         res = await session.execute(select(Service).where(Service.id == service_id, Service.archived_at.is_(None)))
         service = res.scalar_one_or_none()
         if not service:
@@ -328,7 +328,7 @@ async def delete_service(
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Удаление услуги доступно только администраторам")
 
-    async with booking_lock:
+    async with serializable_write(session, exclusive=True):
         res = await session.execute(select(Service).where(Service.id == service_id, Service.archived_at.is_(None)))
         service = res.scalar_one_or_none()
         if not service:
@@ -366,7 +366,7 @@ async def update_service_price(
     if money_price <= 0:
         raise ValueError("Цена услуги должна быть больше нуля")
 
-    async with booking_lock:
+    async with serializable_write(session, exclusive=True):
         res = await session.execute(
             select(Service).where(Service.id == service_id, Service.archived_at.is_(None))
         )
@@ -391,7 +391,7 @@ async def toggle_service_active(
     if not settings.is_admin(admin_telegram_id):
         raise PermissionError("Действие разрешено только администраторам")
 
-    async with booking_lock:
+    async with serializable_write(session, exclusive=True):
         res = await session.execute(
             select(Service).where(Service.id == service_id, Service.archived_at.is_(None))
         )
