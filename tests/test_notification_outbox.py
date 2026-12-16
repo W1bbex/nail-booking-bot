@@ -1585,3 +1585,104 @@ async def test_malformed_outbox_payload_null_lists_and_non_dict_quarantined(db_s
     assert '"permanent_errors": []' in null_row.payload_json
     assert corrupt_row.status == "failed"
     assert corrupt_row.last_error == "Invalid outbox payload_json structure"
+
+
+@pytest.mark.asyncio
+async def test_outbox_typed_snapshot_and_delivery_outcome_helpers(db_session):
+    from notifiers.outbox_store import (
+        BookingStalenessSnapshot,
+        OutboxDeliveryOutcome,
+        enqueue_notification,
+        is_booking_event_stale,
+        sync_outbox_delivery_outcome,
+    )
+
+    target_date = get_salon_now().date() + timedelta(days=4)
+    created = await create_booking(
+        db_session,
+        999000101,
+        "Мария",
+        "+79991112266",
+        1,
+        1,
+        target_date,
+        time(14, 0),
+        outbox_event_type=None,
+    )
+    booking = created.booking
+    snap = BookingStalenessSnapshot.from_booking(booking)
+    assert is_booking_event_stale("booking_created", {}, snap) is False
+    assert is_booking_event_stale("booking_confirmed", {}, snap) is True
+
+    entry = await enqueue_notification(db_session, "booking_created", booking.id, {})
+    ok = await sync_outbox_delivery_outcome(
+        db_session,
+        booking.id,
+        "booking_created",
+        OutboxDeliveryOutcome(errors=[], handled_keys={"admin:1"}, permanent_errors=[]),
+        outbox_id=entry.id,
+    )
+    assert ok is True
+    await db_session.refresh(entry)
+    assert entry.status == "sent"
+    assert '"handled_keys": ["admin:1"]' in entry.payload_json
+
+
+@pytest.mark.asyncio
+async def test_outbox_worker_registry_and_unknown_event_handling(db_session, monkeypatch):
+    from notifiers import booking_notifier, outbox_worker
+    from notifiers.outbox_store import enqueue_notification
+
+    expected_events = {
+        "booking_created",
+        "manual_booking_created",
+        "booking_confirmed",
+        "booking_cancelled",
+        "booking_reassigned",
+        "booking_completed",
+        "booking_claimed",
+        "booking_declined",
+        "client_accepted_any_master",
+        "booking_awaiting_broadcast",
+        "booking_auto_assigned",
+        "booking_expired_cancelled",
+    }
+    assert expected_events <= set(outbox_worker._EVENT_HANDLERS.keys())
+    for fn_name in (
+        "notify_booking_created",
+        "notify_booking_confirmed",
+        "notify_booking_cancelled",
+        "notify_manual_booking_created",
+        "notify_booking_reassigned",
+        "notify_booking_completed",
+        "notify_client_accepted_any_master",
+        "notify_master_claimed",
+        "notify_master_declined",
+        "notify_booking_awaiting_broadcast",
+        "notify_booking_auto_assigned",
+        "notify_booking_expired_cancelled",
+        "dispatch_expired_booking_notifications",
+        "sync_booking_messages",
+    ):
+        assert callable(getattr(booking_notifier, fn_name))
+
+    created = await create_booking(
+        db_session,
+        999000101,
+        "Алиса",
+        "+79991112277",
+        1,
+        1,
+        get_salon_now().date() + timedelta(days=5),
+        time(15, 0),
+        outbox_event_type=None,
+    )
+    unknown_row = await enqueue_notification(db_session, "nonexistent_event_type", created.booking.id, {})
+    dummy_bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
+    monkeypatch.setattr(booking_notifier, "notification_booking_confirmed", lambda _b: "ok")
+    processed = await outbox_worker.process_notification_outbox(db_session, dummy_bot)
+    assert processed == 1
+    await db_session.refresh(unknown_row)
+    assert unknown_row.status == "failed"
+    assert unknown_row.last_error == "Unknown event_type: nonexistent_event_type"
+
