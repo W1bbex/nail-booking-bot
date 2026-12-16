@@ -2,78 +2,9 @@
  * Nail Atelier — Telegram Mini App Client Engine
  */
 
-function escapeHtml(str) {
-  if (str === null || str === undefined) return "";
-  return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
-}
-
-function sanitizeImageUrl(url) {
-  if (!url || typeof url !== "string") return null;
-  try {
-    const parsed = new URL(url, window.location.origin);
-    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-      return parsed.href;
-    }
-  } catch (_) {}
-  return null;
-}
-
-function getSalonTimezone() {
-  const appObj = (typeof window !== "undefined" && window.app)
-    ? window.app
-    : (typeof globalThis !== "undefined" ? globalThis.app : null);
-  const tz = appObj?.state?.salonInfo?.salon?.timezone || appObj?.state?.salonInfo?.timezone;
-  return (typeof tz === "string" && tz.trim()) ? tz.trim() : "Europe/Moscow";
-}
-
-function getLocalDateString(d = new Date(), timeZone = getSalonTimezone()) {
-  try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).formatToParts(d);
-    const map = {};
-    for (const part of parts) {
-      if (part.type === "year" || part.type === "month" || part.type === "day") {
-        map[part.type] = part.value;
-      }
-    }
-    if (map.year && map.month && map.day) {
-      return `${map.year}-${map.month}-${map.day}`;
-    }
-  } catch (_) {}
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-
-function addDaysToIsoDate(isoDate, offsetDays) {
-  const [y, m, d] = isoDate.split("-").map(Number);
-  const utc = new Date(Date.UTC(y, m - 1, d + offsetDays));
-  const year = utc.getUTCFullYear();
-  const month = String(utc.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(utc.getUTCDate()).padStart(2, "0");
-  return {
-    iso: `${year}-${month}-${day}`,
-    weekdayIndex: utc.getUTCDay(),
-    day: utc.getUTCDate(),
-    monthIndex: utc.getUTCMonth(),
-  };
-}
-
 const tg = window.Telegram?.WebApp;
 // The application may be served below a reverse-proxy path.
-const miniAppPath = window.location.pathname;
-const miniAppIndex = miniAppPath.lastIndexOf("/miniapp/");
-const appPrefix = miniAppIndex >= 0 ? miniAppPath.slice(0, miniAppIndex) : "";
+const appPrefix = resolveMiniAppPrefix(window.location.pathname);
 try {
   tg?.ready();
   tg?.expand();
@@ -349,53 +280,15 @@ const app = {
   },
 
   async apiRequest(path, options = {}) {
-    const headers = {
-      "Content-Type": "application/json",
-      ...(options.headers || {}),
-    };
-
-    if (tg?.initData) {
-      headers["X-Telegram-Init-Data"] = tg.initData;
-    } else if (this.state.isDev) {
-      headers["X-Dev-User-Id"] = this.state.devUserId;
-    }
-
-    const response = await fetch(`${appPrefix}${path}`, { ...options, headers });
-    if (!response.ok) {
-      let detail = "Ошибка сервера";
-      try {
-        const errJson = await response.json();
-        detail = errJson.detail || detail;
-        if (Array.isArray(detail)) {
-          detail = detail.map((e) => e.msg || JSON.stringify(e)).join(", ");
-        }
-      } catch (_) {}
-      const err = new Error(detail);
-      err.status = response.status;
-      err.detail = detail;
-      throw err;
-    }
-    return response.json();
+    return requestMiniAppApi(appPrefix, path, options, {
+      tg,
+      isDev: this.state.isDev,
+      devUserId: this.state.devUserId,
+    });
   },
 
   confirmAction(message, onConfirm) {
-    const webApp = window.Telegram?.WebApp;
-    const canShowNative =
-      typeof webApp?.showConfirm === "function" &&
-      (typeof webApp.isVersionAtLeast !== "function" || webApp.isVersionAtLeast("6.2"));
-    if (canShowNative) {
-      try {
-        webApp.showConfirm(message, (ok) => {
-          if (ok) onConfirm();
-        });
-        return;
-      } catch (_) {
-        // Fallback to browser confirm when native WebApp dialog is unsupported
-      }
-    }
-    if (typeof confirm === "function" && confirm(message)) {
-      onConfirm();
-    }
+    confirmMiniAppAction(message, onConfirm);
   },
 
   async loadInitialData() {

@@ -119,11 +119,10 @@ def test_miniapp_date_helpers_follow_salon_timezone():
     if not node_bin:
         pytest.skip("Node.js runtime not installed")
 
-    app_js = (Path(__file__).resolve().parents[1] / "miniapp" / "app.js").read_text(encoding="utf-8")
+    date_utils_js = (Path(__file__).resolve().parents[1] / "miniapp" / "date_utils.js").read_text(encoding="utf-8")
     # Evaluate only the pure helper functions without browser DOM dependencies
-    prefix = app_js.split("const tg =", 1)[0]
     script = (
-        f"{prefix}\n"
+        f"{date_utils_js}\n"
         "globalThis.app = { state: { salonInfo: { salon: { timezone: 'Asia/Vladivostok' } } } };\n"
         "const instant = new Date('2026-11-20T15:00:00.000Z');\n"
         "const today = getLocalDateString(instant);\n"

@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 
 MINIAPP_DIR = Path(__file__).resolve().parents[1] / "miniapp"
+CORE_SCRIPTS = ("date_utils.js", "api_client.js")
 ALL_MODULES = (
+    "client_catalog.js",
     "client_booking.js",
     "client_bookings.js",
     "admin.js",
@@ -29,10 +31,21 @@ def _run_miniapp_node(
     if not node_bin:
         pytest.skip("Node.js runtime not installed")
 
+    ordered_modules = list(modules)
+    if "client_booking.js" in ordered_modules and "client_catalog.js" not in ordered_modules:
+        if (MINIAPP_DIR / "client_catalog.js").is_file():
+            idx = ordered_modules.index("client_booking.js")
+            ordered_modules.insert(idx, "client_catalog.js")
+
+    core_js = "\n".join((MINIAPP_DIR / name).read_text(encoding="utf-8") for name in CORE_SCRIPTS)
     app_js = (MINIAPP_DIR / "app.js").read_text(encoding="utf-8")
     app_core = app_js.split("// Start application on DOM content loaded", 1)[0]
-    module_js = "\n".join((MINIAPP_DIR / name).read_text(encoding="utf-8") for name in modules)
-    full_script = f"{preamble}\n{app_core}\n{module_js}\n{script_body}"
+    module_js = "\n".join(
+        (MINIAPP_DIR / name).read_text(encoding="utf-8")
+        for name in ordered_modules
+        if name not in CORE_SCRIPTS and (MINIAPP_DIR / name).is_file()
+    )
+    full_script = f"{preamble}\n{core_js}\n{app_core}\n{module_js}\n{script_body}"
     res = subprocess.run(
         [node_bin, "-"],
         input=full_script,
@@ -103,12 +116,30 @@ globalThis.fetch = async (url) => {
 
 def test_miniapp_scripts_expose_all_html_handlers():
     html = (MINIAPP_DIR / "index.html").read_text(encoding="utf-8")
+    local_styles = [
+        href.split("?", 1)[0]
+        for href in re.findall(r'<link\s+rel="stylesheet"\s+href="([^"]+)"', html)
+        if not href.startswith("http")
+    ]
+    assert local_styles == [
+        "styles/tokens.css",
+        "styles/base.css",
+        "styles/client.css",
+        "styles/admin.css",
+    ]
+    for css_rel in local_styles:
+        assert (MINIAPP_DIR / css_rel).is_file()
+    assert not (MINIAPP_DIR / "styles.css").exists()
+
     local_scripts = [
         src.split("?", 1)[0]
         for src in re.findall(r'<script\s+src="([^"]+)"', html)
         if not src.startswith("http")
     ]
     for expected in (
+        "date_utils.js",
+        "api_client.js",
+        "app.js",
         "client_booking.js",
         "client_bookings.js",
         "admin_services.js",
@@ -118,6 +149,8 @@ def test_miniapp_scripts_expose_all_html_handlers():
     ):
         assert expected in local_scripts
         assert (MINIAPP_DIR / expected).is_file()
+    assert local_scripts.index("date_utils.js") < local_scripts.index("app.js")
+    assert local_scripts.index("api_client.js") < local_scripts.index("app.js")
 
     referenced_methods = sorted(set(re.findall(r"\bapp\.([A-Za-z_][A-Za-z0-9_]*)\(", html)))
     assert len(referenced_methods) >= 15
