@@ -19,7 +19,7 @@ from api.schemas import (
     SalonInfoResponse,
     SlotItemResponse,
 )
-from core.booking_assignment_service import client_reassign_booking
+from core.booking_assignment_service import client_reassign_booking_from_request
 from core.booking_deadlines import is_deadline_expired, parse_declined_master_ids
 from core.booking_service import (
     BookingOptions,
@@ -308,28 +308,26 @@ async def api_reassign_booking(
     bot: Optional[Bot] = Depends(get_bot),
 ) -> dict:
     try:
-        result = await client_reassign_booking(
-            session=db,
-            booking_id=booking_id,
-            client_telegram_id=current_user.telegram_id,
-            master_id=payload.master_id,
-            service_id=payload.service_id,
-            booking_date=payload.date,
-            start_time=payload.start_time,
-            client_name=payload.client_name,
-            client_phone=payload.client_phone,
-            comment=payload.comment,
-            expected_price=payload.expected_price,
-            expected_duration_minutes=payload.expected_duration_minutes,
+        result = await client_reassign_booking_from_request(
+            db,
+            booking_id,
+            BookingRequest(
+                client_telegram_id=current_user.telegram_id,
+                client_name=payload.client_name,
+                client_phone=payload.client_phone,
+                master_id=payload.master_id,
+                service_id=payload.service_id,
+                booking_date=payload.date,
+                start_time=payload.start_time,
+                comment=payload.comment,
+                expected_price=payload.expected_price,
+                expected_duration_minutes=payload.expected_duration_minutes,
+            ),
         )
         booking = result.booking
         booking_id_val = booking.id
         booking_status = booking.status
-        declined_ids = [
-            int(x)
-            for x in (booking.declined_master_ids or "").split(",")
-            if x.strip().isdigit()
-        ]
+        declined_ids = parse_declined_master_ids(booking.declined_master_ids)
 
         full_booking = await _load_post_commit_booking(db, booking_id_val)
         response = {

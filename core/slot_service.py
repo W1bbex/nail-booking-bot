@@ -164,6 +164,146 @@ def _calculate_master_slots(
     return slots
 
 
+async def _load_active_service(session: AsyncSession, service_id: int) -> Optional[Service]:
+    return (
+        await session.execute(
+            select(Service).where(
+                Service.id == service_id,
+                Service.is_active.is_(True),
+                Service.archived_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def _load_master_schedule_data(
+    session: AsyncSession,
+    master_ids: Sequence[int],
+    target_date: date,
+    exclude_booking_id: Optional[int],
+) -> tuple[Dict[int, List[Booking]], Dict[int, List[BlockedInterval]]]:
+    booking_conditions = [
+        Booking.master_id.in_(master_ids),
+        Booking.booking_date == target_date,
+        Booking.status.in_(ACTIVE_BOOKING_STATUSES),
+    ]
+    if exclude_booking_id is not None:
+        booking_conditions.append(Booking.id != exclude_booking_id)
+
+    res_bookings = await session.execute(select(Booking).where(*booking_conditions))
+    bookings_by_master: Dict[int, List[Booking]] = defaultdict(list)
+    for b in res_bookings.scalars().all():
+        bookings_by_master[b.master_id].append(b)
+
+    res_blocks = await session.execute(
+        select(BlockedInterval).where(
+            BlockedInterval.master_id.in_(master_ids),
+            BlockedInterval.booking_date == target_date,
+        )
+    )
+    blocks_by_master: Dict[int, List[BlockedInterval]] = defaultdict(list)
+    for blk in res_blocks.scalars().all():
+        blocks_by_master[blk.master_id].append(blk)
+    return bookings_by_master, blocks_by_master
+
+
+async def _get_any_master_slots(
+    session: AsyncSession,
+    service: Service,
+    target_date: date,
+    current_dt: datetime,
+    *,
+    include_unavailable: bool,
+    ignore_lead_time: bool,
+    exclude_booking_id: Optional[int],
+    declined_slot_start: Optional[time],
+    declined_master_set: set[int],
+) -> List[Dict[str, Any]]:
+    active_masters = await get_masters_sorted_by_daily_load(session, target_date)
+    if not active_masters:
+        return []
+
+    master_ids = [m.id for m in active_masters]
+    bookings_by_master, blocks_by_master = await _load_master_schedule_data(
+        session, master_ids, target_date, exclude_booking_id
+    )
+
+    slot_map: Dict[str, Dict[str, Any]] = {}
+    for m in active_masters:
+        blocked_starts = (
+            {declined_slot_start}
+            if declined_slot_start is not None and m.id in declined_master_set
+            else None
+        )
+        m_slots = _calculate_master_slots(
+            master=m,
+            service=service,
+            existing_bookings=bookings_by_master.get(m.id, []),
+            blocked_intervals=blocks_by_master.get(m.id, []),
+            target_date=target_date,
+            current_dt=current_dt,
+            include_unavailable=include_unavailable,
+            ignore_lead_time=ignore_lead_time,
+            blocked_start_times=blocked_starts,
+        )
+        for s in m_slots:
+            st = s["start_time"]
+            is_avail = s.get("available", True)
+            if st not in slot_map or (is_avail and not slot_map[st].get("available", True)):
+                slot_copy = dict(s)
+                slot_copy["master_id"] = m.id if is_avail else 0
+                slot_copy["master_name"] = m.full_name if is_avail else ""
+                slot_map[st] = slot_copy
+
+    return [slot_map[k] for k in sorted(slot_map.keys())]
+
+
+async def _get_single_master_slots(
+    session: AsyncSession,
+    master_id: int,
+    service: Service,
+    target_date: date,
+    current_dt: datetime,
+    *,
+    include_unavailable: bool,
+    ignore_lead_time: bool,
+    exclude_booking_id: Optional[int],
+    declined_slot_start: Optional[time],
+    declined_master_set: set[int],
+) -> List[Dict[str, Any]]:
+    master = (
+        await session.execute(
+            select(Master).where(
+                Master.id == master_id,
+                Master.is_active.is_(True),
+                Master.archived_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if not master:
+        return []
+
+    bookings_by_master, blocks_by_master = await _load_master_schedule_data(
+        session, [master_id], target_date, exclude_booking_id
+    )
+    blocked_starts = (
+        {declined_slot_start}
+        if declined_slot_start is not None and master.id in declined_master_set
+        else None
+    )
+    return _calculate_master_slots(
+        master=master,
+        service=service,
+        existing_bookings=bookings_by_master.get(master_id, []),
+        blocked_intervals=blocks_by_master.get(master_id, []),
+        target_date=target_date,
+        current_dt=current_dt,
+        include_unavailable=include_unavailable,
+        ignore_lead_time=ignore_lead_time,
+        blocked_start_times=blocked_starts,
+    )
+
+
 async def get_available_slots(
     session: AsyncSession,
     master_id: Optional[int],
@@ -183,145 +323,36 @@ async def get_available_slots(
             declined_slot_start = slot_start
             declined_master_set = set(excluded_ids)
 
-    # If master_id is 0 or None, find slots across ANY active master ("Любой мастер")
-    if not master_id:
-        service = (await session.execute(
-            select(Service).where(
-                Service.id == service_id,
-                Service.is_active.is_(True),
-                Service.archived_at.is_(None),
-            )
-        )).scalar_one_or_none()
-        if service is None:
-            return []
-
-        current_dt = _resolve_slot_query_context(target_date, now_override)
-        if current_dt is None:
-            return []
-
-        active_masters = await get_masters_sorted_by_daily_load(session, target_date)
-        if not active_masters:
-            return []
-
-        master_ids = [m.id for m in active_masters]
-
-        booking_conditions = [
-            Booking.master_id.in_(master_ids),
-            Booking.booking_date == target_date,
-            Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-        ]
-        if exclude_booking_id is not None:
-            booking_conditions.append(Booking.id != exclude_booking_id)
-
-        res_bookings = await session.execute(select(Booking).where(*booking_conditions))
-        bookings_by_master: Dict[int, List[Booking]] = defaultdict(list)
-        for b in res_bookings.scalars().all():
-            bookings_by_master[b.master_id].append(b)
-
-        res_blocks = await session.execute(
-            select(BlockedInterval).where(
-                BlockedInterval.master_id.in_(master_ids),
-                BlockedInterval.booking_date == target_date,
-            )
-        )
-        blocks_by_master: Dict[int, List[BlockedInterval]] = defaultdict(list)
-        for blk in res_blocks.scalars().all():
-            blocks_by_master[blk.master_id].append(blk)
-
-        slot_map: Dict[str, Dict[str, Any]] = {}
-        for m in active_masters:
-            blocked_starts = (
-                {declined_slot_start}
-                if declined_slot_start is not None and m.id in declined_master_set
-                else None
-            )
-            m_slots = _calculate_master_slots(
-                master=m,
-                service=service,
-                existing_bookings=bookings_by_master.get(m.id, []),
-                blocked_intervals=blocks_by_master.get(m.id, []),
-                target_date=target_date,
-                current_dt=current_dt,
-                include_unavailable=include_unavailable,
-                ignore_lead_time=ignore_lead_time,
-                blocked_start_times=blocked_starts,
-            )
-            for s in m_slots:
-                st = s["start_time"]
-                is_avail = s.get("available", True)
-                if st not in slot_map:
-                    slot_copy = dict(s)
-                    slot_copy["master_id"] = m.id if is_avail else 0
-                    slot_copy["master_name"] = m.full_name if is_avail else ""
-                    slot_map[st] = slot_copy
-                elif is_avail and not slot_map[st].get("available", True):
-                    # Upgrade from unavailable to available with this free master
-                    slot_copy = dict(s)
-                    slot_copy["master_id"] = m.id
-                    slot_copy["master_name"] = m.full_name
-                    slot_map[st] = slot_copy
-
-        return [slot_map[k] for k in sorted(slot_map.keys())]
-
-    # 1. Fetch master and service
-    master = (await session.execute(
-        select(Master).where(
-            Master.id == master_id,
-            Master.is_active.is_(True),
-            Master.archived_at.is_(None),
-        )
-    )).scalar_one_or_none()
-
-    service = (await session.execute(
-        select(Service).where(
-            Service.id == service_id,
-            Service.is_active.is_(True),
-            Service.archived_at.is_(None),
-        )
-    )).scalar_one_or_none()
-
-    if not master or not service:
+    service = await _load_active_service(session, service_id)
+    if service is None:
         return []
 
-    # 2. Current time, slot step & booking horizon check before DB queries
     current_dt = _resolve_slot_query_context(target_date, now_override)
     if current_dt is None:
         return []
 
-    # 3. Fetch all active bookings for this master on this date
-    booking_conditions = [
-        Booking.master_id == master_id,
-        Booking.booking_date == target_date,
-        Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-    ]
-    if exclude_booking_id is not None:
-        booking_conditions.append(Booking.id != exclude_booking_id)
-
-    res_bookings = await session.execute(select(Booking).where(*booking_conditions))
-    existing_bookings = res_bookings.scalars().all()
-
-    # 4. Fetch blocked intervals
-    res_blocks = await session.execute(
-        select(BlockedInterval).where(
-            BlockedInterval.master_id == master_id,
-            BlockedInterval.booking_date == target_date,
+    if not master_id:
+        return await _get_any_master_slots(
+            session,
+            service,
+            target_date,
+            current_dt,
+            include_unavailable=include_unavailable,
+            ignore_lead_time=ignore_lead_time,
+            exclude_booking_id=exclude_booking_id,
+            declined_slot_start=declined_slot_start,
+            declined_master_set=declined_master_set,
         )
-    )
-    blocked_intervals = res_blocks.scalars().all()
-    blocked_starts = (
-        {declined_slot_start}
-        if declined_slot_start is not None and master.id in declined_master_set
-        else None
-    )
 
-    return _calculate_master_slots(
-        master=master,
-        service=service,
-        existing_bookings=existing_bookings,
-        blocked_intervals=blocked_intervals,
-        target_date=target_date,
-        current_dt=current_dt,
+    return await _get_single_master_slots(
+        session,
+        master_id,
+        service,
+        target_date,
+        current_dt,
         include_unavailable=include_unavailable,
         ignore_lead_time=ignore_lead_time,
-        blocked_start_times=blocked_starts,
+        exclude_booking_id=exclude_booking_id,
+        declined_slot_start=declined_slot_start,
+        declined_master_set=declined_master_set,
     )
