@@ -20,7 +20,9 @@ from core.booking_service import (
 from core.catalog_service import get_all_masters
 from core.config import get_salon_now, settings
 from core.database import get_session
+from core.exceptions import DomainError
 from core.logger import setup_logger
+from core.master_binding_service import approve_master_bind_request
 from core.schedule_service import get_blocked_intervals
 from handlers.admin_blocks import admin_blocks_router
 from handlers.admin_manual_booking import admin_manual_booking_router
@@ -38,6 +40,7 @@ from notifiers.booking_notifier import (
     notify_booking_confirmed,
     notify_booking_reassigned,
 )
+from notifiers.telegram_transport import send_telegram_message
 from ui.dashboards import (
     admin_booking_card,
     admin_schedule_dashboard,
@@ -509,6 +512,67 @@ async def cb_admin_complete(call: CallbackQuery) -> None:
         except Exception as e:
             logger.error(f"Error in cb_admin_complete: {e}", exc_info=True)
             await call.answer("Не удалось завершить запись. Попробуйте позже.", show_alert=True)
+
+
+@admin_router.callback_query(F.data.regexp(r"^admin_mbind:\d+:\d+:(approve|decline)$"))
+async def cb_admin_master_bind_decision(call: CallbackQuery) -> None:
+    if not call.from_user or not check_admin(call.from_user.id):
+        await call.answer("Доступ ограничен", show_alert=True)
+        return
+    if not call.data:
+        return
+    parts = call.data.split(":")
+    master_id = parse_callback_int(parts[1])
+    candidate_tg_id = parse_callback_int(parts[2])
+    action = parts[3]
+    if master_id is None or candidate_tg_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return
+
+    if action == "decline":
+        await safe_edit_text(
+            call.message,
+            (
+                "<b>Запрос на привязку отклонён</b>\n\n"
+                f"Мастер #{master_id} не привязан к Telegram ID <code>{candidate_tg_id}</code>."
+            ),
+            reply_markup=None,
+        )
+        await call.answer("Отклонено")
+        return
+
+    async with get_session() as session:
+        try:
+            master = await approve_master_bind_request(
+                session,
+                master_id,
+                candidate_tg_id,
+                call.from_user.id,
+            )
+            await safe_edit_text(
+                call.message,
+                (
+                    "<b>Привязка мастера подтверждена</b>\n\n"
+                    f" ├ Мастер: <b>{escape(master.full_name)}</b> (#{master.id})\n"
+                    f" └ Telegram ID: <code>{master.telegram_id}</code>"
+                ),
+                reply_markup=None,
+            )
+            if call.bot:
+                try:
+                    await send_telegram_message(
+                        call.bot,
+                        candidate_tg_id,
+                        f"<b>Доступ мастера подтверждён</b>\n\nВаш Telegram привязан к профилю «{escape(master.full_name)}».",
+                    )
+                except Exception as notify_err:
+                    logger.warning(f"Could not notify master {candidate_tg_id} after bind approval: {notify_err}")
+            await call.answer("Мастер привязан!")
+        except (DomainError, ValueError, LookupError, PermissionError) as e:
+            await call.answer(str(e)[:180], show_alert=True)
+        except Exception as e:
+            logger.error(f"Error in cb_admin_master_bind_decision: {e}", exc_info=True)
+            await call.answer("Не удалось подтвердить привязку. Попробуйте позже.", show_alert=True)
 
 
 def _read_backup_size_kb(path: Optional[Path]) -> Optional[float]:

@@ -488,7 +488,12 @@ async def test_admin_booking_cmd_with_botname_suffix(db_session, monkeypatch):
 async def test_bind_master_by_telegram_refuses_hijack_of_already_bound_master(db_session):
     from sqlalchemy import select
 
-    from core.catalog_service import bind_master_by_telegram
+    from core.exceptions import BookingConflictError
+    from core.master_binding_service import (
+        bind_master_by_invite_token,
+        create_master_bind_invite,
+        find_pending_username_bind_candidate,
+    )
     from core.models import Master, User
 
     master = Master(
@@ -502,8 +507,11 @@ async def test_bind_master_by_telegram_refuses_hijack_of_already_bound_master(db
     db_session.add(master)
     await db_session.commit()
 
-    hijacked = await bind_master_by_telegram(db_session, telegram_id=999000111, username="anna_master")
-    assert hijacked is None
+    assert await find_pending_username_bind_candidate(db_session, 999000111, "anna_master") is None
+
+    invite = await create_master_bind_invite(db_session, master.id)
+    with pytest.raises(BookingConflictError):
+        await bind_master_by_invite_token(db_session, telegram_id=999000111, raw_token=invite.token)
 
     await db_session.refresh(master)
     assert master.telegram_id == 111222333

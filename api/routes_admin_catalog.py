@@ -1,11 +1,14 @@
 from typing import List, Optional
 
+from aiogram import Bot
 from fastapi import APIRouter, Body, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.admin_common import handle_admin_service_error
+from api.dependencies import get_bot
 from api.schemas import (
     AdminMasterDeleteResponse,
+    AdminMasterInviteResponse,
     AdminMasterItem,
     AdminMasterMutationResponse,
     AdminMasterToggleResponse,
@@ -35,6 +38,8 @@ from core.catalog_service import (
     update_service_price,
 )
 from core.database import get_db
+from core.exceptions import DomainError
+from core.master_binding_service import create_master_bind_invite
 from core.models import User
 from core.security import require_admin
 
@@ -221,6 +226,7 @@ async def api_admin_create_master(
             experience_years=payload.experience_years,
             is_active=payload.is_active,
             telegram_username=payload.telegram_username,
+            telegram_id=payload.telegram_id,
             admin_telegram_id=admin_user.telegram_id,
         )
         return {
@@ -231,8 +237,9 @@ async def api_admin_create_master(
             "experience_years": master.experience_years,
             "is_active": master.is_active,
             "telegram_username": master.telegram_username,
+            "telegram_id": master.telegram_id,
         }
-    except (ValueError, PermissionError) as e:
+    except (DomainError, ValueError, PermissionError, LookupError) as e:
         raise handle_admin_service_error(e)
 
 
@@ -252,7 +259,9 @@ async def api_admin_update_master(
             experience_years=payload.experience_years,
             is_active=payload.is_active,
             telegram_username=payload.telegram_username,
+            telegram_id=payload.telegram_id,
             admin_telegram_id=admin_user.telegram_id,
+            clear_telegram_id=("telegram_id" in payload.model_fields_set and payload.telegram_id is None),
         )
         return {
             "success": True,
@@ -262,8 +271,42 @@ async def api_admin_update_master(
             "experience_years": master.experience_years,
             "is_active": master.is_active,
             "telegram_username": master.telegram_username,
+            "telegram_id": master.telegram_id,
         }
-    except (ValueError, PermissionError) as e:
+    except (DomainError, ValueError, PermissionError, LookupError) as e:
+        raise handle_admin_service_error(e)
+
+
+@router.post("/masters/{master_id}/invite", response_model=AdminMasterInviteResponse)
+async def api_admin_create_master_invite(
+    master_id: int,
+    admin_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    bot: Optional[Bot] = Depends(get_bot),
+) -> dict:
+    bot_username: Optional[str] = None
+    if bot is not None:
+        try:
+            me = await bot.get_me()
+            bot_username = getattr(me, "username", None)
+        except Exception:
+            bot_username = None
+    try:
+        invite = await create_master_bind_invite(
+            db,
+            master_id,
+            admin_user.telegram_id,
+            bot_username=bot_username,
+        )
+        return {
+            "success": True,
+            "master_id": invite.master_id,
+            "master_name": invite.master_name,
+            "token": invite.token,
+            "deep_link": invite.deep_link,
+            "expires_at": invite.expires_at.isoformat() + "Z",
+        }
+    except (DomainError, ValueError, PermissionError, LookupError) as e:
         raise handle_admin_service_error(e)
 
 

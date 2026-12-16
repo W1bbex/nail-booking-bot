@@ -1,25 +1,22 @@
-import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import List, Optional
 
-from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.db_transactions import serializable_write
 from core.exceptions import EntityNotFoundError
 from core.logger import setup_logger
+from core.master_binding_service import commit_master_telegram_binding
 from core.models import (
     ACTIVE_BOOKING_STATUSES,
     Booking,
     Master,
     Service,
-    User,
     to_money,
 )
-from core.sqlite_errors import matches_sqlite_constraint
 
 logger = setup_logger("catalog_service")
 
@@ -61,6 +58,7 @@ async def create_master(
     experience_years: int = 3,
     is_active: bool = True,
     telegram_username: Optional[str] = None,
+    telegram_id: Optional[int] = None,
     admin_telegram_id: Optional[int] = None,
 ) -> Master:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
@@ -80,6 +78,20 @@ async def create_master(
         is_active=bool(is_active),
         telegram_username=clean_tg or None,
     )
+    if telegram_id is not None:
+        async with serializable_write(session, exclusive=True):
+            session.add(master)
+            await session.flush()
+            bound = await commit_master_telegram_binding(
+                session,
+                master,
+                telegram_id,
+                clear_invite=True,
+                allow_rebind_same_master=True,
+            )
+            logger.info(f"Master #{bound.id} '{bound.full_name}' created with telegram_id={bound.telegram_id}")
+            return bound
+
     session.add(master)
     await session.commit()
     await session.refresh(master)
@@ -112,7 +124,10 @@ async def update_master(
     experience_years: Optional[int] = None,
     is_active: Optional[bool] = None,
     telegram_username: Optional[str] = None,
+    telegram_id: Optional[int] = None,
     admin_telegram_id: Optional[int] = None,
+    *,
+    clear_telegram_id: bool = False,
 ) -> Master:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
@@ -142,6 +157,20 @@ async def update_master(
         if telegram_username is not None:
             clean_tg = telegram_username.strip().lstrip("@")
             master.telegram_username = clean_tg if clean_tg else None
+        if clear_telegram_id:
+            master.telegram_id = None
+            master.bind_token_hash = None
+            master.bind_token_expires_at = None
+        elif telegram_id is not None:
+            bound = await commit_master_telegram_binding(
+                session,
+                master,
+                telegram_id,
+                clear_invite=True,
+                allow_rebind_same_master=True,
+            )
+            logger.info(f"Master #{bound.id} '{bound.full_name}' updated")
+            return bound
 
         await session.commit()
         await session.refresh(master)
@@ -407,115 +436,3 @@ async def toggle_service_active(
         await session.refresh(service)
         logger.info(f"Service #{service.id} '{service.name}' active state set to {service.is_active}")
         return service
-
-
-async def bind_master_by_telegram(
-    session: AsyncSession,
-    telegram_id: int,
-    username: Optional[str],
-) -> Optional[Master]:
-    if not username:
-        return None
-    clean_name = username.strip().lstrip("@").lower()
-    if not clean_name:
-        return None
-
-    res = await session.execute(
-        select(Master).where(
-            func.lower(func.replace(Master.telegram_username, "@", "")) == clean_name,
-            Master.archived_at.is_(None),
-        ).order_by(Master.id.desc())
-    )
-    master = res.scalars().first()
-    if not master:
-        return None
-
-    if master.telegram_id is not None and master.telegram_id != telegram_id:
-        logger.warning(
-            f"Refusing to rebind Master #{master.id} (@{clean_name}) from telegram_id {master.telegram_id} to {telegram_id}"
-        )
-        return None
-
-    existing_owner = (
-        await session.execute(
-            select(Master).where(
-                Master.telegram_id == telegram_id,
-                Master.archived_at.is_(None),
-                Master.id != master.id,
-            )
-        )
-    ).scalars().first()
-    if existing_owner is not None:
-        logger.warning(
-            f"Refusing to bind telegram_id {telegram_id} to Master #{master.id} (@{clean_name}): "
-            f"already bound to Master #{existing_owner.id}"
-        )
-        return None
-
-    master.telegram_id = telegram_id
-    user_res = await session.execute(select(User).where(User.telegram_id == telegram_id))
-    user = user_res.scalar_one_or_none()
-    if user:
-        if not settings.is_admin(telegram_id):
-            user.role = "master"
-    else:
-        user = User(
-            telegram_id=telegram_id,
-            full_name=master.full_name,
-            role="admin" if settings.is_admin(telegram_id) else "master",
-        )
-        session.add(user)
-
-    master_id = master.id
-    try:
-        await session.commit()
-    except IntegrityError as exc:
-        await session.rollback()
-        if matches_sqlite_constraint(
-            exc,
-            sqlite3.SQLITE_CONSTRAINT_UNIQUE,
-            "UNIQUE constraint failed: masters.telegram_id",
-        ):
-            logger.warning(
-                f"Concurrent bind conflict for Master #{master_id} (@{clean_name}, telegram_id={telegram_id})"
-            )
-            return None
-        if not matches_sqlite_constraint(
-            exc,
-            sqlite3.SQLITE_CONSTRAINT_UNIQUE,
-            "UNIQUE constraint failed: users.telegram_id",
-        ):
-            raise
-        master_ref = (
-            await session.execute(
-                select(Master).where(Master.id == master_id, Master.archived_at.is_(None))
-            )
-        ).scalar_one_or_none()
-        existing_user = (
-            await session.execute(select(User).where(User.telegram_id == telegram_id))
-        ).scalar_one_or_none()
-        if master_ref is None or existing_user is None:
-            raise
-        if master_ref.telegram_id is not None and master_ref.telegram_id != telegram_id:
-            return None
-        master_ref.telegram_id = telegram_id
-        if not settings.is_admin(telegram_id):
-            existing_user.role = "master"
-        try:
-            await session.commit()
-        except IntegrityError as retry_exc:
-            await session.rollback()
-            if matches_sqlite_constraint(
-                retry_exc,
-                sqlite3.SQLITE_CONSTRAINT_UNIQUE,
-                "UNIQUE constraint failed: masters.telegram_id",
-            ):
-                logger.warning(
-                    f"Concurrent bind conflict for Master #{master_id} (@{clean_name}, telegram_id={telegram_id})"
-                )
-                return None
-            raise
-        master = master_ref
-    await session.refresh(master)
-    logger.info(f"Master #{master.id} '{master.full_name}' successfully bound to telegram_id {telegram_id} (@{clean_name})")
-    return master

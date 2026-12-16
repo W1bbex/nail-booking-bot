@@ -124,6 +124,8 @@ class Master(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     telegram_username: Mapped[Optional[str]] = mapped_column(String(80), nullable=True, default=None)
     telegram_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True, index=True, default=None)
+    bind_token_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True, default=None)
+    bind_token_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
     archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
 
     bookings: Mapped[List["Booking"]] = relationship("Booking", back_populates="master")

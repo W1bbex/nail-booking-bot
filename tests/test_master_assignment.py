@@ -13,8 +13,13 @@ from core.booking_assignment_service import (
 )
 from core.booking_expiration_service import process_expired_bookings
 from core.booking_service import MasterActionResult, cancel_booking, create_booking
-from core.catalog_service import bind_master_by_telegram
 from core.config import get_salon_now, settings
+from core.exceptions import BookingConflictError
+from core.master_binding_service import (
+    bind_master_by_admin_telegram_id,
+    bind_master_by_invite_token,
+    create_master_bind_invite,
+)
 from core.models import Master
 from core.schedule_service import block_time_interval, get_free_active_masters
 
@@ -27,7 +32,8 @@ async def test_master_binding_and_order_claim(db_session: AsyncSession):
     m1.telegram_id = None
     await db_session.commit()
 
-    bound = await bind_master_by_telegram(db_session, telegram_id=777001, username="megausername1")
+    invite = await create_master_bind_invite(db_session, m1.id)
+    bound = await bind_master_by_invite_token(db_session, telegram_id=777001, raw_token=invite.token)
     assert bound is not None
     assert bound.id == 1
     assert bound.telegram_id == 777001
@@ -306,12 +312,12 @@ async def test_bind_master_by_telegram_prevents_duplicate_telegram_id_across_mas
     m1_id = m1.id
     m2_id = m2.id
 
-    bound_first = await bind_master_by_telegram(db_session, telegram_id=555111222, username="first_m")
+    bound_first = await bind_master_by_admin_telegram_id(db_session, m1_id, 555111222)
     assert bound_first is not None and bound_first.id == m1_id
 
     # Second active master cannot steal or share the same telegram_id
-    duplicate_bind = await bind_master_by_telegram(db_session, telegram_id=555111222, username="second_m")
-    assert duplicate_bind is None
+    with pytest.raises(BookingConflictError):
+        await bind_master_by_admin_telegram_id(db_session, m2_id, 555111222)
     await db_session.refresh(m2)
     assert m2.telegram_id is None
 
@@ -330,7 +336,7 @@ async def test_bind_master_by_telegram_prevents_duplicate_telegram_id_across_mas
 
     # After archiving m1, the telegram_id may bind to another active master
     await delete_master(db_session, m1_id)
-    rebound = await bind_master_by_telegram(db_session, telegram_id=555111222, username="second_m")
+    rebound = await bind_master_by_admin_telegram_id(db_session, m2_id, 555111222)
     assert rebound is not None and rebound.id == m2_id
 
 
@@ -745,16 +751,28 @@ async def test_expired_pending_booking_cancels_when_no_masters_free(db_session, 
 
 @pytest.mark.asyncio
 async def test_bind_master_by_telegram_duplicate_protection(db_session):
-    from core.catalog_service import bind_master_by_telegram
+    from core.exceptions import BookingConflictError
+    from core.master_binding_service import (
+        bind_master_by_admin_telegram_id,
+        bind_master_by_invite_token,
+        create_master_bind_invite,
+    )
 
     m1 = Master(full_name="Мастер А", specialization="Маникюр", experience_years=2, telegram_username="duplicate_user", is_active=True)
     m2 = Master(full_name="Мастер Б", specialization="Педикюр", experience_years=4, telegram_username="duplicate_user", is_active=True)
     db_session.add_all([m1, m2])
     await db_session.commit()
 
-    claimed = await bind_master_by_telegram(db_session, 777666555, "duplicate_user")
-    assert claimed is not None
+    invite_1 = await create_master_bind_invite(db_session, m1.id)
+    claimed = await bind_master_by_invite_token(db_session, 777666555, invite_1.token)
     assert claimed.telegram_id == 777666555
+
+    with pytest.raises(BookingConflictError):
+        await bind_master_by_admin_telegram_id(db_session, m2.id, 777666555)
+
+    invite_2 = await create_master_bind_invite(db_session, m2.id)
+    with pytest.raises(BookingConflictError):
+        await bind_master_by_invite_token(db_session, 777666555, invite_2.token)
 
 
 @pytest.mark.asyncio
@@ -899,7 +917,7 @@ async def test_expired_booking_rollback_does_not_cause_missing_greenlet_on_notif
 async def test_bind_master_by_telegram_handles_concurrent_user_creation(
     db_session, monkeypatch
 ):
-    from core.catalog_service import bind_master_by_telegram
+    from core.master_binding_service import bind_master_by_invite_token, create_master_bind_invite
     from core.models import User
 
     tg_id = 888777666
@@ -915,6 +933,8 @@ async def test_bind_master_by_telegram_handles_concurrent_user_creation(
     await db_session.commit()
     db_session.expunge(peer_user)
 
+    invite = await create_master_bind_invite(db_session, m.id)
+
     orig_execute = db_session.execute
     missed_once = {"done": False}
 
@@ -929,7 +949,7 @@ async def test_bind_master_by_telegram_handles_concurrent_user_creation(
         return await orig_execute(stmt, *args, **kwargs)
 
     monkeypatch.setattr(db_session, "execute", execute_with_stale_user_read)
-    bound = await bind_master_by_telegram(db_session, tg_id, "race_master")
+    bound = await bind_master_by_invite_token(db_session, tg_id, invite.token)
     assert bound is not None
     assert bound.telegram_id == tg_id
 

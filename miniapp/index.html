@@ -574,8 +574,12 @@
                 <input type="number" id="masterExpInput" class="form-input" min="0" max="40" value="3" style="padding:8px 12px; border-radius:8px; border:1px solid var(--border-color); background:var(--bg-subtle); color:var(--text-main); width:100%;" required>
               </div>
               <div class="form-group" style="margin-top:10px;">
-                <label>Telegram мастера (по желанию)</label>
-                <input type="text" id="masterTelegramInput" class="form-input" placeholder="@username (для уведомлений в боте)" style="padding:8px 12px; border-radius:8px; border:1px solid var(--border-color); background:var(--bg-subtle); color:var(--text-main); width:100%;">
+                <label>Telegram @username (по желанию)</label>
+                <input type="text" id="masterTelegramInput" class="form-input" placeholder="@username (потребует подтверждения админа)" style="padding:8px 12px; border-radius:8px; border:1px solid var(--border-color); background:var(--bg-subtle); color:var(--text-main); width:100%;">
+              </div>
+              <div class="form-group" style="margin-top:10px;">
+                <label>Telegram ID мастера (числовой, по желанию)</label>
+                <input type="number" id="masterTelegramIdInput" class="form-input" min="1" placeholder="Например: 123456789 (прямая привязка)" style="padding:8px 12px; border-radius:8px; border:1px solid var(--border-color); background:var(--bg-subtle); color:var(--text-main); width:100%;">
               </div>
               <button type="submit" id="masterSaveBtn" class="btn-primary btn-block" style="margin-top:16px;">Сохранить мастера</button>
             </form>

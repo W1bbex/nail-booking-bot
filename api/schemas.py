@@ -102,6 +102,7 @@ class MasterCreateRequest(BaseModel):
     experience_years: int = Field(default=3, ge=0, le=50)
     is_active: bool = True
     telegram_username: Optional[str] = Field(None, max_length=80)
+    telegram_id: Optional[int] = Field(None, gt=0)
 
 
 class MasterUpdateRequest(BaseModel):
@@ -110,6 +111,7 @@ class MasterUpdateRequest(BaseModel):
     experience_years: Optional[int] = Field(None, ge=0, le=50)
     is_active: Optional[bool] = None
     telegram_username: Optional[str] = Field(None, max_length=80)
+    telegram_id: Optional[int] = Field(None, gt=0)
 
 
 class ToggleActiveRequest(BaseModel):
@@ -391,6 +393,16 @@ class AdminMasterMutationResponse(BaseModel):
     experience_years: int
     is_active: bool
     telegram_username: Optional[str]
+    telegram_id: Optional[int] = None
+
+
+class AdminMasterInviteResponse(BaseModel):
+    success: bool
+    master_id: int
+    master_name: str
+    token: str
+    deep_link: Optional[str] = None
+    expires_at: str
 
 
 class AdminMasterToggleResponse(BaseModel):

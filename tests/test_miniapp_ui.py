@@ -2125,3 +2125,79 @@ globalThis.document = {
     assert payload["reassignId"] == 99
     assert payload["successHtml"] == ""
     assert payload["submittingFlag"] is False
+
+
+def test_miniapp_admin_masters_supports_numeric_id_and_invite_generation():
+    preamble = """
+let copiedText = null;
+const elementsById = {
+  adminMastersCatalogList: { innerHTML: "" },
+  adminMasterModal: { classList: { remove() {}, add() {}, toggle() {} } },
+  adminMasterModalTitle: { textContent: "" },
+  editMasterId: { value: "" },
+  masterFullNameInput: { value: "" },
+  masterSpecInput: { value: "" },
+  masterExpInput: { value: "3" },
+  masterTelegramInput: { value: "" },
+  masterTelegramIdInput: { value: "" },
+  masterSaveBtn: { disabled: false },
+};
+Object.defineProperty(globalThis, "navigator", {
+  value: {
+    clipboard: {
+      async writeText(txt) { copiedText = txt; },
+    },
+  },
+  configurable: true,
+});
+globalThis.window = {
+  location: { pathname: "/miniapp/", search: "", hash: "" },
+  addEventListener() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "" } },
+};
+globalThis.document = {
+  getElementById(id) { return elementsById[id] || null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+(async () => {
+  const calls = [];
+  const toasts = [];
+  app.showToast = (msg) => { toasts.push(msg); };
+  app.refreshMastersCatalog = async () => {};
+  app.apiRequest = async (path, opts) => {
+    calls.push({ path, method: opts?.method || "GET", body: opts?.body ? JSON.parse(opts.body) : null });
+    if (path === "/api/admin/masters" && (!opts || !opts.method)) {
+      return [{ id: 1, full_name: "Анна", specialization: "Топ", experience_years: 5, is_active: true, telegram_id: 555666 }];
+    }
+    if (path === "/api/admin/masters/1/invite" && opts?.method === "POST") {
+      return { success: true, master_id: 1, token: "tok123", deep_link: "https://t.me/studio_bot?start=bind_tok123" };
+    }
+    return { success: true };
+  };
+
+  await app.loadAdminMasters();
+  app.openMasterModalById(1);
+  const prefilledTgId = elementsById.masterTelegramIdInput.value;
+  elementsById.masterTelegramIdInput.value = "777888";
+  await app.submitMasterForm();
+  await app.generateMasterInvite(1);
+
+  console.log(JSON.stringify({
+    mastersHtml: elementsById.adminMastersCatalogList.innerHTML,
+    prefilledTgId,
+    putBody: calls.find((c) => c.method === "PUT")?.body,
+    copiedText,
+    toasts,
+  }));
+})();
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("client_catalog.js", "admin_masters.js"))
+    assert "ID: 555666" in payload["mastersHtml"]
+    assert "generateMasterInvite(1" in payload["mastersHtml"]
+    assert payload["prefilledTgId"] == "555666"
+    assert payload["putBody"]["telegram_id"] == 777888
+    assert payload["copiedText"] == "https://t.me/studio_bot?start=bind_tok123"
+    assert any("https://t.me/studio_bot?start=bind_tok123" in msg for msg in payload["toasts"])

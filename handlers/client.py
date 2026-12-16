@@ -1,3 +1,5 @@
+from typing import Any
+
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -10,17 +12,23 @@ from core.booking_service import (
     get_client_cancel_block_reason,
     list_client_bookings_by_telegram_id,
 )
-from core.catalog_service import bind_master_by_telegram, get_all_services, get_master_by_telegram_id
+from core.catalog_service import get_all_services, get_master_by_telegram_id
 from core.config import settings
 from core.database import get_session
 from core.exceptions import BookingConflictError
 from core.logger import setup_logger
+from core.master_binding_service import (
+    MASTER_BIND_INVITE_PREFIX,
+    bind_master_by_invite_token,
+    find_pending_username_bind_candidate,
+)
 from core.models import build_booking_version_token
 from handlers.telegram_utils import is_private_chat_event, parse_callback_int, safe_edit_text
 from notifiers.booking_notifier import (
     notify_booking_cancelled,
     notify_client_accepted_any_master,
 )
+from notifiers.telegram_transport import notify_admins
 from ui.dashboards import (
     about_dashboard,
     contact_dashboard,
@@ -29,8 +37,9 @@ from ui.dashboards import (
     services_dashboard,
     start_dashboard,
 )
-from ui.formatters import format_date
+from ui.formatters import escape, format_date
 from ui.keyboards import (
+    admin_master_bind_approval_keyboard,
     back_to_menu_keyboard,
     client_cancel_confirmation_keyboard,
     client_main_keyboard,
@@ -43,18 +52,56 @@ client_router.message.filter(F.chat.type == "private")
 client_router.callback_query.filter(F.message.chat.type == "private")
 
 
-async def _build_start_text(user_id: int, username: str | None) -> str:
+def _extract_start_arg(text: str | None) -> str:
+    if not text:
+        return ""
+    parts = text.strip().split(maxsplit=1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+async def _build_start_text(
+    user_id: int,
+    username: str | None,
+    *,
+    start_arg: str = "",
+    bot: Any = None,
+) -> str:
     is_admin = settings.is_admin(user_id)
     bound_master = None
+    bind_notice: str | None = None
+
     async with get_session() as session:
-        if username:
-            bound_master = await bind_master_by_telegram(
-                session=session,
-                telegram_id=user_id,
-                username=username,
-            )
-        if not bound_master:
+        if start_arg.startswith(MASTER_BIND_INVITE_PREFIX):
+            raw_token = start_arg[len(MASTER_BIND_INVITE_PREFIX):]
+            try:
+                bound_master = await bind_master_by_invite_token(session, user_id, raw_token)
+            except (ValueError, BookingConflictError) as err:
+                bind_notice = f"<b>Привязка мастера не выполнена:</b> {escape(str(err))}"
+
+        if bound_master is None:
             bound_master = await get_master_by_telegram_id(session, user_id)
+
+        if bound_master is None and username and not start_arg:
+            candidate = await find_pending_username_bind_candidate(session, user_id, username)
+            if candidate is not None:
+                clean_username = username.strip().lstrip("@")
+                bind_notice = (
+                    f"<b>Запрос на привязку профиля мастера «{escape(candidate.full_name)}»</b>\n"
+                    "Запрос отправлен администраторам студии. Доступ откроется после подтверждения."
+                )
+                if bot is not None:
+                    admin_text = (
+                        "<b>ЗАПРОС НА ПРИВЯЗКУ МАСТЕРА</b>\n\n"
+                        f" ├ Профиль: <b>{escape(candidate.full_name)}</b> (#{candidate.id})\n"
+                        f" ├ Username: @{escape(clean_username)}\n"
+                        f" └ Telegram ID: <code>{user_id}</code>\n\n"
+                        "Подтвердить привязку этого Telegram-аккаунта к расписанию мастера?"
+                    )
+                    await notify_admins(
+                        bot,
+                        admin_text,
+                        reply_markup=admin_master_bind_approval_keyboard(candidate.id, user_id),
+                    )
 
     if bound_master and is_admin:
         from ui.dashboards import master_start_dashboard
@@ -62,7 +109,10 @@ async def _build_start_text(user_id: int, username: str | None) -> str:
     if bound_master:
         from ui.dashboards import master_start_dashboard
         return master_start_dashboard(bound_master.full_name)
-    return start_dashboard(is_admin=is_admin)
+    base_text = start_dashboard(is_admin=is_admin)
+    if bind_notice:
+        return f"{bind_notice}\n\n{base_text}"
+    return base_text
 
 
 @client_router.message(CommandStart())
@@ -75,6 +125,8 @@ async def handle_start(message: Message, state: FSMContext | None = None) -> Non
     text = await _build_start_text(
         message.from_user.id,
         message.from_user.username,
+        start_arg=_extract_start_arg(message.text),
+        bot=message.bot,
     )
     kb = client_main_keyboard(is_admin=is_admin)
     await message.answer(text, reply_markup=kb, parse_mode="HTML")

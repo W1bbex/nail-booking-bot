@@ -27,6 +27,9 @@
             const tgBadge = m.telegram_username
               ? `<span style="color:var(--accent-gold); margin-left:6px;">@${escapeHtml(m.telegram_username)}</span>`
               : "";
+            const bindBadge = m.telegram_id
+              ? `<span style="color:var(--accent-success); margin-left:6px;">ID: ${escapeHtml(String(m.telegram_id))}</span>`
+              : `<span style="color:var(--text-muted); margin-left:6px;">не привязан</span>`;
 
             return `
             <div class="admin-master-card" id="m-card-${m.id}">
@@ -36,9 +39,10 @@
               <div class="admin-master-info">
                 <div class="admin-master-name">${cleanName}</div>
                 <div class="admin-master-meta">${cleanSpec}</div>
-                <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(this.formatExperience(m.experience_years))}${tgBadge}</div>
+                <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(this.formatExperience(m.experience_years))}${tgBadge}${bindBadge}</div>
               </div>
               <div class="admin-service-controls">
+                <button class="btn-action-edit" onclick="app.generateMasterInvite(${m.id}, this)" title="Одноразовая ссылка-приглашение">🔗 Инвайт</button>
                 <button class="btn-action-edit" onclick="app.openMasterModalById(${m.id})">✏️ Изменить</button>
                 <button class="btn-service-toggle ${isActive ? "active" : "inactive"}" onclick="app.toggleMasterActive(${m.id}, this)">
                   ${isActive ? "✓ Активен" : "✕ Отключен"}
@@ -88,6 +92,7 @@
       const specInput = document.getElementById("masterSpecInput");
       const expInput = document.getElementById("masterExpInput");
       const tgInput = document.getElementById("masterTelegramInput");
+      const tgIdInput = document.getElementById("masterTelegramIdInput");
       const btn = document.getElementById("masterSaveBtn");
 
       if (!modal) return;
@@ -100,6 +105,7 @@
         if (specInput) specInput.value = masterObj.specialization || "";
         if (expInput) expInput.value = masterObj.experience_years ?? 3;
         if (tgInput) tgInput.value = masterObj.telegram_username ? `@${masterObj.telegram_username}` : "";
+        if (tgIdInput) tgIdInput.value = masterObj.telegram_id ? String(masterObj.telegram_id) : "";
       } else {
         if (titleEl) titleEl.textContent = "Добавить мастера";
         if (idInput) idInput.value = "";
@@ -107,9 +113,31 @@
         if (specInput) specInput.value = "";
         if (expInput) expInput.value = 3;
         if (tgInput) tgInput.value = "";
+        if (tgIdInput) tgIdInput.value = "";
       }
 
       modal.classList.remove("hidden");
+    },
+
+    async generateMasterInvite(masterId, btnEl = null) {
+      if (btnEl?.disabled) return;
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const res = await this.apiRequest(`/api/admin/masters/${masterId}/invite`, { method: "POST" });
+        const inviteTarget = res.deep_link || `/start bind_${res.token}`;
+        let copied = false;
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          try {
+            await navigator.clipboard.writeText(inviteTarget);
+            copied = true;
+          } catch (_) {}
+        }
+        this.showToast(copied ? `Инвайт скопирован: ${inviteTarget}` : `Инвайт (24ч): ${inviteTarget}`);
+      } catch (err) {
+        this.showToast("Ошибка инвайта: " + err.message);
+      } finally {
+        if (btnEl) btnEl.disabled = false;
+      }
     },
 
     openMasterModalById(masterId) {
@@ -132,6 +160,15 @@
       const specialization = document.getElementById("masterSpecInput")?.value?.trim();
       const experienceYears = parseInt(document.getElementById("masterExpInput")?.value || "3");
       const telegramUsername = document.getElementById("masterTelegramInput")?.value?.trim();
+      const rawTelegramId = document.getElementById("masterTelegramIdInput")?.value?.trim() || "";
+      let telegramId = null;
+      if (rawTelegramId) {
+        if (!/^\d+$/.test(rawTelegramId) || parseInt(rawTelegramId, 10) <= 0) {
+          this.showToast("Telegram ID должен быть положительным числом");
+          return;
+        }
+        telegramId = parseInt(rawTelegramId, 10);
+      }
       const btn = document.getElementById("masterSaveBtn");
 
       if (!fullName) {
@@ -150,6 +187,7 @@
               specialization: specialization || "",
               experience_years: experienceYears,
               telegram_username: telegramUsername || "",
+              telegram_id: telegramId,
             }),
           });
           this.showToast(`Мастер «${fullName}» обновлен!`);
@@ -161,6 +199,7 @@
               specialization: specialization || "",
               experience_years: experienceYears,
               telegram_username: telegramUsername || "",
+              telegram_id: telegramId,
               is_active: true,
             }),
           });

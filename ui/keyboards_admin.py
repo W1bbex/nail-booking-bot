@@ -362,3 +362,25 @@ def admin_service_item_keyboard(service_id: int, is_active: bool) -> InlineKeybo
             ],
         ]
     )
+
+
+def admin_master_bind_approval_keyboard(
+    master_id: int,
+    candidate_telegram_id: int,
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Подтвердить привязку",
+                    callback_data=f"admin_mbind:{master_id}:{candidate_telegram_id}:approve",
+                    style="success",
+                ),
+                InlineKeyboardButton(
+                    text="Отклонить",
+                    callback_data=f"admin_mbind:{master_id}:{candidate_telegram_id}:decline",
+                    style="danger",
+                ),
+            ]
+        ]
+    )
