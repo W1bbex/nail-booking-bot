@@ -403,3 +403,53 @@ def test_assignment_timeout_uses_elapsed_minutes_through_spring_gap(monkeypatch)
         date(2026, 3, 29), time(12), now_salon=datetime(2026, 3, 29, 1, 50)
     )
     assert stored == (datetime(2026, 3, 29, 3, 10), "Europe/Berlin")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["pending", "awaiting_client_choice"])
+@pytest.mark.parametrize("utc_hour", [0, 1])
+async def test_watchdog_bounds_fall_back_candidates(db_session, monkeypatch, status, utc_hour):
+    from unittest.mock import AsyncMock
+
+    from core import booking_expiration_service as watchdog
+    from core.models import Booking
+
+    day = date(2026, 10, 25)
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "timezone": "Europe/Berlin"})
+    monkeypatch.setattr(config, "datetime", FrozenDateTime)
+    monkeypatch.setattr(sys.modules[__name__], "FIXED_UTC", datetime(2026, 10, 25, utc_hour, 10, tzinfo=timezone.utc))
+    template = (await create_booking(
+        db_session, 999000101, "Synthetic", "+79990001111", 1, 1, day, time(12),
+        outbox_event_type=None,
+    )).booking
+    template.status = "completed"
+
+    def candidate(index, deadline, zone):
+        return Booking(
+            client_user_id=template.client_user_id, master_id=template.master_id, service_id=template.service_id,
+            booking_date=day + timedelta(days=index), start_time=time(10), end_time=time(11),
+            status=status, deadline_tz=zone,
+            assignment_deadline=deadline if status == "pending" else None,
+            client_reassign_deadline=deadline if status != "pending" else None,
+        )
+
+    earlier = candidate(1, datetime(2026, 10, 25, 2, 5), None)
+    first_fold_later = candidate(2, datetime(2026, 10, 25, 2, 55), "Europe/Berlin")
+    utc_future = candidate(3, datetime(2026, 10, 25, 1, 20), "UTC")
+    not_due = candidate(4, datetime(2026, 10, 25, 3, 5), "Europe/Berlin")
+    backlog = [candidate(i, datetime(2026, 10, 26), "Europe/Berlin" if i % 2 else "UTC")
+               for i in range(5, 205)]
+    db_session.add_all([earlier, first_fold_later, utc_future, not_due, *backlog])
+    await db_session.commit()
+
+    reload_booking = AsyncMock(wraps=watchdog.get_booking_with_relations)
+    process = AsyncMock(return_value=(True, None))
+    monkeypatch.setattr(watchdog, "get_booking_with_relations", reload_booking)
+    monkeypatch.setattr(watchdog, "_process_expired_pending_booking", process)
+    monkeypatch.setattr(watchdog, "_process_expired_awaiting_booking", process)
+
+    expected_due = {earlier.id, first_fold_later.id} if utc_hour == 1 else {earlier.id}
+    assert await watchdog.process_expired_bookings(db_session, None) == len(expected_due)
+    assert {call.args[1].id for call in process.await_args_list} == expected_due
+    loaded = {call.args[1] for call in reload_booking.await_args_list}
+    assert expected_due <= loaded <= expected_due | {not_due.id}

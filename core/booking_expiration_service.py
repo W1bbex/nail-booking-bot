@@ -1,9 +1,11 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import and_, literal, or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
+from sqlalchemy.sql.elements import ColumnElement
 
 from core.booking_lock import booking_lock
 from core.booking_service import (
@@ -16,7 +18,7 @@ from core.booking_service import (
     calculate_assignment_deadline,
     get_booking_with_relations,
 )
-from core.config import get_salon_now, settings
+from core.config import get_salon_now, get_salon_timezone, settings
 from core.logger import setup_logger
 from core.models import Booking
 from core.schedule_service import get_free_active_masters
@@ -226,6 +228,34 @@ async def _process_expired_pending_booking(
         return False, None
 
 
+def _wall_candidate_ceiling(now: datetime, salon_zone: str) -> datetime:
+    """Bound wall-time candidates; the per-booking UTC check decides actual expiry."""
+    wall = now.replace(tzinfo=None)
+    if not wall.fold:
+        return wall
+    zone = get_salon_timezone(salon_zone)
+    first = wall.replace(tzinfo=zone, fold=0).utcoffset()
+    second = wall.replace(tzinfo=zone, fold=1).utcoffset()
+    if first is not None and second is not None and first > second:
+        return wall + (first - second)
+    return wall
+
+
+def _deadline_candidates(
+    column: InstrumentedAttribute[Optional[datetime]], now: datetime, salon_zone: str, ceiling: datetime
+) -> ColumnElement[bool]:
+    local_now = now if now.tzinfo is not None else now.replace(tzinfo=get_salon_timezone(salon_zone))
+    utc_now = local_now.astimezone(timezone.utc).replace(tzinfo=None)
+    return and_(
+        column.is_not(None),
+        or_(
+            and_(or_(Booking.deadline_tz.is_(None), Booking.deadline_tz == salon_zone), column <= ceiling),
+            and_(Booking.deadline_tz == "UTC", column <= utc_now),
+            and_(Booking.deadline_tz != salon_zone, Booking.deadline_tz != "UTC"),
+        ),
+    )
+
+
 async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
     processed_count = 0
     notifications_to_send: List[Tuple[str, Dict[str, Any]]] = []
@@ -234,21 +264,14 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
     async with booking_lock:
         now_m = get_salon_now()
         cur_tz = _current_salon_tz_name()
+        ceiling = _wall_candidate_ceiling(now_m, cur_tz)
         # 1. Process awaiting_client_choice where deadline expired -> broadcast to other free masters
         awaiting_ids = list(
             (
                 await session.execute(
                     select(Booking.id).where(
                         Booking.status == "awaiting_client_choice",
-                        Booking.client_reassign_deadline.is_not(None),
-                        or_(
-                            Booking.client_reassign_deadline <= now_m,
-                            literal(now_m.fold == 1),
-                            and_(
-                                Booking.deadline_tz.is_not(None),
-                                Booking.deadline_tz != cur_tz,
-                            ),
-                        ),
+                        _deadline_candidates(Booking.client_reassign_deadline, now_m, cur_tz, ceiling),
                     )
                 )
             ).scalars().all()
@@ -274,27 +297,18 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
 
         # 2. Process pending bookings where assignment_deadline expired or visit start time has passed
         now_m = get_salon_now()
+        ceiling = _wall_candidate_ceiling(now_m, cur_tz)
         pending_ids = list(
             (
                 await session.execute(
                     select(Booking.id).where(
                         Booking.status == "pending",
                         or_(
+                            _deadline_candidates(Booking.assignment_deadline, now_m, cur_tz, ceiling),
+                            Booking.booking_date < ceiling.date(),
                             and_(
-                                Booking.assignment_deadline.is_not(None),
-                                or_(
-                                    Booking.assignment_deadline <= now_m,
-                                    literal(now_m.fold == 1),
-                                    and_(
-                                        Booking.deadline_tz.is_not(None),
-                                        Booking.deadline_tz != cur_tz,
-                                    ),
-                                ),
-                            ),
-                            Booking.booking_date < now_m.date(),
-                            and_(
-                                Booking.booking_date == now_m.date(),
-                                or_(Booking.start_time <= now_m.time(), literal(now_m.fold == 1)),
+                                Booking.booking_date == ceiling.date(),
+                                Booking.start_time <= ceiling.time(),
                             ),
                         ),
                     )
