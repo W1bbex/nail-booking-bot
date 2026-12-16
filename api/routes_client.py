@@ -21,10 +21,12 @@ from api.schemas import (
 )
 from core.booking_assignment_service import client_reassign_booking
 from core.booking_service import (
+    BookingOptions,
+    BookingRequest,
     _is_deadline_expired,
     _parse_declined_master_ids,
     cancel_booking,
-    create_booking,
+    create_booking_from_request,
     get_booking_with_relations,
     get_client_cancel_block_reason,
     list_client_bookings,
@@ -242,20 +244,21 @@ async def api_create_booking(
         ).hexdigest()
 
     try:
-        result = await create_booking(
-            session=db,
-            client_telegram_id=current_user.telegram_id,
-            client_name=payload.client_name,
-            client_phone=payload.client_phone,
-            master_id=payload.master_id,
-            service_id=payload.service_id,
-            booking_date=payload.date,
-            start_time=payload.start_time,
-            comment=payload.comment,
-            idempotency_key=clean_idem_key,
-            idempotency_hash=idem_hash,
-            expected_price=payload.expected_price,
-            expected_duration_minutes=payload.expected_duration_minutes,
+        result = await create_booking_from_request(
+            db,
+            BookingRequest(
+                client_telegram_id=current_user.telegram_id,
+                client_name=payload.client_name,
+                client_phone=payload.client_phone,
+                master_id=payload.master_id,
+                service_id=payload.service_id,
+                booking_date=payload.date,
+                start_time=payload.start_time,
+                comment=payload.comment,
+                expected_price=payload.expected_price,
+                expected_duration_minutes=payload.expected_duration_minutes,
+            ),
+            BookingOptions(idempotency_key=clean_idem_key, idempotency_hash=idem_hash),
         )
         booking = result.booking
         booking_id_val = booking.id

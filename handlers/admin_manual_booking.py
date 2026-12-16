@@ -13,7 +13,9 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.booking_service import (
-    create_booking,
+    BookingOptions,
+    BookingRequest,
+    create_booking_from_request,
     get_booking_with_relations,
     resolve_manual_client_telegram_id,
 )
@@ -378,22 +380,26 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
             effective_phone = normalize_phone(clean_phone) or clean_phone
             target_tg_id = await resolve_manual_client_telegram_id(session, effective_phone)
 
-            result = await create_booking(
-                session=session,
-                client_telegram_id=target_tg_id,
-                client_name=name,
-                client_phone=effective_phone,
-                master_id=master_id,
-                service_id=service_id,
-                booking_date=b_date,
-                start_time=b_time,
-                comment="Создано администратором вручную",
-                ignore_lead_time=True,
-                outbox_event_type="manual_booking_created",
-                auto_confirm=True,
-                actor_admin_id=message.from_user.id,
-                expected_price=expected_price,
-                expected_duration_minutes=expected_duration_minutes,
+            result = await create_booking_from_request(
+                session,
+                BookingRequest(
+                    client_telegram_id=target_tg_id,
+                    client_name=name,
+                    client_phone=effective_phone,
+                    master_id=master_id,
+                    service_id=service_id,
+                    booking_date=b_date,
+                    start_time=b_time,
+                    comment="Создано администратором вручную",
+                    expected_price=expected_price,
+                    expected_duration_minutes=expected_duration_minutes,
+                ),
+                BookingOptions(
+                    ignore_lead_time=True,
+                    outbox_event_type="manual_booking_created",
+                    auto_confirm=True,
+                    actor_admin_id=message.from_user.id,
+                ),
             )
             booking = result.booking
             outbox_id = result.outbox_id

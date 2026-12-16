@@ -622,6 +622,30 @@ async def _get_or_update_client_user(
     return user
 
 
+@dataclass(frozen=True, kw_only=True, slots=True)
+class BookingRequest:
+    client_telegram_id: int
+    client_name: str
+    client_phone: str
+    master_id: int
+    service_id: int
+    booking_date: date
+    start_time: time
+    comment: Optional[str] = None
+    expected_price: Optional[float] = None
+    expected_duration_minutes: Optional[int] = None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class BookingOptions:
+    ignore_lead_time: bool = False
+    outbox_event_type: Optional[str] = "booking_created"
+    idempotency_key: Optional[str] = None
+    idempotency_hash: Optional[str] = None
+    auto_confirm: bool = False
+    actor_admin_id: Optional[int] = None
+
+
 async def create_booking(
     session: AsyncSession,
     client_telegram_id: int,
@@ -641,9 +665,44 @@ async def create_booking(
     expected_price: Optional[float] = None,
     expected_duration_minutes: Optional[int] = None,
 ) -> BookingMutationResult:
+    """Compatibility entry point for callers using the original flat argument list."""
+    return await create_booking_from_request(
+        session,
+        BookingRequest(
+            client_telegram_id=client_telegram_id,
+            client_name=client_name,
+            client_phone=client_phone,
+            master_id=master_id,
+            service_id=service_id,
+            booking_date=booking_date,
+            start_time=start_time,
+            comment=comment,
+            expected_price=expected_price,
+            expected_duration_minutes=expected_duration_minutes,
+        ),
+        BookingOptions(
+            ignore_lead_time=ignore_lead_time,
+            outbox_event_type=outbox_event_type,
+            idempotency_key=idempotency_key,
+            idempotency_hash=idempotency_hash,
+            auto_confirm=auto_confirm,
+            actor_admin_id=actor_admin_id,
+        ),
+    )
+
+
+async def create_booking_from_request(
+    session: AsyncSession,
+    request: BookingRequest,
+    options: BookingOptions = BookingOptions(),
+) -> BookingMutationResult:
+    client_telegram_id = request.client_telegram_id
+    booking_date, start_time = request.booking_date, request.start_time
+    comment = request.comment
+    auto_confirm = options.auto_confirm
     async with booking_lock:
         existing_idem, existing_booking = await _find_idempotent_replay(
-            session, client_telegram_id, idempotency_key, idempotency_hash
+            session, client_telegram_id, options.idempotency_key, options.idempotency_hash
         )
         if existing_booking is not None:
             return BookingMutationResult(
@@ -655,34 +714,34 @@ async def create_booking(
 
         service = (await session.execute(
             select(Service).where(
-                Service.id == service_id,
+                Service.id == request.service_id,
                 Service.is_active.is_(True),
                 Service.archived_at.is_(None),
             )
         )).scalar_one_or_none()
         if not service:
             raise EntityNotFoundError("Услуга не найдена или не активна")
-        _ensure_service_offer_matches(service, expected_price, expected_duration_minutes)
+        _ensure_service_offer_matches(service, request.expected_price, request.expected_duration_minutes)
 
         end_time = resolve_booking_interval_end(booking_date, start_time, service.duration_minutes)
         _validate_booking_time_window(
-            booking_date, start_time, end_time, ignore_lead_time=ignore_lead_time
+            booking_date, start_time, end_time, ignore_lead_time=options.ignore_lead_time
         )
         user = await _ensure_client_has_no_overlap(
             session, client_telegram_id, booking_date, start_time, end_time
         )
         master, is_any_master = await _resolve_booking_master(
             session,
-            master_id,
-            service_id,
+            request.master_id,
+            request.service_id,
             booking_date,
             start_time,
-            ignore_lead_time=ignore_lead_time,
+            ignore_lead_time=options.ignore_lead_time,
         )
         await _ensure_master_interval_free(session, master, booking_date, start_time, end_time)
 
-        clean_name = client_name.strip() or "Гость"
-        raw_phone = client_phone.strip()
+        clean_name = request.client_name.strip() or "Гость"
+        raw_phone = request.client_phone.strip()
         clean_phone = normalize_phone(raw_phone) or raw_phone
         user = await _get_or_update_client_user(
             session, user, client_telegram_id, clean_name, clean_phone
@@ -717,25 +776,25 @@ async def create_booking(
         outbox_entry: Optional[NotificationOutbox] = None
         try:
             await session.flush()
-            if outbox_event_type:
+            if options.outbox_event_type:
                 outbox_payload: Dict[str, Any] = {"client_telegram_id": client_telegram_id}
-                if actor_admin_id is not None:
-                    outbox_payload["actor_admin_id"] = actor_admin_id
+                if options.actor_admin_id is not None:
+                    outbox_payload["actor_admin_id"] = options.actor_admin_id
                 if auto_confirm:
                     outbox_payload["master_id"] = master.id
                     outbox_payload["confirmed_at"] = _format_utc_iso(now_utc)
-                outbox_entry = _add_outbox_event(session, outbox_event_type, booking.id, outbox_payload)
-            if idempotency_key:
+                outbox_entry = _add_outbox_event(session, options.outbox_event_type, booking.id, outbox_payload)
+            if options.idempotency_key:
                 if existing_idem is not None:
                     existing_idem.booking_id = booking.id
-                    existing_idem.request_hash = idempotency_hash or ""
+                    existing_idem.request_hash = options.idempotency_hash or ""
                 else:
                     session.add(
                         IdempotencyRecord(
                             scope="create_booking",
                             actor_telegram_id=client_telegram_id,
-                            idempotency_key=idempotency_key,
-                            request_hash=idempotency_hash or "",
+                            idempotency_key=options.idempotency_key,
+                            request_hash=options.idempotency_hash or "",
                             booking_id=booking.id,
                             response_json="{}",
                         )
