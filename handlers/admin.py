@@ -22,8 +22,9 @@ from core.config import get_salon_now, settings
 from core.database import get_session
 from core.logger import setup_logger
 from core.schedule_service import get_blocked_intervals
-from handlers.admin_catalog import admin_catalog_router
+from handlers.admin_blocks import admin_blocks_router
 from handlers.admin_manual_booking import admin_manual_booking_router
+from handlers.admin_services import admin_services_router
 from handlers.master import master_router
 from handlers.telegram_utils import (
     is_private_chat_event,
@@ -56,9 +57,10 @@ admin_router = Router(name="admin")
 admin_router.message.filter(F.chat.type == "private")
 admin_router.callback_query.filter(F.message.chat.type == "private")
 
-# Include sub-routers for master callbacks, catalog management, and manual booking FSM
+# Include sub-routers for master callbacks, schedule blocks, services, and manual booking FSM
 admin_router.include_router(master_router)
-admin_router.include_router(admin_catalog_router)
+admin_router.include_router(admin_blocks_router)
+admin_router.include_router(admin_services_router)
 admin_router.include_router(admin_manual_booking_router)
 
 
