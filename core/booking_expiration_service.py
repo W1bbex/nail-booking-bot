@@ -7,16 +7,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import ColumnElement
 
-from core.booking_service import (
-    _add_outbox_event,
-    _current_salon_tz_name,
-    _format_utc_iso,
-    _is_deadline_expired,
-    _next_confirmed_at,
-    _parse_declined_master_ids,
+from core.booking_deadlines import (
     calculate_assignment_deadline,
-    get_booking_with_relations,
+    current_salon_tz_name,
+    format_utc_iso,
+    is_deadline_expired,
+    next_confirmed_at,
+    parse_declined_master_ids,
 )
+from core.booking_guards import add_outbox_event, get_booking_with_relations
 from core.config import get_salon_now, get_salon_timezone, settings
 from core.db_transactions import serializable_write
 from core.logger import setup_logger
@@ -35,10 +34,10 @@ async def _process_expired_awaiting_booking(
 ) -> Tuple[bool, Optional[Tuple[str, Dict[str, Any]]]]:
     booking_id = booking.id
     try:
-        visit_started = _is_deadline_expired(
+        visit_started = is_deadline_expired(
             datetime.combine(booking.booking_date, booking.start_time), None, now_salon=now_m
         )
-        cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
+        cur_declined = parse_declined_master_ids(booking.declined_master_ids)
         other_free = (
             []
             if visit_started
@@ -52,7 +51,7 @@ async def _process_expired_awaiting_booking(
             )
         )
         fresh_now = get_salon_now()
-        visit_started = _is_deadline_expired(
+        visit_started = is_deadline_expired(
             datetime.combine(booking.booking_date, booking.start_time), None, now_salon=fresh_now
         )
         if not visit_started and other_free:
@@ -64,7 +63,7 @@ async def _process_expired_awaiting_booking(
             )
             booking.master_id = other_free[0].id
             booking.master = other_free[0]
-            outbox_entry = _add_outbox_event(
+            outbox_entry = add_outbox_event(
                 session,
                 "booking_awaiting_broadcast",
                 booking.id,
@@ -91,7 +90,7 @@ async def _process_expired_awaiting_booking(
         booking.client_reassign_deadline = None
         booking.assignment_deadline = None
         booking.deadline_tz = None
-        outbox_entry = _add_outbox_event(
+        outbox_entry = add_outbox_event(
             session,
             "booking_expired_cancelled",
             booking.id,
@@ -131,10 +130,10 @@ async def _process_expired_pending_booking(
 ) -> Tuple[bool, Optional[Tuple[str, Dict[str, Any]]]]:
     booking_id = booking.id
     try:
-        visit_started = _is_deadline_expired(
+        visit_started = is_deadline_expired(
             datetime.combine(booking.booking_date, booking.start_time), None, now_salon=now_m
         )
-        cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
+        cur_declined = parse_declined_master_ids(booking.declined_master_ids)
         other_free = (
             []
             if (visit_started or not auto_assign_enabled)
@@ -148,13 +147,13 @@ async def _process_expired_pending_booking(
             )
         )
         fresh_now = get_salon_now()
-        visit_started = _is_deadline_expired(
+        visit_started = is_deadline_expired(
             datetime.combine(booking.booking_date, booking.start_time), None, now_salon=fresh_now
         )
 
         if not visit_started and auto_assign_enabled and other_free:
             best_master = other_free[0]
-            confirmed_at = _next_confirmed_at(booking.confirmed_at)
+            confirmed_at = next_confirmed_at(booking.confirmed_at)
             booking.master_id = best_master.id
             booking.master = best_master
             booking.status = "confirmed"
@@ -162,7 +161,7 @@ async def _process_expired_pending_booking(
             booking.assignment_deadline = None
             booking.deadline_tz = None
             client_tg_id = booking.client_user.telegram_id if booking.client_user else None
-            outbox_entry = _add_outbox_event(
+            outbox_entry = add_outbox_event(
                 session,
                 "booking_auto_assigned",
                 booking.id,
@@ -170,7 +169,7 @@ async def _process_expired_pending_booking(
                     "client_telegram_id": client_tg_id,
                     "master_id": best_master.id,
                     "master_name": best_master.full_name,
-                    "confirmed_at": _format_utc_iso(confirmed_at),
+                    "confirmed_at": format_utc_iso(confirmed_at),
                     "sync_cards": True,
                 },
             )
@@ -198,7 +197,7 @@ async def _process_expired_pending_booking(
         booking.status = "cancelled_by_admin"
         booking.assignment_deadline = None
         booking.deadline_tz = None
-        outbox_entry = _add_outbox_event(
+        outbox_entry = add_outbox_event(
             session,
             "booking_expired_cancelled",
             booking.id,
@@ -263,7 +262,7 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
 
     async with serializable_write(session, exclusive=True):
         now_m = get_salon_now()
-        cur_tz = _current_salon_tz_name()
+        cur_tz = current_salon_tz_name()
         ceiling = _wall_candidate_ceiling(now_m, cur_tz)
         # 1. Process awaiting_client_choice where deadline expired -> broadcast to other free masters
         awaiting_ids = list(
@@ -282,7 +281,7 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
             if (
                 b is None
                 or b.status != "awaiting_client_choice"
-                or not _is_deadline_expired(
+                or not is_deadline_expired(
                     b.client_reassign_deadline, b.deadline_tz, now_salon=cur_now
                 )
             ):
@@ -321,10 +320,10 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
             b = await get_booking_with_relations(session, booking_id, refresh=True)
             if b is None or b.status != "pending":
                 continue
-            visit_started = _is_deadline_expired(
+            visit_started = is_deadline_expired(
                 datetime.combine(b.booking_date, b.start_time), None, now_salon=cur_now
             )
-            if not visit_started and not _is_deadline_expired(
+            if not visit_started and not is_deadline_expired(
                 b.assignment_deadline, b.deadline_tz, now_salon=cur_now
             ):
                 continue

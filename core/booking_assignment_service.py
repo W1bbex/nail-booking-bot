@@ -1,36 +1,36 @@
 from datetime import date, datetime, time
-from typing import Optional, Tuple
+from typing import Optional
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_service import (
-    BookingMutationResult,
-    MasterActionResult,
-    _add_outbox_event,
-    _ensure_client_has_no_overlap,
-    _ensure_master_interval_free,
-    _ensure_service_offer_matches,
-    _format_utc_iso,
-    _get_or_update_client_user,
-    _is_active_slot_integrity_error,
-    _is_client_overlap_integrity_error,
-    _is_deadline_expired,
-    _next_confirmed_at,
-    _parse_declined_master_ids,
-    _resolve_booking_master,
-    _store_elapsed_deadline,
-    _validate_booking_time_window,
+from core.booking_deadlines import (
     calculate_assignment_deadline,
+    format_utc_iso,
+    is_deadline_expired,
+    next_confirmed_at,
+    parse_declined_master_ids,
+    store_elapsed_deadline,
 )
+from core.booking_guards import (
+    add_outbox_event,
+    ensure_client_has_no_overlap,
+    ensure_master_interval_free,
+    ensure_service_offer_matches,
+    find_master_slot_conflict,
+    get_or_update_client_user,
+    is_active_slot_integrity_error,
+    is_client_overlap_integrity_error,
+    resolve_booking_master,
+    validate_booking_time_window,
+)
+from core.booking_service import BookingMutationResult, MasterActionResult
 from core.config import get_salon_now, settings
 from core.db_transactions import booking_record_write
 from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import (
-    ACTIVE_BOOKING_STATUSES,
-    BlockedInterval,
     Booking,
     Master,
     NotificationOutbox,
@@ -71,40 +71,6 @@ def is_booking_declinable_now(
 ) -> bool:
     """Return True when the booking may still be declined by a master."""
     return get_master_decline_block_reason(booking, now_salon=now_salon) is None
-
-
-async def _find_master_slot_conflict(
-    session: AsyncSession,
-    master_id: int,
-    booking: Booking,
-) -> Tuple[Optional[Booking], Optional[BlockedInterval]]:
-    """Return any overlapping active booking or blocked interval for the master."""
-    conflict = (
-        await session.execute(
-            select(Booking).where(
-                Booking.id != booking.id,
-                Booking.master_id == master_id,
-                Booking.booking_date == booking.booking_date,
-                Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-                Booking.start_time < booking.end_time,
-                Booking.end_time > booking.start_time,
-            )
-        )
-    ).scalars().first()
-    if conflict is not None:
-        return conflict, None
-
-    blocked = (
-        await session.execute(
-            select(BlockedInterval).where(
-                BlockedInterval.master_id == master_id,
-                BlockedInterval.booking_date == booking.booking_date,
-                BlockedInterval.start_time < booking.end_time,
-                BlockedInterval.end_time > booking.start_time,
-            )
-        )
-    ).scalars().first()
-    return None, blocked
 
 
 async def claim_booking_by_master(
@@ -154,7 +120,7 @@ async def claim_booking_by_master(
                 stale_card=True,
             )
 
-        if _is_deadline_expired(
+        if is_deadline_expired(
             booking.client_reassign_deadline, booking.deadline_tz, now_salon=get_salon_now()
         ):
             return MasterActionResult(
@@ -180,7 +146,7 @@ async def claim_booking_by_master(
                 stale_card=True,
             )
 
-        if master.id in _parse_declined_master_ids(booking.declined_master_ids):
+        if master.id in parse_declined_master_ids(booking.declined_master_ids):
             return MasterActionResult(
                 ok=False,
                 message="Вы ранее отказались от этой заявки",
@@ -188,7 +154,7 @@ async def claim_booking_by_master(
                 stale_card=True,
             )
 
-        conflict, blocked = await _find_master_slot_conflict(session, master.id, booking)
+        conflict, blocked = await find_master_slot_conflict(session, master.id, booking)
         if conflict is not None:
             return MasterActionResult(
                 ok=False,
@@ -202,7 +168,7 @@ async def claim_booking_by_master(
                 booking=booking,
             )
 
-        confirmed_at = _next_confirmed_at(booking.confirmed_at)
+        confirmed_at = next_confirmed_at(booking.confirmed_at)
         booking.master_id = master.id
         booking.master = master
         booking.status = "confirmed"
@@ -212,14 +178,14 @@ async def claim_booking_by_master(
         booking.deadline_tz = None
         outbox_entry: Optional[NotificationOutbox] = None
         if enqueue_outbox:
-            outbox_entry = _add_outbox_event(
+            outbox_entry = add_outbox_event(
                 session,
                 "booking_claimed",
                 booking.id,
                 {
                     "claimer_telegram_id": master_telegram_id,
                     "master_id": master.id,
-                    "confirmed_at": _format_utc_iso(confirmed_at),
+                    "confirmed_at": format_utc_iso(confirmed_at),
                     "sync_cards": True,
                 },
             )
@@ -227,7 +193,7 @@ async def claim_booking_by_master(
             await session.commit()
         except IntegrityError as e:
             await session.rollback()
-            if _is_active_slot_integrity_error(e):
+            if is_active_slot_integrity_error(e):
                 return MasterActionResult(
                     ok=False,
                     message="У вас уже есть другая запись в это время",
@@ -253,7 +219,7 @@ async def _decline_broadcast_master(
     master_name: str,
     enqueue_outbox: bool,
 ) -> MasterActionResult:
-    cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
+    cur_declined = parse_declined_master_ids(booking.declined_master_ids)
     if master_id in cur_declined:
         return MasterActionResult(
             ok=True,
@@ -265,7 +231,7 @@ async def _decline_broadcast_master(
     cur_declined.append(master_id)
     booking.declined_master_ids = ",".join(str(x) for x in cur_declined)
     outbox_entry = (
-        _add_outbox_event(
+        add_outbox_event(
             session,
             "booking_declined",
             booking.id,
@@ -326,7 +292,7 @@ async def _decline_assigned_any_master(
         )
 
     outbox_entry = (
-        _add_outbox_event(
+        add_outbox_event(
             session,
             "booking_declined",
             booking.id,
@@ -336,7 +302,7 @@ async def _decline_assigned_any_master(
                 "booking_date": booking.booking_date.isoformat(),
                 "start_time": booking.start_time.strftime("%H:%M"),
                 "assignment_deadline": (
-                    _format_utc_iso(booking.assignment_deadline)
+                    format_utc_iso(booking.assignment_deadline)
                     if booking.assignment_deadline is not None
                     else None
                 ),
@@ -365,9 +331,9 @@ async def _decline_specific_master(
 ) -> MasterActionResult:
     # Give client 10 minutes to choose another option or wait for auto-broadcast
     booking.status = "awaiting_client_choice"
-    booking.client_reassign_deadline, booking.deadline_tz = _store_elapsed_deadline(get_salon_now(), 10)
+    booking.client_reassign_deadline, booking.deadline_tz = store_elapsed_deadline(get_salon_now(), 10)
     outbox_entry = (
-        _add_outbox_event(
+        add_outbox_event(
             session,
             "booking_declined",
             booking.id,
@@ -377,7 +343,7 @@ async def _decline_specific_master(
                 "booking_date": booking.booking_date.isoformat(),
                 "start_time": booking.start_time.strftime("%H:%M"),
                 "declined_master_ids": booking.declined_master_ids or "",
-                "client_reassign_deadline": _format_utc_iso(booking.client_reassign_deadline),
+                "client_reassign_deadline": format_utc_iso(booking.client_reassign_deadline),
                 "sync_cards": True,
             },
         )
@@ -457,7 +423,7 @@ async def decline_booking_by_master(
                 stale_card=True,
             )
 
-        cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
+        cur_declined = parse_declined_master_ids(booking.declined_master_ids)
         if master.id not in cur_declined:
             cur_declined.append(master.id)
         booking.declined_master_ids = ",".join(str(x) for x in cur_declined)
@@ -494,7 +460,7 @@ async def client_accept_any_master(
                 booking=booking,
             )
 
-        if _is_deadline_expired(
+        if is_deadline_expired(
             booking.client_reassign_deadline, booking.deadline_tz, now_salon=get_salon_now()
         ):
             return MasterActionResult(
@@ -511,7 +477,7 @@ async def client_accept_any_master(
                 booking=booking,
             )
 
-        cur_declined = _parse_declined_master_ids(booking.declined_master_ids)
+        cur_declined = parse_declined_master_ids(booking.declined_master_ids)
         other_free = await get_free_active_masters(
             session,
             booking.booking_date,
@@ -538,7 +504,7 @@ async def client_accept_any_master(
         booking.master = other_free[0]
 
         outbox_entry = (
-            _add_outbox_event(
+            add_outbox_event(
                 session,
                 "client_accepted_any_master",
                 booking.id,
@@ -596,7 +562,7 @@ async def admin_reassign_booking(
         if not master:
             raise EntityNotFoundError("Мастер не найден")
 
-        existing_conflict, existing_block = await _find_master_slot_conflict(session, master.id, booking)
+        existing_conflict, existing_block = await find_master_slot_conflict(session, master.id, booking)
         if existing_conflict is not None:
             raise BookingConflictError(
                 f"Мастер {master.full_name} уже занят в это время (запись #{existing_conflict.id})"
@@ -607,7 +573,7 @@ async def admin_reassign_booking(
             )
 
         master_name = master.full_name
-        confirmed_at = _next_confirmed_at(booking.confirmed_at)
+        confirmed_at = next_confirmed_at(booking.confirmed_at)
         booking.master_id = master.id
         booking.master = master
         booking.status = "confirmed"
@@ -619,20 +585,20 @@ async def admin_reassign_booking(
         outbox_entry: Optional[NotificationOutbox] = None
         try:
             if enqueue_outbox:
-                outbox_entry = _add_outbox_event(
+                outbox_entry = add_outbox_event(
                     session,
                     "booking_reassigned",
                     booking.id,
                     {
                         "master_id": master.id,
-                        "confirmed_at": _format_utc_iso(confirmed_at),
+                        "confirmed_at": format_utc_iso(confirmed_at),
                         "sync_cards": True,
                     },
                 )
             await session.commit()
         except IntegrityError as e:
             await session.rollback()
-            if _is_active_slot_integrity_error(e):
+            if is_active_slot_integrity_error(e):
                 raise BookingConflictError(f"Мастер {master_name} уже занят в это время") from e
             logger.error(f"Неожиданная ошибка целостности базы данных при переназначении записи #{booking_id}: {e}")
             raise
@@ -674,7 +640,7 @@ async def client_reassign_booking(
             raise ValueError("Запись больше не ожидает выбора другого мастера")
 
         now_salon = get_salon_now()
-        if _is_deadline_expired(
+        if is_deadline_expired(
             booking.client_reassign_deadline, booking.deadline_tz, now_salon=now_salon
         ):
             raise ValueError("Время на выбор другого мастера истекло")
@@ -690,21 +656,21 @@ async def client_reassign_booking(
         ).scalar_one_or_none()
         if not service:
             raise EntityNotFoundError("Услуга не найдена или не активна")
-        _ensure_service_offer_matches(service, expected_price, expected_duration_minutes)
+        ensure_service_offer_matches(service, expected_price, expected_duration_minutes)
 
         end_time = resolve_booking_interval_end(booking_date, start_time, service.duration_minutes)
-        _validate_booking_time_window(
-            booking_date, start_time, end_time, ignore_lead_time=False
+        validate_booking_time_window(
+            booking_date, start_time, end_time, ignore_lead_time=False, now_salon=now_salon
         )
 
         same_slot = booking.booking_date == booking_date and booking.start_time == start_time
-        declined_ids = _parse_declined_master_ids(booking.declined_master_ids) if same_slot else []
+        declined_ids = parse_declined_master_ids(booking.declined_master_ids) if same_slot else []
         if master_id and master_id in declined_ids:
             raise BookingConflictError(
                 "Этот мастер уже отказался от заявки на выбранное время. Выберите другого мастера или другое время."
             )
 
-        await _ensure_client_has_no_overlap(
+        await ensure_client_has_no_overlap(
             session,
             client_telegram_id,
             booking_date,
@@ -712,7 +678,7 @@ async def client_reassign_booking(
             end_time,
             exclude_booking_id=booking.id,
         )
-        master, is_any_master = await _resolve_booking_master(
+        master, is_any_master = await resolve_booking_master(
             session,
             master_id,
             service_id,
@@ -721,8 +687,9 @@ async def client_reassign_booking(
             ignore_lead_time=False,
             exclude_master_ids=declined_ids,
             exclude_booking_id=booking.id,
+            now_salon=now_salon,
         )
-        await _ensure_master_interval_free(
+        await ensure_master_interval_free(
             session,
             master,
             booking_date,
@@ -735,7 +702,7 @@ async def client_reassign_booking(
         raw_phone = client_phone.strip()
         clean_phone = normalize_phone(raw_phone) or raw_phone
         clean_comment = comment.strip() if isinstance(comment, str) else None
-        user = await _get_or_update_client_user(
+        user = await get_or_update_client_user(
             session, booking.client_user, client_telegram_id, clean_name, clean_phone
         )
 
@@ -753,7 +720,9 @@ async def client_reassign_booking(
         booking.confirmed_at = None
         booking.client_reassign_deadline = None
         booking.assignment_deadline, booking.deadline_tz = (
-            calculate_assignment_deadline(booking_date, start_time) if is_any_master else (None, None)
+            calculate_assignment_deadline(booking_date, start_time, now_salon=now_salon)
+            if is_any_master
+            else (None, None)
         )
         booking.declined_master_ids = (
             ",".join(str(x) for x in declined_ids) if declined_ids else None
@@ -772,7 +741,7 @@ async def client_reassign_booking(
                 }
                 if declined_ids:
                     outbox_payload["exclude_ids"] = declined_ids
-                outbox_entry = _add_outbox_event(
+                outbox_entry = add_outbox_event(
                     session,
                     "booking_created",
                     booking.id,
@@ -781,12 +750,12 @@ async def client_reassign_booking(
             await session.commit()
         except IntegrityError as e:
             await session.rollback()
-            if _is_client_overlap_integrity_error(e):
+            if is_client_overlap_integrity_error(e):
                 raise BookingConflictError(
                     f"У вас уже есть активная запись на {start_time.strftime('%H:%M')} — "
                     f"{end_time.strftime('%H:%M')}"
                 ) from e
-            if _is_active_slot_integrity_error(e):
+            if is_active_slot_integrity_error(e):
                 raise BookingConflictError(
                     f"Выбранное время ({start_time.strftime('%H:%M')} — {end_time.strftime('%H:%M')}) "
                     "уже занято у выбранного мастера"

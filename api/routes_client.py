@@ -20,11 +20,10 @@ from api.schemas import (
     SlotItemResponse,
 )
 from core.booking_assignment_service import client_reassign_booking
+from core.booking_deadlines import is_deadline_expired, parse_declined_master_ids
 from core.booking_service import (
     BookingOptions,
     BookingRequest,
-    _is_deadline_expired,
-    _parse_declined_master_ids,
     cancel_booking,
     create_booking_from_request,
     get_booking_with_relations,
@@ -144,12 +143,12 @@ async def list_available_slots(
             raise HTTPException(status_code=403, detail="Вы можете просматривать слоты только для своей записи")
         if booking.status != "awaiting_client_choice":
             raise HTTPException(status_code=400, detail="Запись больше не ожидает выбора другого мастера")
-        if _is_deadline_expired(
+        if is_deadline_expired(
             booking.client_reassign_deadline, booking.deadline_tz, now_salon=get_salon_now()
         ):
             raise HTTPException(status_code=400, detail="Время на выбор другого мастера истекло")
         exclude_booking_id = booking.id
-        declined_ids = _parse_declined_master_ids(booking.declined_master_ids)
+        declined_ids = parse_declined_master_ids(booking.declined_master_ids)
         if declined_ids:
             exclude_master_ids_for_slot = (booking.booking_date, booking.start_time, declined_ids)
 
