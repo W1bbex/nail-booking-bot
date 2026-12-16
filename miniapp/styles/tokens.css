@@ -1,0 +1,65 @@
+/* ==========================================================================
+   Nail Atelier — Telegram Mini App Design System
+   Aesthetic: Warm luxury beauty minimalism, modern typography & micro-interactions
+   ========================================================================== */
+
+:root {
+  /* Default Light Palette */
+  --bg-primary: #fcfbf9;
+  --bg-surface: #ffffff;
+  --card-bg: #ffffff;
+  --bg-subtle: #f5f2ed;
+  --bg-input: #ffffff;
+  --border-color: #eae5dc;
+  --border-focus: #c89b6d;
+
+  --text-main: #1c1917;
+  --text-muted: #78716c;
+  --text-faint: #a8a29e;
+
+  /* Accent: Warm Champagne Gold & Terracotta */
+  --accent-gold: #c89b6d;
+  --accent-gold-hover: #b88657;
+  --accent-gold-light: rgba(200, 155, 109, 0.12);
+  --accent-success: #15803d;
+  --accent-success-bg: #f0fdf4;
+  --accent-danger: #dc2626;
+  --accent-danger-bg: #fef2f2;
+
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.02);
+  --shadow-md: 0 4px 12px rgba(28, 25, 23, 0.05);
+
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-pill: 9999px;
+
+  --font-stack: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+/* Telegram Native Theme Sync & Dark Theme */
+[data-theme="dark"],
+body.dark-mode {
+  --bg-primary: #121212;
+  --bg-surface: #1e1e1e;
+  --card-bg: #1e1e1e;
+  --bg-subtle: #282828;
+  --bg-input: #242424;
+  --border-color: #383838;
+  --border-focus: #e0b484;
+
+  --text-main: #f5f5f4;
+  --text-muted: #a8a29e;
+  --text-faint: #78716c;
+
+  --accent-gold: #e0b484;
+  --accent-gold-hover: #e8c49e;
+  --accent-gold-light: rgba(224, 180, 132, 0.16);
+  --accent-success: #22c55e;
+  --accent-success-bg: rgba(34, 197, 94, 0.12);
+  --accent-danger: #ef4444;
+  --accent-danger-bg: rgba(239, 68, 68, 0.12);
+
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
