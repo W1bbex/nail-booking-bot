@@ -1,4 +1,4 @@
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 from typing import Optional, Tuple
 
 from sqlalchemy import select
@@ -11,7 +11,6 @@ from core.booking_service import (
     BookingMutationResult,
     MasterActionResult,
     _add_outbox_event,
-    _current_salon_tz_name,
     _ensure_client_has_no_overlap,
     _ensure_master_interval_free,
     _ensure_service_offer_matches,
@@ -23,6 +22,7 @@ from core.booking_service import (
     _next_confirmed_at,
     _parse_declined_master_ids,
     _resolve_booking_master,
+    _store_elapsed_deadline,
     _validate_booking_time_window,
     calculate_assignment_deadline,
 )
@@ -320,10 +320,9 @@ async def _decline_assigned_any_master(
     )
     if other_free:
         booking.status = "pending"
-        booking.assignment_deadline = calculate_assignment_deadline(
+        booking.assignment_deadline, booking.deadline_tz = calculate_assignment_deadline(
             booking.booking_date, booking.start_time
         )
-        booking.deadline_tz = _current_salon_tz_name()
         booking.master_id = other_free[0].id
         booking.master = other_free[0]
         flow_status = "declined_any"
@@ -378,8 +377,7 @@ async def _decline_specific_master(
 ) -> MasterActionResult:
     # Give client 10 minutes to choose another option or wait for auto-broadcast
     booking.status = "awaiting_client_choice"
-    booking.client_reassign_deadline = get_salon_now() + timedelta(minutes=10)
-    booking.deadline_tz = _current_salon_tz_name()
+    booking.client_reassign_deadline, booking.deadline_tz = _store_elapsed_deadline(get_salon_now(), 10)
     outbox_entry = (
         _add_outbox_event(
             session,
@@ -569,8 +567,7 @@ async def client_accept_any_master(
         booking.is_any_master = True
         booking.status = "pending"
         booking.client_reassign_deadline = None
-        booking.assignment_deadline = calculate_assignment_deadline(booking.booking_date, booking.start_time)
-        booking.deadline_tz = _current_salon_tz_name()
+        booking.assignment_deadline, booking.deadline_tz = calculate_assignment_deadline(booking.booking_date, booking.start_time)
         booking.master_id = other_free[0].id
         booking.master = other_free[0]
 
@@ -811,10 +808,9 @@ async def client_reassign_booking(
         booking.status = "pending"
         booking.confirmed_at = None
         booking.client_reassign_deadline = None
-        booking.assignment_deadline = (
-            calculate_assignment_deadline(booking_date, start_time) if is_any_master else None
+        booking.assignment_deadline, booking.deadline_tz = (
+            calculate_assignment_deadline(booking_date, start_time) if is_any_master else (None, None)
         )
-        booking.deadline_tz = _current_salon_tz_name() if is_any_master else None
         booking.declined_master_ids = (
             ",".join(str(x) for x in declined_ids) if declined_ids else None
         ) if same_slot else None

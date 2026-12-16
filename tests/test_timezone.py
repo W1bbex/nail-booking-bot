@@ -358,3 +358,48 @@ async def test_timezone_rebase_preserves_second_fall_back_occurrence(db_session,
     assert _is_deadline_expired(
         booking.assignment_deadline, booking.deadline_tz, datetime(2026, 10, 25, 2, 30, fold=1),
     )
+
+
+@pytest.mark.asyncio
+async def test_decline_reassign_window_last_ten_elapsed_minutes_in_second_fold(db_session, monkeypatch):
+    from sqlalchemy import select
+
+    from core.booking_assignment_service import decline_booking_by_master
+    from core.booking_service import _is_deadline_expired
+    from core.models import Master
+
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "timezone": "Europe/Berlin"})
+    monkeypatch.setattr(config, "datetime", FrozenDateTime)
+    day = date(2026, 10, 25)
+    monkeypatch.setattr(sys.modules[__name__], "FIXED_UTC", datetime(2026, 10, 25, 1, 5, tzinfo=timezone.utc))
+    master = (await db_session.execute(select(Master).where(Master.id == 1))).scalar_one()
+    master.telegram_id = 301
+    await db_session.commit()
+    booking = (
+        await create_booking(
+            db_session, 999000101, "Synthetic", "+79990001111",
+            1, 1, day, time(12), outbox_event_type=None,
+        )
+    ).booking
+    result = await decline_booking_by_master(db_session, booking.id, 301, enqueue_outbox=False)
+    assert result.ok
+    await db_session.refresh(booking)
+    assert booking.status == "awaiting_client_choice"
+    assert not _is_deadline_expired(
+        booking.client_reassign_deadline, booking.deadline_tz, datetime(2026, 10, 25, 2, 14, fold=1)
+    )
+    assert _is_deadline_expired(
+        booking.client_reassign_deadline, booking.deadline_tz, datetime(2026, 10, 25, 2, 15, fold=1)
+    )
+
+
+def test_assignment_timeout_uses_elapsed_minutes_through_spring_gap(monkeypatch):
+    from core.booking_service import calculate_assignment_deadline
+
+    monkeypatch.setattr(
+        settings, "salon", {**settings.salon, "timezone": "Europe/Berlin", "timeout_today_minutes": 20}
+    )
+    stored = calculate_assignment_deadline(
+        date(2026, 3, 29), time(12), now_salon=datetime(2026, 3, 29, 1, 50)
+    )
+    assert stored == (datetime(2026, 3, 29, 3, 10), "Europe/Berlin")

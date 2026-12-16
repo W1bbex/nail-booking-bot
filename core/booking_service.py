@@ -333,22 +333,35 @@ async def rebase_active_deadlines_for_timezone(
         return updated
 
 
+def _store_elapsed_deadline(
+    now_salon: datetime, minutes: int, *, latest: Optional[datetime] = None
+) -> Tuple[datetime, str]:
+    tz_name = _current_salon_tz_name()
+    tz = get_salon_timezone(tz_name)
+    now = now_salon if now_salon.tzinfo is not None else now_salon.replace(tzinfo=tz)
+    instant = now.astimezone(timezone.utc) + timedelta(minutes=minutes)
+    if latest is not None:
+        instant = min(instant, latest)
+    local = instant.astimezone(tz)
+    if local.fold:
+        # SQLite discards fold; retain the exact instant in an unambiguous zone.
+        return instant.replace(tzinfo=None), "UTC"
+    return local.replace(tzinfo=None), tz_name
+
+
 def calculate_assignment_deadline(
     booking_date: date,
     start_time: Optional[time] = None,
     *,
     now_salon: Optional[datetime] = None,
-) -> datetime:
+) -> Tuple[datetime, str]:
     now_m = now_salon or get_salon_now()
     if booking_date == now_m.date():
         timeout_mins = int(settings.salon.get("timeout_today_minutes", 10))
     else:
         timeout_mins = int(settings.salon.get("timeout_future_minutes", 30))
-    deadline = now_m + timedelta(minutes=timeout_mins)
-    if start_time is not None:
-        visit_start = datetime.combine(booking_date, start_time)
-        return min(deadline, visit_start)
-    return deadline
+    latest = salon_local_to_utc(booking_date, start_time) if start_time is not None else None
+    return _store_elapsed_deadline(now_m, timeout_mins, latest=latest)
 
 
 async def _find_idempotent_replay(
@@ -677,6 +690,9 @@ async def create_booking(
 
         now_utc = datetime.now(timezone.utc)
         has_deadline = (not auto_confirm) and is_any_master
+        deadline, deadline_zone = (
+            calculate_assignment_deadline(booking_date, start_time) if has_deadline else (None, None)
+        )
         clean_comment = comment.strip() if isinstance(comment, str) else None
         booking = Booking(
             client_user_id=user.id,
@@ -688,10 +704,8 @@ async def create_booking(
             price=to_money(service.price),
             status="confirmed" if auto_confirm else "pending",
             is_any_master=is_any_master,
-            assignment_deadline=(
-                calculate_assignment_deadline(booking_date, start_time) if has_deadline else None
-            ),
-            deadline_tz=_current_salon_tz_name() if has_deadline else None,
+            assignment_deadline=deadline,
+            deadline_tz=deadline_zone,
             client_name=clean_name,
             client_phone=clean_phone,
             comment=clean_comment or None,

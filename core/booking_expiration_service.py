@@ -57,10 +57,9 @@ async def _process_expired_awaiting_booking(
             booking.is_any_master = True
             booking.status = "pending"
             booking.client_reassign_deadline = None
-            booking.assignment_deadline = calculate_assignment_deadline(
+            booking.assignment_deadline, booking.deadline_tz = calculate_assignment_deadline(
                 booking.booking_date, booking.start_time, now_salon=fresh_now
             )
-            booking.deadline_tz = _current_salon_tz_name()
             booking.master_id = other_free[0].id
             booking.master = other_free[0]
             outbox_entry = _add_outbox_event(
