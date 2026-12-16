@@ -752,3 +752,89 @@ async def test_committed_booking_returns_success_when_master_projection_fails(
     assert result.json()["master"] is None
     assert await db_session.get(Booking, result.json()["booking_id"]) is not None
     load_booking.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_admin_confirm_cancel_complete_succeed_when_post_commit_notify_fails(
+    client: AsyncClient, db_session, monkeypatch: pytest.MonkeyPatch
+):
+    from datetime import datetime, time, timedelta
+    from types import SimpleNamespace
+
+    from api import routes_admin_bookings
+    from api.app import app
+    from api.dependencies import get_bot
+    from core.config import get_salon_now
+    from core.models import Booking
+
+    target_dt = get_salon_now().date() + timedelta(days=7)
+    target_date = target_dt.strftime("%Y-%m-%d")
+
+    async def broken_notify(*_args, **_kwargs):
+        raise RuntimeError("Telegram delivery failure")
+
+    monkeypatch.setattr(routes_admin_bookings, "notify_booking_confirmed", broken_notify)
+    monkeypatch.setattr(routes_admin_bookings, "notify_booking_cancelled", broken_notify)
+    monkeypatch.setattr(routes_admin_bookings, "notify_booking_completed", broken_notify)
+
+    prev_bot_override = app.dependency_overrides.get(get_bot)
+    app.dependency_overrides[get_bot] = lambda: SimpleNamespace()
+    try:
+        r1 = await client.post(
+            "/api/bookings",
+            json={
+                "master_id": 1,
+                "service_id": 1,
+                "date": target_date,
+                "start_time": "10:00",
+                "client_name": "Клиент Один",
+                "client_phone": "+79991112201",
+            },
+            headers={"X-Dev-User-Id": "999000101"},
+        )
+        assert r1.status_code == 200
+        id1 = r1.json()["booking_id"]
+
+        r2 = await client.post(
+            "/api/bookings",
+            json={
+                "master_id": 1,
+                "service_id": 1,
+                "date": target_date,
+                "start_time": "14:00",
+                "client_name": "Клиент Два",
+                "client_phone": "+79991112202",
+            },
+            headers={"X-Dev-User-Id": "999000102"},
+        )
+        assert r2.status_code == 200
+        id2 = r2.json()["booking_id"]
+
+        admin_hdr = {"X-Dev-User-Id": "5568814893"}
+        res_confirm = await client.post(f"/api/admin/bookings/{id1}/confirm", headers=admin_hdr)
+        assert res_confirm.status_code == 200
+        assert res_confirm.json()["status"] == "confirmed"
+        b1 = await db_session.get(Booking, id1)
+        assert b1 is not None and b1.status == "confirmed"
+
+        monkeypatch.setattr(
+            "core.booking_service.get_salon_now",
+            lambda: datetime.combine(target_dt, time(10, 30)),
+        )
+        res_complete = await client.post(f"/api/admin/bookings/{id1}/complete", headers=admin_hdr)
+        assert res_complete.status_code == 200
+        assert res_complete.json()["status"] == "completed"
+        await db_session.refresh(b1)
+        assert b1.status == "completed"
+
+        res_cancel = await client.post(f"/api/admin/bookings/{id2}/cancel", headers=admin_hdr)
+        assert res_cancel.status_code == 200
+        assert res_cancel.json()["status"] == "cancelled_by_admin"
+        b2 = await db_session.get(Booking, id2)
+        assert b2 is not None and b2.status == "cancelled_by_admin"
+    finally:
+        if prev_bot_override is not None:
+            app.dependency_overrides[get_bot] = prev_bot_override
+        else:
+            app.dependency_overrides.pop(get_bot, None)
+

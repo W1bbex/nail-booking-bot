@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import Awaitable, Callable, List, Optional
 
 from aiogram import Bot
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -37,6 +37,31 @@ from notifiers.booking_notifier import (
 
 logger = setup_logger("api.admin.bookings")
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+
+async def _run_post_commit_notification(
+    db: AsyncSession,
+    booking_id: int,
+    label: str,
+    deliver: Callable[[], Awaitable[None]],
+) -> None:
+    """Execute best-effort post-commit notification without failing committed HTTP responses."""
+    try:
+        await deliver()
+    except Exception:
+        logger.exception(
+            "Post-commit %s notification failed for booking #%s",
+            label,
+            booking_id,
+        )
+        if db.in_transaction():
+            try:
+                await db.rollback()
+            except Exception:
+                logger.exception(
+                    "Post-commit rollback failed for booking #%s",
+                    booking_id,
+                )
 
 
 @router.get("/bookings", response_model=List[AdminBookingListItem])
@@ -78,19 +103,25 @@ async def api_admin_confirm(
 ) -> dict:
     try:
         result = await confirm_booking(db, booking_id, admin_user.telegram_id, sync_cards=True)
-        booking = result.booking
-        if result.changed and bot:
-            await notify_booking_confirmed(
+    except (DomainError, PermissionError, LookupError, ValueError) as e:
+        raise handle_admin_service_error(e)
+
+    booking = result.booking
+    response = {"success": True, "booking_id": booking.id, "status": booking.status}
+    if result.changed and bot:
+        await _run_post_commit_notification(
+            db,
+            booking.id,
+            "confirm",
+            lambda: notify_booking_confirmed(
                 db,
                 bot,
                 booking,
                 sync_cards=True,
                 outbox_id=result.outbox_id,
-            )
-
-        return {"success": True, "booking_id": booking.id, "status": booking.status}
-    except (DomainError, PermissionError, LookupError, ValueError) as e:
-        raise handle_admin_service_error(e)
+            ),
+        )
+    return response
 
 
 @router.post("/bookings/{booking_id}/cancel", response_model=BookingStatusActionResponse)
@@ -113,9 +144,17 @@ async def api_admin_cancel(
                 "sync_cards": True,
             },
         )
-        booking = result.booking
-        if bot:
-            await notify_booking_cancelled(
+    except (DomainError, PermissionError, LookupError, ValueError) as e:
+        raise handle_admin_service_error(e)
+
+    booking = result.booking
+    response = {"success": True, "booking_id": booking.id, "status": booking.status}
+    if bot:
+        await _run_post_commit_notification(
+            db,
+            booking.id,
+            "cancel",
+            lambda: notify_booking_cancelled(
                 db,
                 bot,
                 booking,
@@ -124,11 +163,9 @@ async def api_admin_cancel(
                 alert_client=True,
                 sync_cards=True,
                 outbox_id=result.outbox_id,
-            )
-
-        return {"success": True, "booking_id": booking.id, "status": booking.status}
-    except (DomainError, PermissionError, LookupError, ValueError) as e:
-        raise handle_admin_service_error(e)
+            ),
+        )
+    return response
 
 
 @router.post("/bookings/{booking_id}/complete", response_model=BookingStatusActionResponse)
@@ -140,18 +177,25 @@ async def api_admin_complete(
 ) -> dict:
     try:
         result = await complete_booking(db, booking_id, admin_user.telegram_id)
-        booking = result.booking
-        if bot:
-            await notify_booking_completed(
+    except (DomainError, PermissionError, LookupError, ValueError) as e:
+        raise handle_admin_service_error(e)
+
+    booking = result.booking
+    response = {"success": True, "booking_id": booking.id, "status": booking.status}
+    if bot:
+        await _run_post_commit_notification(
+            db,
+            booking.id,
+            "complete",
+            lambda: notify_booking_completed(
                 db,
                 bot,
                 booking,
                 sync_cards=True,
                 outbox_id=result.outbox_id,
-            )
-        return {"success": True, "booking_id": booking.id, "status": booking.status}
-    except (DomainError, PermissionError, LookupError, ValueError) as e:
-        raise handle_admin_service_error(e)
+            ),
+        )
+    return response
 
 
 @router.post("/manual-booking", response_model=BookingActionMessageResponse)
@@ -200,33 +244,6 @@ async def api_admin_manual_booking(
             "status": booking_result_status,
             "message": "Клиент успешно записан",
         }
-
-        if bot:
-            try:
-                full_booking = await get_booking_with_relations(db, booking_result_id, refresh=True)
-                if full_booking:
-                    await notify_manual_booking_created(
-                        db,
-                        bot,
-                        full_booking,
-                        actor_admin_id=admin_user.telegram_id,
-                        outbox_id=outbox_id,
-                    )
-            except Exception:
-                logger.exception(
-                    "Post-commit manual booking notification failed for booking #%s",
-                    booking_result_id,
-                )
-                if db.in_transaction():
-                    try:
-                        await db.rollback()
-                    except Exception:
-                        logger.exception(
-                            "Post-commit rollback failed for booking #%s",
-                            booking_result_id,
-                        )
-
-        return response
     except EntityNotFoundError as nf_err:
         raise HTTPException(status_code=404, detail=str(nf_err))
     except BookingConflictError as conflict_err:
@@ -236,3 +253,24 @@ async def api_admin_manual_booking(
     except Exception:
         logger.exception("Manual booking creation failed")
         raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера при создании записи.")
+
+    if bot:
+        async def _deliver_manual() -> None:
+            full_booking = await get_booking_with_relations(db, booking_result_id, refresh=True)
+            if full_booking:
+                await notify_manual_booking_created(
+                    db,
+                    bot,
+                    full_booking,
+                    actor_admin_id=admin_user.telegram_id,
+                    outbox_id=outbox_id,
+                )
+
+        await _run_post_commit_notification(
+            db,
+            booking_result_id,
+            "manual booking",
+            _deliver_manual,
+        )
+
+    return response
