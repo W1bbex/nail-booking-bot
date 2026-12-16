@@ -269,15 +269,7 @@ async def wait_for_db_ready(
     return ready_event.is_set() and not server_task.done()
 
 
-async def main() -> None:
-    init_config()
-
-    # 1. Single Instance Check
-    if not lock.acquire():
-        logger.error("Another instance of nail-booking-bot is already running. Exiting.")
-        sys.exit(0)
-
-    # 2. Setup Uvicorn Server config (DB initialized in app lifespan)
+def _start_uvicorn_server() -> Tuple[uvicorn.Server, asyncio.Task[Any]]:
     app.state.bot = None
     app.state.telegram_ready = None if settings.dev_mode else False
     db_ready_event.clear()
@@ -289,8 +281,90 @@ async def main() -> None:
         access_log=False,
     )
     server = uvicorn.Server(config)
-    server_task = asyncio.create_task(run_server(server))
+    return server, asyncio.create_task(run_server(server))
 
+
+async def _start_bot_if_configured(
+    stop_event: asyncio.Event,
+) -> Tuple[Optional[Bot], Optional[Dispatcher], Optional[asyncio.Task[Any]], bool]:
+    is_dummy_token = settings.dev_mode or not is_configured_bot_token(settings.bot_token)
+    app.state.bot = None
+    app.state.telegram_ready = None if settings.dev_mode else False
+
+    if is_dummy_token:
+        logger.warning(
+            "Demo BOT_TOKEN detected in .env. "
+            "Running in standalone Local Web / Mini App mode (http://127.0.0.1:8080). "
+            "To connect live Telegram, specify a real token from @BotFather in .env"
+        )
+        return None, None, None, False
+
+    try:
+        bot, dp, bot_task = await start_telegram_polling_with_retry(
+            app,
+            settings.bot_token,
+            stop_event=stop_event,
+        )
+        return bot, dp, bot_task, False
+    except Exception as bot_err:
+        logger.critical(f"Telegram startup aborted without polling: {bot_err}")
+        app.state.bot = None
+        app.state.telegram_ready = False
+        return None, None, None, True
+
+
+async def _await_core_tasks(core_tasks: list[asyncio.Task[Any]]) -> bool:
+    has_critical_error = False
+    try:
+        done, _pending = await asyncio.wait(core_tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            if not task.cancelled() and task.exception():
+                err = task.exception()
+                logger.critical(f"Critical task failure in core task: {err}", exc_info=err)
+                has_critical_error = True
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        pass
+    return has_critical_error
+
+
+async def _shutdown_services(
+    server: uvicorn.Server,
+    server_task: asyncio.Task[Any],
+    all_tasks: list[asyncio.Task[Any]],
+    bot: Optional[Bot],
+    stop_event: asyncio.Event,
+) -> None:
+    logger.info("Shutting down services...")
+    stop_event.set()
+    if not settings.dev_mode:
+        app.state.telegram_ready = False
+    app.state.bot = None
+    server.should_exit = True
+    if not server_task.done():
+        try:
+            await asyncio.wait_for(asyncio.shield(server_task), timeout=5.0)
+        except (asyncio.TimeoutError, Exception):
+            pass
+    for task in all_tasks:
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(*all_tasks, return_exceptions=True)
+    if bot:
+        try:
+            await bot.session.close()
+        except Exception as close_err:
+            logger.warning(f"Error closing bot session: {close_err}")
+    await close_db()
+    lock.release()
+
+
+async def main() -> None:
+    init_config()
+    if not lock.acquire():
+        logger.error("Another instance of nail-booking-bot is already running. Exiting.")
+        sys.exit(0)
+
+    server, server_task = _start_uvicorn_server()
     if not await wait_for_db_ready(server_task, db_ready_event):
         if server_task.done() and not server_task.cancelled() and server_task.exception():
             logger.critical(
@@ -302,48 +376,20 @@ async def main() -> None:
         lock.release()
         sys.exit(1)
 
-    # 4. Handle Shutdown Signals early so Telegram startup retries remain interruptible
     stop_event = asyncio.Event()
 
-    def _signal_handler():
+    def _on_shutdown_signal() -> None:
         logger.info("Shutdown signal received. Finalizing gracefully...")
         stop_event.set()
 
-    _register_shutdown_signals(asyncio.get_running_loop(), _signal_handler)
+    _register_shutdown_signals(asyncio.get_running_loop(), _on_shutdown_signal)
 
-    # 5. Check Bot Token & Start Polling
-    bot_task = None
-    bot = None
-    dp = None
-    startup_failed = False
-
-    is_dummy_token = settings.dev_mode or not is_configured_bot_token(settings.bot_token)
-    app.state.bot = None
-    app.state.telegram_ready = None if settings.dev_mode else False
-
-    if is_dummy_token:
-        logger.warning(
-            "Demo BOT_TOKEN detected in .env. "
-            "Running in standalone Local Web / Mini App mode (http://127.0.0.1:8080). "
-            "To connect live Telegram, specify a real token from @BotFather in .env"
-        )
-    else:
-        try:
-            bot, dp, bot_task = await start_telegram_polling_with_retry(
-                app,
-                settings.bot_token,
-                stop_event=stop_event,
-            )
-        except Exception as bot_err:
-            logger.critical(f"Telegram startup aborted without polling: {bot_err}")
-            app.state.bot = None
-            app.state.telegram_ready = False
-            startup_failed = True
+    bot, _dp, bot_task, startup_failed = await _start_bot_if_configured(stop_event)
 
     stop_task = asyncio.create_task(stop_event.wait())
     watchdog_task = asyncio.create_task(booking_watchdog_loop(bot, stop_event))
     backup_task = None if is_local_preview_enabled() else asyncio.create_task(database_backup_loop(stop_event))
-    core_tasks = [server_task, stop_task]
+    core_tasks: list[asyncio.Task[Any]] = [server_task, stop_task]
     if bot_task:
         core_tasks.append(bot_task)
     all_tasks = core_tasks + [watchdog_task] + ([backup_task] if backup_task else [])
@@ -351,40 +397,9 @@ async def main() -> None:
     has_critical_error = startup_failed
     try:
         if not startup_failed and not stop_event.is_set():
-            done, pending = await asyncio.wait(
-                core_tasks,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for t in done:
-                if not t.cancelled() and t.exception():
-                    err = t.exception()
-                    logger.critical(f"Critical task failure in core task: {err}", exc_info=err)
-                    has_critical_error = True
-    except (asyncio.CancelledError, KeyboardInterrupt):
-        pass
+            has_critical_error = await _await_core_tasks(core_tasks)
     finally:
-        logger.info("Shutting down services...")
-        stop_event.set()
-        if not settings.dev_mode:
-            app.state.telegram_ready = False
-        app.state.bot = None
-        server.should_exit = True
-        if not server_task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(server_task), timeout=5.0)
-            except (asyncio.TimeoutError, Exception):
-                pass
-        for t in all_tasks:
-            if not t.done():
-                t.cancel()
-        await asyncio.gather(*all_tasks, return_exceptions=True)
-        if bot:
-            try:
-                await bot.session.close()
-            except Exception as close_err:
-                logger.warning(f"Error closing bot session: {close_err}")
-        await close_db()
-        lock.release()
+        await _shutdown_services(server, server_task, all_tasks, bot, stop_event)
         if has_critical_error:
             logger.error("Nail Booking Bot terminated due to critical error.")
             sys.exit(1)

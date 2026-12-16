@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
@@ -206,11 +207,12 @@ def _resolve_live_config_path(root: Path, env_path: Path) -> Path:
     return root / "data" / "config.json"
 
 
-def _configure(root: Path, *, telegram_only: bool) -> bool:
-    from wizard_ui import choose, clear, field, panel
-    env_path = root / ".env"
-    template_path = root / "config.json"
-    config_path = _resolve_live_config_path(root, env_path)
+def _load_wizard_config(
+    config_path: Path,
+    template_path: Path,
+) -> tuple[dict[str, Any], dict[str, Any], bool, str | None] | None:
+    from wizard_ui import field, panel
+
     read_path = config_path if config_path.is_file() else template_path
     initial_cfg_exists = config_path.is_file()
     try:
@@ -219,11 +221,11 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         panel("Ошибка в config.json", (f"Не удалось прочитать конфигурацию: {exc}",))
         field("Enter — назад")
-        return False
+        return None
     if not isinstance(config, dict):
         panel("Ошибка в config.json", ("Корневой элемент конфигурации должен быть JSON-объектом.",))
         field("Enter — назад")
-        return False
+        return None
     server = config.get("server")
     if server is None:
         server = {}
@@ -231,50 +233,56 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
     elif not isinstance(server, dict):
         panel("Ошибка в config.json", ("Раздел server должен быть JSON-объектом.",))
         field("Enter — назад")
+        return None
+    return config, server, initial_cfg_exists, initial_cfg_raw
+
+
+def _prepare_local_demo(root: Path, config: dict[str, Any], server: dict[str, Any]) -> bool:
+    from wizard_ui import clear, field, panel
+
+    try:
+        port = parse_server_port(server.get("port"))
+    except ValueError as err:
+        panel("Ошибка в config.json", (str(err),))
+        field("Enter — назад")
         return False
-    if not telegram_only:
-        choice = choose("Настройка", (("2", "Подключить бота"), ("1", "Локальное демо"), ("0", "Назад")))
-        if choice == "0":
-            return False
-        if choice == "1":
-            try:
-                port = parse_server_port(server.get("port"))
-            except ValueError as err:
-                panel("Ошибка в config.json", (str(err),))
-                field("Enter — назад")
-                return False
-            demo_config = dict(config)
-            demo_server = dict(server)
-            demo_server.update(host="127.0.0.1", dev_mode=True, public_url=f"http://127.0.0.1:{port}")
-            demo_config["server"] = demo_server
-            raw_admins = demo_config.get("admin_telegram_ids")
-            demo_admins = list(raw_admins) if isinstance(raw_admins, list) else []
-            if PREVIEW_ADMIN_TELEGRAM_ID not in demo_admins:
-                demo_admins.append(PREVIEW_ADMIN_TELEGRAM_ID)
-            demo_config["admin_telegram_ids"] = demo_admins
-            demo_config_path = root / "data" / "preview_config.json"
-            _atomic_write_text(demo_config_path, json.dumps(demo_config, ensure_ascii=False, indent=2) + "\n")
-            clear()
-            preview_cmd = (
-                "Запуск (PowerShell): powershell -NoProfile -Command '$env:NAIL_LOCAL_PREVIEW=\"1\"; python bot.py' или через launcher.py."
-                if sys.platform == "win32"
-                else "Запуск: NAIL_LOCAL_PREVIEW=1 python bot.py или через launcher.py."
-            )
-            panel(
-                "Локальное демо подготовлено",
-                (
-                    f"Конфигурация демо сохранена в {demo_config_path.relative_to(root).as_posix()}.",
-                    "Рабочий config.json и база studio.db не изменены.",
-                    preview_cmd,
-                ),
-            )
-            return True
+    demo_config = dict(config)
+    demo_server = dict(server)
+    demo_server.update(host="127.0.0.1", dev_mode=True, public_url=f"http://127.0.0.1:{port}")
+    demo_config["server"] = demo_server
+    raw_admins = demo_config.get("admin_telegram_ids")
+    demo_admins = list(raw_admins) if isinstance(raw_admins, list) else []
+    if PREVIEW_ADMIN_TELEGRAM_ID not in demo_admins:
+        demo_admins.append(PREVIEW_ADMIN_TELEGRAM_ID)
+    demo_config["admin_telegram_ids"] = demo_admins
+    demo_config_path = root / "data" / "preview_config.json"
+    _atomic_write_text(demo_config_path, json.dumps(demo_config, ensure_ascii=False, indent=2) + "\n")
+    clear()
+    preview_cmd = (
+        "Запуск (PowerShell): powershell -NoProfile -Command '$env:NAIL_LOCAL_PREVIEW=\"1\"; python bot.py' или через launcher.py."
+        if sys.platform == "win32"
+        else "Запуск: NAIL_LOCAL_PREVIEW=1 python bot.py или через launcher.py."
+    )
+    panel(
+        "Локальное демо подготовлено",
+        (
+            f"Конфигурация демо сохранена в {demo_config_path.relative_to(root).as_posix()}.",
+            "Рабочий config.json и база studio.db не изменены.",
+            preview_cmd,
+        ),
+    )
+    return True
+
+
+def _prompt_and_verify_bot_token() -> tuple[str, dict[str, Any]] | None:
+    from wizard_ui import clear, panel
+
     clear()
     panel("1 / 3  ·  Подключаем бота", ("Вставьте токен из @BotFather.", "Enter — проверить. Esc / Ctrl+C — назад."))
     while True:
         token = read_token()
         if not token:
-            return False
+            return None
         if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
             show_error("  Токен неполный. Скопируйте его целиком из @BotFather → API Token.")
             continue
@@ -283,112 +291,190 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
             bot = api_call(token, "getMe")
             if not bot.get("is_bot") or not bot.get("username"):
                 raise SetupError("Не удалось определить бота.")
+            return token, bot
         except SetupError as exc:
             show_error(f"  {exc}")
-            continue
-        break
+
+
+def _prompt_owner_admin_id(token: str, bot: dict[str, Any], bot_label: str) -> tuple[int, str] | None:
+    from wizard_ui import choose, clear, field, panel
+
+    main_status, menu_status = mini_app_status(token, bot)
+    main = "[ВКЛ]" if "включён" in main_status else "[НЕТ]" if "отключён" in main_status else "[?]"
+    menu = "[ВКЛ]" if "настроен" in menu_status else "[НЕТ]" if "команды" in menu_status else "[?]"
+    method = choose(
+        "2 / 3  ·  Кто владелец?",
+        (("1", "Определить через /start"), ("2", "Ввести Telegram ID"), ("3", "Указать @username"), ("0", "Назад")),
+        (
+            bot_label,
+            "",
+            f"{main} Кнопка приложения в профиле",
+            f"{menu} Кнопка приложения в чате",
+            "Настроить: @BotFather → Mini Apps → Fullsize",
+        ),
+    )
+    if method == "0":
+        return None
+    clear()
+    panel("Владелец", (bot_label, "Esc / Ctrl+C — назад"))
+    admin: int | None = None
+    expected = ""
+    if method == "2":
+        while True:
+            value = field("Telegram ID")
+            if value.isascii() and value.isdigit() and int(value) > 0:
+                admin = int(value)
+                break
+            show_error("  Введите числовой ID.")
+    elif method == "3":
+        while True:
+            expected = field("Ваш @username").lstrip("@")
+            if re.fullmatch(r"[A-Za-z0-9_]{5,32}", expected):
+                break
+            show_error("  Username — от 5 до 32 латинских букв, цифр или _.")
+        admin = identify_owner(token, bot["username"], expected_username=expected)
+    elif method == "1":
+        admin = identify_owner(token, bot["username"])
+    else:
+        return None
+
+    if admin is None:
+        return None
+    owner_label = f"@{expected} · ID {admin}" if method == "3" else f"ID {admin}"
+    return admin, owner_label
+
+
+def _prompt_public_app_url(bot_label: str, owner_label: str) -> str | None:
+    from wizard_ui import clear, field, panel
+
+    clear()
+    panel(
+        "3 / 3  ·  Где открывать запись?",
+        (bot_label, f"Владелец: {owner_label}", "", "Вставьте ссылку на приложение.", "https:// и нужный путь подставим сами."),
+    )
+    while True:
+        raw = field("Ссылка")
+        if not raw:
+            return None
+        try:
+            return normalize_app_url(raw)
+        except ValueError as exc:
+            show_error(f"  {exc}")
+
+
+def _merge_admin_ids(raw_existing_admins: object, admin: int) -> list[int]:
+    existing_admins: list[int] = []
+    if isinstance(raw_existing_admins, list):
+        for item in raw_existing_admins:
+            try:
+                parsed_id = int(item)
+            except (ValueError, TypeError):
+                continue
+            if parsed_id > 0 and parsed_id not in existing_admins:
+                existing_admins.append(parsed_id)
+    if admin in existing_admins:
+        return [admin] + [a for a in existing_admins if a != admin]
+    return [admin]
+
+
+def _persist_live_configuration(
+    env_path: Path,
+    config_path: Path,
+    *,
+    token: str,
+    admin: int,
+    url: str,
+    config: dict[str, Any],
+    initial_cfg_exists: bool,
+    initial_cfg_raw: str | None,
+) -> bool:
+    from wizard_ui import field, panel
+
+    current_cfg_exists = config_path.is_file()
+    current_cfg_raw = config_path.read_text(encoding="utf-8") if current_cfg_exists else None
+    if current_cfg_exists != initial_cfg_exists or current_cfg_raw != initial_cfg_raw:
+        panel(
+            "Обнаружен конфликт изменений",
+            (
+                "Конфигурация изменилась во время работы мастера настройки.",
+                "Повторите настройку заново, чтобы не затереть чужие изменения.",
+            ),
+        )
+        field("Enter — назад")
+        return False
+
+    had_env = env_path.exists()
+    prev_env = env_path.read_text(encoding="utf-8") if had_env else ""
+    lines = [line for line in prev_env.splitlines() if not re.match(r"\s*(?:export\s+)?BOT_TOKEN\s*=", line)]
+    lines.append(f"BOT_TOKEN={token}")
+    config["admin_telegram_ids"] = _merge_admin_ids(config.get("admin_telegram_ids", []), admin)
+    config["server"].update(public_url=url, dev_mode=False)
+
+    _atomic_write_text(env_path, "\n".join(lines) + "\n")
+    try:
+        _atomic_write_text(config_path, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
+    except BaseException:
+        if had_env:
+            _atomic_write_text(env_path, prev_env)
+        else:
+            env_path.unlink(missing_ok=True)
+        if initial_cfg_exists and initial_cfg_raw is not None:
+            _atomic_write_text(config_path, initial_cfg_raw)
+        elif not initial_cfg_exists:
+            config_path.unlink(missing_ok=True)
+        raise
+    return True
+
+
+def _configure(root: Path, *, telegram_only: bool) -> bool:
+    from wizard_ui import choose, clear, field, panel
+
+    env_path = root / ".env"
+    config_path = _resolve_live_config_path(root, env_path)
+    loaded = _load_wizard_config(config_path, root / "config.json")
+    if loaded is None:
+        return False
+    config, server, initial_cfg_exists, initial_cfg_raw = loaded
+
+    if not telegram_only:
+        choice = choose("Настройка", (("2", "Подключить бота"), ("1", "Локальное демо"), ("0", "Назад")))
+        if choice == "0":
+            return False
+        if choice == "1":
+            return _prepare_local_demo(root, config, server)
+
+    token_pair = _prompt_and_verify_bot_token()
+    if token_pair is None:
+        return False
+    token, bot = token_pair
     bot_label = f"{bot.get('first_name') or 'Бот'} · @{bot['username']}"
+
     lock = SingleInstanceLock(root / "bot.lock")
     if not lock.acquire():
         panel("Бот уже запущен", ("Остановите его и повторите настройку.",))
         field("Enter — назад")
         return False
     try:
-        main_status, menu_status = mini_app_status(token, bot)
-        main = "[ВКЛ]" if "включён" in main_status else "[НЕТ]" if "отключён" in main_status else "[?]"
-        menu = "[ВКЛ]" if "настроен" in menu_status else "[НЕТ]" if "команды" in menu_status else "[?]"
-        method = choose("2 / 3  ·  Кто владелец?", (
-            ("1", "Определить через /start"), ("2", "Ввести Telegram ID"),
-            ("3", "Указать @username"), ("0", "Назад")),
-            (bot_label, "", f"{main} Кнопка приложения в профиле", f"{menu} Кнопка приложения в чате",
-             "Настроить: @BotFather → Mini Apps → Fullsize"))
-        if method == "0":
+        owner = _prompt_owner_admin_id(token, bot, bot_label)
+        if owner is None:
             return False
-        clear()
-        panel("Владелец", (bot_label, "Esc / Ctrl+C — назад"))
-        admin: int | None = None
-        if method == "2":
-            while True:
-                value = field("Telegram ID")
-                if value.isascii() and value.isdigit() and int(value) > 0:
-                    admin = int(value)
-                    break
-                show_error("  Введите числовой ID.")
-        elif method == "3":
-            while True:
-                expected = field("Ваш @username").lstrip("@")
-                if re.fullmatch(r"[A-Za-z0-9_]{5,32}", expected):
-                    break
-                show_error("  Username — от 5 до 32 латинских букв, цифр или _.")
-            admin = identify_owner(token, bot["username"], expected_username=expected)
-        elif method == "1":
-            admin = identify_owner(token, bot["username"])
-        else:
+        admin, owner_label = owner
+
+        url = _prompt_public_app_url(bot_label, owner_label)
+        if url is None:
             return False
 
-        if admin is None:
+        if not _persist_live_configuration(
+            env_path,
+            config_path,
+            token=token,
+            admin=admin,
+            url=url,
+            config=config,
+            initial_cfg_exists=initial_cfg_exists,
+            initial_cfg_raw=initial_cfg_raw,
+        ):
             return False
-        owner_label = f"@{expected} · ID {admin}" if method == "3" else f"ID {admin}"
-        clear()
-        panel("3 / 3  ·  Где открывать запись?", (bot_label, f"Владелец: {owner_label}", "", "Вставьте ссылку на приложение.", "https:// и нужный путь подставим сами."))
-        while True:
-            raw = field("Ссылка")
-            if not raw:
-                return False
-            try:
-                url = normalize_app_url(raw)
-                break
-            except ValueError as exc:
-                show_error(f"  {exc}")
-
-        # Re-read under lock before writing to detect concurrent modifications (P2-13)
-        current_cfg_exists = config_path.is_file()
-        current_cfg_raw = config_path.read_text(encoding="utf-8") if current_cfg_exists else None
-        if current_cfg_exists != initial_cfg_exists or current_cfg_raw != initial_cfg_raw:
-            panel(
-                "Обнаружен конфликт изменений",
-                (
-                    "Конфигурация изменилась во время работы мастера настройки.",
-                    "Повторите настройку заново, чтобы не затереть чужие изменения.",
-                ),
-            )
-            field("Enter — назад")
-            return False
-
-        had_env = env_path.exists()
-        prev_env = env_path.read_text(encoding="utf-8") if had_env else ""
-        lines = [line for line in prev_env.splitlines() if not re.match(r"\s*(?:export\s+)?BOT_TOKEN\s*=", line)]
-        lines.append(f"BOT_TOKEN={token}")
-        raw_existing_admins = config.get("admin_telegram_ids", [])
-        existing_admins: list[int] = []
-        if isinstance(raw_existing_admins, list):
-            for item in raw_existing_admins:
-                try:
-                    parsed_id = int(item)
-                except (ValueError, TypeError):
-                    continue
-                if parsed_id > 0 and parsed_id not in existing_admins:
-                    existing_admins.append(parsed_id)
-        if admin in existing_admins:
-            config["admin_telegram_ids"] = [admin] + [a for a in existing_admins if a != admin]
-        else:
-            config["admin_telegram_ids"] = [admin]
-        config["server"].update(public_url=url, dev_mode=False)
-
-        # Atomic writes with rollback of .env and config_path even on BaseException (Ctrl+C)
-        _atomic_write_text(env_path, "\n".join(lines) + "\n")
-        try:
-            _atomic_write_text(config_path, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
-        except BaseException:
-            if had_env:
-                _atomic_write_text(env_path, prev_env)
-            else:
-                env_path.unlink(missing_ok=True)
-            if initial_cfg_exists and initial_cfg_raw is not None:
-                _atomic_write_text(config_path, initial_cfg_raw)
-            elif not initial_cfg_exists:
-                config_path.unlink(missing_ok=True)
-            raise
 
         clear()
         panel("ГОТОВО · настройки сохранены", (bot_label, f"Владелец: {owner_label}", f"Приложение: {url}/miniapp/"))
