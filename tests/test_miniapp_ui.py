@@ -140,6 +140,7 @@ def test_miniapp_scripts_expose_all_html_handlers():
         "date_utils.js",
         "api_client.js",
         "app.js",
+        "client_catalog.js",
         "client_booking.js",
         "client_bookings.js",
         "admin_services.js",
@@ -151,6 +152,7 @@ def test_miniapp_scripts_expose_all_html_handlers():
         assert (MINIAPP_DIR / expected).is_file()
     assert local_scripts.index("date_utils.js") < local_scripts.index("app.js")
     assert local_scripts.index("api_client.js") < local_scripts.index("app.js")
+    assert local_scripts.index("client_catalog.js") < local_scripts.index("client_booking.js")
 
     referenced_methods = sorted(set(re.findall(r"\bapp\.([A-Za-z_][A-Za-z0-9_]*)\(", html)))
     assert len(referenced_methods) >= 15
