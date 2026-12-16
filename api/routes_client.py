@@ -38,7 +38,7 @@ from core.config import get_salon_now, settings
 from core.database import get_db
 from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
-from core.models import ACTIVE_BOOKING_STATUSES, User, get_booking_duration_minutes
+from core.models import ACTIVE_BOOKING_STATUSES, Booking, User, get_booking_duration_minutes
 from core.security import get_current_user
 from core.slot_service import get_available_slots
 from notifiers.booking_notifier import (
@@ -162,57 +162,55 @@ async def list_available_slots(
     )
 
 
+async def _rollback_post_commit_work(db: AsyncSession, booking_id: int) -> None:
+    if db.in_transaction():
+        try:
+            await db.rollback()
+        except Exception:
+            logger.exception("Post-commit rollback failed for booking #%s", booking_id)
+
+
+async def _load_post_commit_booking(db: AsyncSession, booking_id: int) -> Optional[Booking]:
+    try:
+        return await get_booking_with_relations(db, booking_id)
+    except Exception:
+        logger.exception("Post-commit booking reload failed for booking #%s", booking_id)
+        await _rollback_post_commit_work(db, booking_id)
+        return None
+
+
+def _booking_master_info(booking: Optional[Booking]) -> Optional[dict[str, object]]:
+    if booking is None or booking.master is None:
+        return None
+    return {"id": booking.master.id, "full_name": booking.master.full_name}
+
+
 async def _deliver_booking_created_best_effort(
     db: AsyncSession,
-    bot: Optional[Bot],
-    booking_id: int,
+    bot: Bot,
+    booking: Booking,
     *,
     client_telegram_id: int,
     outbox_id: Optional[int],
     sync_cards: bool = False,
     exclude_ids: Optional[List[int]] = None,
     dedup_sent: bool = False,
-    should_notify: bool = True,
-) -> Optional[dict[str, object]]:
-    """Best-effort post-commit card sync and Telegram dispatch; never raises into committed HTTP responses."""
-    master_info: Optional[dict[str, object]] = None
-    full_booking = None
+) -> None:
+    booking_id = booking.id
     try:
-        full_booking = await get_booking_with_relations(db, booking_id)
-        if full_booking and full_booking.master:
-            master_info = {
-                "id": full_booking.master.id,
-                "full_name": full_booking.master.full_name,
-            }
-    except Exception as load_err:
-        logger.warning(f"Post-commit booking reload error for booking #{booking_id}: {load_err}")
-        if db.in_transaction():
-            try:
-                await db.rollback()
-            except Exception:
-                pass
-        return None
-
-    if bot and full_booking and should_notify:
-        try:
-            await notify_booking_created(
-                db,
-                bot,
-                full_booking,
-                client_telegram_id=client_telegram_id,
-                sync_cards=sync_cards,
-                exclude_ids=exclude_ids,
-                dedup_sent=dedup_sent,
-                outbox_id=outbox_id,
-            )
-        except Exception as notify_err:
-            logger.warning(f"Post-commit notification error for booking #{booking_id}: {notify_err}")
-            if db.in_transaction():
-                try:
-                    await db.rollback()
-                except Exception:
-                    pass
-    return master_info
+        await notify_booking_created(
+            db,
+            bot,
+            booking,
+            client_telegram_id=client_telegram_id,
+            sync_cards=sync_cards,
+            exclude_ids=exclude_ids,
+            dedup_sent=dedup_sent,
+            outbox_id=outbox_id,
+        )
+    except Exception:
+        logger.exception("Post-commit notification failed for booking #%s", booking_id)
+        await _rollback_post_commit_work(db, booking_id)
 
 
 @router.post("/bookings", response_model=BookingCreateResponse)
@@ -263,23 +261,23 @@ async def api_create_booking(
         booking_id_val = booking.id
         booking_status = booking.status
 
-        # Notify salon admins, masters, and client via Telegram Bot without failing committed bookings
-        master_info = await _deliver_booking_created_best_effort(
-            db,
-            bot,
-            booking_id_val,
-            client_telegram_id=current_user.telegram_id,
-            outbox_id=result.outbox_id,
-            should_notify=not result.idempotent_replay,
-        )
-
-        return {
+        full_booking = await _load_post_commit_booking(db, booking_id_val)
+        response = {
             "success": True,
             "booking_id": booking_id_val,
             "status": booking_status,
-            "master": master_info,
+            "master": _booking_master_info(full_booking),
             "message": "Заявка на запись успешно оформлена",
         }
+        if bot and full_booking and not result.idempotent_replay:
+            await _deliver_booking_created_best_effort(
+                db,
+                bot,
+                full_booking,
+                client_telegram_id=current_user.telegram_id,
+                outbox_id=result.outbox_id,
+            )
+        return response
     except EntityNotFoundError as nf_err:
         raise HTTPException(status_code=404, detail=str(nf_err))
     except BookingConflictError as conflict_err:
@@ -323,25 +321,26 @@ async def api_reassign_booking(
             if x.strip().isdigit()
         ]
 
-        master_info = await _deliver_booking_created_best_effort(
-            db,
-            bot,
-            booking_id_val,
-            client_telegram_id=current_user.telegram_id,
-            outbox_id=result.outbox_id,
-            sync_cards=True,
-            exclude_ids=declined_ids or None,
-            dedup_sent=True,
-            should_notify=True,
-        )
-
-        return {
+        full_booking = await _load_post_commit_booking(db, booking_id_val)
+        response = {
             "success": True,
             "booking_id": booking_id_val,
             "status": booking_status,
-            "master": master_info,
+            "master": _booking_master_info(full_booking),
             "message": "Заявка успешно обновлена и отправлена новому мастеру",
         }
+        if bot and full_booking:
+            await _deliver_booking_created_best_effort(
+                db,
+                bot,
+                full_booking,
+                client_telegram_id=current_user.telegram_id,
+                outbox_id=result.outbox_id,
+                sync_cards=True,
+                exclude_ids=declined_ids or None,
+                dedup_sent=True,
+            )
+        return response
     except DomainPermissionError as perm_err:
         raise HTTPException(status_code=403, detail=str(perm_err))
     except EntityNotFoundError as nf_err:
@@ -405,6 +404,12 @@ async def api_cancel_booking(
         booking = result.booking
         booking_id_val = booking.id
         booking_status = booking.status
+        response = {
+            "success": True,
+            "booking_id": booking_id_val,
+            "status": booking_status,
+            "message": "Запись успешно отменена",
+        }
         if bot:
             try:
                 await notify_booking_cancelled(
@@ -419,18 +424,8 @@ async def api_cancel_booking(
                 logger.warning(
                     f"Post-commit cancellation notification error for booking #{booking_id_val}: {notify_err}"
                 )
-                if db.in_transaction():
-                    try:
-                        await db.rollback()
-                    except Exception:
-                        pass
-
-        return {
-            "success": True,
-            "booking_id": booking_id_val,
-            "status": booking_status,
-            "message": "Запись успешно отменена",
-        }
+                await _rollback_post_commit_work(db, booking_id_val)
+        return response
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
     except EntityNotFoundError as e:

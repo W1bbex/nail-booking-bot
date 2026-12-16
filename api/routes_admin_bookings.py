@@ -188,6 +188,12 @@ async def api_admin_manual_booking(
         outbox_id = result.outbox_id
         booking_result_id = booking.id
         booking_result_status = booking.status
+        response = {
+            "success": True,
+            "booking_id": booking_result_id,
+            "status": booking_result_status,
+            "message": "Клиент успешно записан",
+        }
 
         if bot:
             try:
@@ -200,22 +206,21 @@ async def api_admin_manual_booking(
                         actor_admin_id=admin_user.telegram_id,
                         outbox_id=outbox_id,
                     )
-            except Exception as notify_err:
-                logger.warning(
-                    f"Post-commit manual booking notification error for booking #{booking_result_id}: {notify_err}"
+            except Exception:
+                logger.exception(
+                    "Post-commit manual booking notification failed for booking #%s",
+                    booking_result_id,
                 )
                 if db.in_transaction():
                     try:
                         await db.rollback()
                     except Exception:
-                        pass
+                        logger.exception(
+                            "Post-commit rollback failed for booking #%s",
+                            booking_result_id,
+                        )
 
-        return {
-            "success": True,
-            "booking_id": booking_result_id,
-            "status": booking_result_status,
-            "message": "Клиент успешно записан",
-        }
+        return response
     except EntityNotFoundError as nf_err:
         raise HTTPException(status_code=404, detail=str(nf_err))
     except BookingConflictError as conflict_err:

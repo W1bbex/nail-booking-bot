@@ -674,3 +674,35 @@ async def test_manual_booking_and_client_cancel_succeed_when_post_commit_notify_
             app.dependency_overrides[get_bot] = prev_bot_override
         else:
             app.dependency_overrides.pop(get_bot, None)
+
+
+@pytest.mark.asyncio
+async def test_booking_idempotent_replay_returns_master_without_redelivery(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from api.dependencies import get_bot
+
+    notify = AsyncMock(side_effect=RuntimeError("simulated delivery error"))
+    monkeypatch.setattr("api.routes_client.notify_booking_created", notify)
+    app = client._transport.app  # type: ignore[attr-defined]
+    monkeypatch.setitem(app.dependency_overrides, get_bot, lambda: SimpleNamespace(id=1))
+    target_date = (_freeze_salon_clock(monkeypatch) + timedelta(days=8)).isoformat()
+    payload = {
+        "master_id": 1,
+        "service_id": 1,
+        "date": target_date,
+        "start_time": "11:00",
+        "client_name": "Test Client",
+        "client_phone": "+79995550011",
+    }
+    headers = {"X-Dev-User-Id": "999000514", "Idempotency-Key": "replay-after-notify"}
+    first = await client.post("/api/bookings", json=payload, headers=headers)
+    second = await client.post("/api/bookings", json=payload, headers=headers)
+
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    assert second.json()["master"]["id"] == payload["master_id"]
+    notify.assert_awaited_once()
