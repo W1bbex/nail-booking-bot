@@ -181,10 +181,17 @@ async def _load_post_commit_booking(db: AsyncSession, booking_id: int) -> Option
         return None
 
 
-def _booking_master_info(booking: Optional[Booking]) -> Optional[dict[str, object]]:
-    if booking is None or booking.master is None:
+def _booking_master_info(booking: Optional[Booking], booking_id: int) -> Optional[dict[str, object]]:
+    if booking is None:
         return None
-    return {"id": booking.master.id, "full_name": booking.master.full_name}
+    try:
+        master = booking.master
+        if master is None:
+            return None
+        return {"id": master.id, "full_name": master.full_name}
+    except Exception:
+        logger.exception("Post-commit master projection failed for booking #%s", booking_id)
+        return None
 
 
 async def _deliver_booking_created_best_effort(
@@ -192,13 +199,13 @@ async def _deliver_booking_created_best_effort(
     bot: Bot,
     booking: Booking,
     *,
+    booking_id: int,
     client_telegram_id: int,
     outbox_id: Optional[int],
     sync_cards: bool = False,
     exclude_ids: Optional[List[int]] = None,
     dedup_sent: bool = False,
 ) -> None:
-    booking_id = booking.id
     try:
         await notify_booking_created(
             db,
@@ -269,7 +276,7 @@ async def api_create_booking(
             "success": True,
             "booking_id": booking_id_val,
             "status": booking_status,
-            "master": _booking_master_info(full_booking),
+            "master": _booking_master_info(full_booking, booking_id_val),
             "message": "Заявка на запись успешно оформлена",
         }
         if bot and full_booking and not result.idempotent_replay:
@@ -277,6 +284,7 @@ async def api_create_booking(
                 db,
                 bot,
                 full_booking,
+                booking_id=booking_id_val,
                 client_telegram_id=current_user.telegram_id,
                 outbox_id=result.outbox_id,
             )
@@ -329,7 +337,7 @@ async def api_reassign_booking(
             "success": True,
             "booking_id": booking_id_val,
             "status": booking_status,
-            "master": _booking_master_info(full_booking),
+            "master": _booking_master_info(full_booking, booking_id_val),
             "message": "Заявка успешно обновлена и отправлена новому мастеру",
         }
         if bot and full_booking:
@@ -337,6 +345,7 @@ async def api_reassign_booking(
                 db,
                 bot,
                 full_booking,
+                booking_id=booking_id_val,
                 client_telegram_id=current_user.telegram_id,
                 outbox_id=result.outbox_id,
                 sync_cards=True,

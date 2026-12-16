@@ -213,7 +213,8 @@ async def test_existing_booking_duration_stays_frozen_after_service_duration_cha
 
 
 @pytest.mark.asyncio
-async def test_client_reassign_booking_api_endpoint(client: AsyncClient, db_session):
+@pytest.mark.parametrize("projection_fails", [False, True])
+async def test_client_reassign_booking_api_endpoint(client: AsyncClient, db_session, monkeypatch, projection_fails):
     from sqlalchemy import select
 
     from core.booking_assignment_service import decline_booking_by_master
@@ -274,6 +275,10 @@ async def test_client_reassign_booking_api_endpoint(client: AsyncClient, db_sess
     assert foreign.status_code == 403
 
     # Another master on same slot -> 200, updates same booking
+    if projection_fails:
+        from unittest.mock import AsyncMock
+
+        monkeypatch.setattr("api.routes_client._load_post_commit_booking", AsyncMock(return_value=_ProjectionFailure()))
     ok_res = await client.post(
         f"/api/bookings/{booking_id}/reassign",
         json={
@@ -290,7 +295,10 @@ async def test_client_reassign_booking_api_endpoint(client: AsyncClient, db_sess
     body = ok_res.json()
     assert body["booking_id"] == booking_id
     assert body["status"] == "pending"
-    assert body["master"]["id"] == masters[1].id
+    if projection_fails:
+        assert body["master"] is None
+    else:
+        assert body["master"]["id"] == masters[1].id
 
     # Reassigning again when status is no longer awaiting_client_choice -> 400
     repeat = await client.post(
@@ -706,3 +714,41 @@ async def test_booking_idempotent_replay_returns_master_without_redelivery(
     assert first.json() == second.json()
     assert second.json()["master"]["id"] == payload["master_id"]
     notify.assert_awaited_once()
+
+
+class _ProjectionFailure:
+    @property
+    def master(self):
+        from sqlalchemy.exc import MissingGreenlet
+
+        raise MissingGreenlet("simulated inaccessible ORM relationship")
+
+
+@pytest.mark.asyncio
+async def test_committed_booking_returns_success_when_master_projection_fails(
+    client: AsyncClient, db_session, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from api import routes_client
+    from api.dependencies import get_bot
+    from core.models import Booking
+
+    load_booking = AsyncMock(return_value=_ProjectionFailure())
+    monkeypatch.setattr(routes_client, "_load_post_commit_booking", load_booking)
+    app = client._transport.app  # type: ignore[attr-defined]
+    monkeypatch.setitem(app.dependency_overrides, get_bot, lambda: SimpleNamespace(id=1))
+    target_date = (_freeze_salon_clock(monkeypatch) + timedelta(days=8)).isoformat()
+    result = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": 1, "service_id": 1, "date": target_date, "start_time": "11:00",
+            "client_name": "Test Client", "client_phone": "+79995550011",
+        },
+        headers={"X-Dev-User-Id": "999000514"},
+    )
+    assert result.status_code == 200
+    assert result.json()["master"] is None
+    assert await db_session.get(Booking, result.json()["booking_id"]) is not None
+    load_booking.assert_awaited_once()
