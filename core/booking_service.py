@@ -13,6 +13,7 @@ from core.booking_lock import booking_lock
 from core.config import (
     convert_salon_naive_datetime,
     get_salon_now,
+    get_salon_timezone,
     is_valid_salon_local_datetime,
     salon_local_to_utc,
     settings,
@@ -33,7 +34,12 @@ from core.models import (
 )
 from core.schedule_service import get_masters_sorted_by_daily_load
 from core.security import canonical_phone_digits, deterministic_virtual_telegram_id, normalize_phone
-from core.slot_service import add_minutes, get_available_slots
+from core.slot_service import (
+    DST_INTERVAL_ERROR,
+    OUTSIDE_HOURS_ERROR,
+    get_available_slots,
+    resolve_booking_interval_end,
+)
 from core.sqlite_errors import matches_sqlite_constraint
 
 logger = setup_logger("booking_service")
@@ -261,12 +267,13 @@ def _is_deadline_expired(
     if deadline is None:
         return False
     cur_tz = _current_salon_tz_name()
-    cur_now = (now_salon or get_salon_now()).replace(tzinfo=None)
-    if deadline_tz and deadline_tz != cur_tz:
-        anchored = convert_salon_naive_datetime(deadline, deadline_tz, cur_tz)
-    else:
-        anchored = deadline.replace(tzinfo=None)
-    return anchored <= cur_now
+    cur_now = now_salon or get_salon_now()
+    if cur_now.tzinfo is None:
+        cur_now = cur_now.replace(tzinfo=get_salon_timezone(cur_tz))
+    anchored = deadline
+    if anchored.tzinfo is None:
+        anchored = anchored.replace(tzinfo=get_salon_timezone(deadline_tz or cur_tz))
+    return anchored.astimezone(timezone.utc) <= cur_now.astimezone(timezone.utc)
 
 
 async def rebase_active_deadlines_for_timezone(
@@ -296,17 +303,31 @@ async def rebase_active_deadlines_for_timezone(
         updated = 0
         for b in rows:
             src_tz = b.deadline_tz or old_tz_name
-            if src_tz != new_tz_name:
-                if b.assignment_deadline is not None:
-                    b.assignment_deadline = convert_salon_naive_datetime(
-                        b.assignment_deadline, src_tz, new_tz_name
-                    )
-                if b.client_reassign_deadline is not None:
-                    b.client_reassign_deadline = convert_salon_naive_datetime(
-                        b.client_reassign_deadline, src_tz, new_tz_name
-                    )
-            b.deadline_tz = new_tz_name
-            updated += 1
+            destinations = [
+                convert_salon_naive_datetime(value, src_tz, new_tz_name)
+                for value in (b.assignment_deadline, b.client_reassign_deadline)
+                if value is not None
+            ]
+            destination_tz = new_tz_name
+            if any(
+                salon_local_to_utc(value.date(), value.time(), new_tz_name)
+                != salon_local_to_utc(value.date(), value.time(), new_tz_name, fold=1)
+                for value in destinations
+            ):
+                # SQLite drops fold; UTC can represent both occurrences without ambiguity.
+                destination_tz = "UTC"
+            if src_tz != destination_tz or b.deadline_tz != destination_tz:
+                if src_tz != destination_tz:
+                    if b.assignment_deadline is not None:
+                        b.assignment_deadline = convert_salon_naive_datetime(
+                            b.assignment_deadline, src_tz, destination_tz
+                        )
+                    if b.client_reassign_deadline is not None:
+                        b.client_reassign_deadline = convert_salon_naive_datetime(
+                            b.client_reassign_deadline, src_tz, destination_tz
+                        )
+                b.deadline_tz = destination_tz
+                updated += 1
         if updated:
             await session.commit()
         return updated
@@ -376,7 +397,7 @@ def _validate_booking_time_window(
         or end_time <= start_time
         or end_time > work_end
     ):
-        raise ValueError("Выбранное время выходит за рамки рабочего графика студии")
+        raise ValueError(OUTSIDE_HOURS_ERROR)
 
     slot_step = int(settings.booking.get("slot_step_minutes", 30))
     if slot_step <= 0:
@@ -389,7 +410,7 @@ def _validate_booking_time_window(
     if not is_valid_salon_local_datetime(booking_date, start_time) or not is_valid_salon_local_datetime(
         booking_date, end_time
     ):
-        raise ValueError("Выбранное время недоступно в часовом поясе студии из-за перевода часов")
+        raise ValueError(DST_INTERVAL_ERROR)
 
     slot_dt = datetime.combine(booking_date, start_time)
     if booking_date < now_moscow.date() or (booking_date == now_moscow.date() and slot_dt < now_moscow):
@@ -398,7 +419,7 @@ def _validate_booking_time_window(
     if not ignore_lead_time:
         min_lead_minutes = int(settings.booking.get("min_lead_minutes", 30))
         slot_utc = salon_local_to_utc(booking_date, start_time)
-        now_utc = salon_local_to_utc(now_moscow.date(), now_moscow.time())
+        now_utc = salon_local_to_utc(now_moscow.date(), now_moscow.time(), fold=now_moscow.fold)
         if slot_utc < now_utc + timedelta(minutes=min_lead_minutes):
             raise ValueError(
                 f"Запись возможна минимум за {min_lead_minutes} минут до визита"
@@ -630,7 +651,7 @@ async def create_booking(
             raise EntityNotFoundError("Услуга не найдена или не активна")
         _ensure_service_offer_matches(service, expected_price, expected_duration_minutes)
 
-        end_time = add_minutes(start_time, service.duration_minutes)
+        end_time = resolve_booking_interval_end(booking_date, start_time, service.duration_minutes)
         _validate_booking_time_window(
             booking_date, start_time, end_time, ignore_lead_time=ignore_lead_time
         )

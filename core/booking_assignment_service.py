@@ -41,7 +41,7 @@ from core.models import (
 )
 from core.schedule_service import get_free_active_masters
 from core.security import normalize_phone
-from core.slot_service import add_minutes
+from core.slot_service import resolve_booking_interval_end
 
 logger = setup_logger("booking_assignment_service")
 
@@ -751,7 +751,7 @@ async def client_reassign_booking(
             raise EntityNotFoundError("Услуга не найдена или не активна")
         _ensure_service_offer_matches(service, expected_price, expected_duration_minutes)
 
-        end_time = add_minutes(start_time, service.duration_minutes)
+        end_time = resolve_booking_interval_end(booking_date, start_time, service.duration_minutes)
         _validate_booking_time_window(
             booking_date, start_time, end_time, ignore_lead_time=False
         )

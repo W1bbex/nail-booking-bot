@@ -28,11 +28,32 @@ from core.models import (
 from core.schedule_service import get_masters_sorted_by_daily_load
 
 logger = setup_logger("slot_service")
+DST_INTERVAL_ERROR = "Выбранное время недоступно в часовом поясе студии из-за перевода часов"
+OUTSIDE_HOURS_ERROR = "Выбранное время выходит за рамки рабочего графика студии"
 
 
-def add_minutes(t: time, minutes: int) -> time:
-    dummy_dt = datetime.combine(date.today(), t) + timedelta(minutes=minutes)
-    return dummy_dt.time()
+def resolve_booking_interval_end(target_date: date, start_time: time, minutes: int) -> time:
+    """Resolve same-day wall-clock end time, rejecting midnight overflow and DST anomalies."""
+    duration = timedelta(minutes=minutes)
+    end = datetime.combine(target_date, start_time) + duration
+    if minutes <= 0 or end.date() != target_date:
+        raise ValueError(OUTSIDE_HOURS_ERROR)
+    for point in (start_time, end.time()):
+        if not is_valid_salon_local_datetime(target_date, point):
+            raise ValueError(DST_INTERVAL_ERROR)
+        if salon_local_to_utc(target_date, point) != salon_local_to_utc(target_date, point, fold=1):
+            raise ValueError(DST_INTERVAL_ERROR)
+    if salon_local_to_utc(target_date, end.time()) - salon_local_to_utc(target_date, start_time) != duration:
+        raise ValueError(DST_INTERVAL_ERROR)
+    return end.time()
+
+
+def booking_interval_end(target_date: date, start_time: time, minutes: int) -> Optional[time]:
+    """Accept only intervals the same-day wall-clock storage can represent unambiguously."""
+    try:
+        return resolve_booking_interval_end(target_date, start_time, minutes)
+    except ValueError:
+        return None
 
 
 def _resolve_slot_query_context(
@@ -80,7 +101,7 @@ def _calculate_master_slots(
     current_utc = (
         current_dt.astimezone(timezone.utc)
         if current_dt.tzinfo is not None
-        else current_dt.replace(tzinfo=tz, fold=0).astimezone(timezone.utc)
+        else current_dt.replace(tzinfo=tz).astimezone(timezone.utc)
     )
     earliest_utc = current_utc + timedelta(minutes=min_lead_minutes)
 
@@ -89,15 +110,9 @@ def _calculate_master_slots(
     work_end_dt = datetime.combine(target_date, work_end)
 
     while cursor_dt + timedelta(minutes=duration_minutes) <= work_end_dt:
-        slot_end_dt = cursor_dt + timedelta(minutes=duration_minutes)
         slot_start_time = cursor_dt.time()
-        slot_end_time = slot_end_dt.time()
-
-        # Skip non-existent wall-clock times during DST spring-forward transitions
-        if not is_valid_salon_local_datetime(target_date, slot_start_time) or (
-            slot_end_dt.date() == target_date
-            and not is_valid_salon_local_datetime(target_date, slot_end_time)
-        ):
+        slot_end_time = booking_interval_end(target_date, slot_start_time, duration_minutes)
+        if slot_end_time is None:
             cursor_dt += timedelta(minutes=step_minutes)
             continue
 

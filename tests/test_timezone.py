@@ -300,3 +300,61 @@ async def test_timezone_change_failure_preserves_config_and_allows_idempotent_re
     assert b.deadline_tz == "Asia/Vladivostok"
     assert b.assignment_deadline == datetime(2026, 11, 20, 22, 30)
     assert _is_deadline_expired(b.assignment_deadline, b.deadline_tz) is False
+
+
+@pytest.mark.asyncio
+async def test_spring_gap_slot_is_not_offered_or_bookable(db_session, monkeypatch):
+    from sqlalchemy import select
+
+    from core.models import Service
+
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "timezone": "Europe/Berlin"})
+    monkeypatch.setattr(settings, "booking", {**settings.booking, "work_start_hour": 0})
+    monkeypatch.setattr(config, "datetime", FrozenDateTime)
+    day = date(2026, 3, 29)
+    monkeypatch.setattr(sys.modules[__name__], "FIXED_UTC", datetime(2026, 3, 28, 12, tzinfo=timezone.utc))
+    service = (await db_session.execute(select(Service).where(Service.id == 1))).scalar_one()
+    service.duration_minutes = 90
+    await db_session.commit()
+    slots = await slot_service.get_available_slots(db_session, 1, 1, day)
+    starts = {slot["start_time"] for slot in slots}
+    assert "01:30" not in starts
+    assert "03:00" in starts
+    with pytest.raises(ValueError, match="перевода часов"):
+        await create_booking(db_session, 999000101, "Synthetic", "+79990001111", 1, 1, day, time(1, 30))
+
+
+@pytest.mark.asyncio
+async def test_midnight_overflow_reports_working_hours_not_dst(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "timezone": "Europe/Moscow"})
+    monkeypatch.setattr(config, "datetime", FrozenDateTime)
+    monkeypatch.setattr(sys.modules[__name__], "FIXED_UTC", datetime(2026, 3, 28, 12, tzinfo=timezone.utc))
+    with pytest.raises(ValueError, match="рабочего графика"):
+        await create_booking(
+            db_session, 999000101, "Synthetic", "+79990001111", 1, 1, date(2026, 3, 29), time(23, 30)
+        )
+
+
+@pytest.mark.asyncio
+async def test_timezone_rebase_preserves_second_fall_back_occurrence(db_session, monkeypatch):
+    from core.booking_service import _is_deadline_expired, rebase_active_deadlines_for_timezone
+
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "timezone": "Europe/Moscow"})
+    monkeypatch.setattr(config, "datetime", FrozenDateTime)
+    monkeypatch.setattr(sys.modules[__name__], "FIXED_UTC", datetime(2026, 10, 24, 12, tzinfo=timezone.utc))
+    booking = (
+        await create_booking(
+            db_session, 999000101, "Synthetic", "+79990001111",
+            0, 1, date(2026, 10, 25), time(12), outbox_event_type=None,
+        )
+    ).booking
+    booking.assignment_deadline = datetime(2026, 10, 25, 4, 30)
+    await db_session.commit()
+    await rebase_active_deadlines_for_timezone(db_session, "Europe/Moscow", "Europe/Berlin")
+    await db_session.refresh(booking)
+    monkeypatch.setattr(settings, "salon", {**settings.salon, "timezone": "Europe/Berlin"})
+    for now in (datetime(2026, 10, 25, 2, 45), datetime(2026, 10, 25, 2, 29, fold=1)):
+        assert not _is_deadline_expired(booking.assignment_deadline, booking.deadline_tz, now)
+    assert _is_deadline_expired(
+        booking.assignment_deadline, booking.deadline_tz, datetime(2026, 10, 25, 2, 30, fold=1),
+    )
