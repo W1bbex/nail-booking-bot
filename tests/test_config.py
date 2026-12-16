@@ -291,3 +291,42 @@ def test_dotenv_local_preview_isolates_config_and_db_paths(tmp_path: Path):
     assert payload["cfg"].replace("\\", "/").endswith("/data/preview_config.json")
     assert payload["db"].replace("\\", "/").endswith("/data/preview.db")
     assert payload["dev"] is True
+
+
+def test_legacy_dev_mode_config_and_env_ignored_without_local_preview(tmp_path: Path):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "server": {"host": "127.0.0.1", "port": 8080, "dev_mode": True},
+                "salon": {"name": "Live Studio", "timezone": "Europe/Moscow"},
+                "admin_telegram_ids": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text("NAIL_DEV_MODE=1\n", encoding="utf-8")
+
+    env = _subprocess_env(tmp_path)
+    env.pop("NAIL_LOCAL_PREVIEW", None)
+    env["NAIL_DEV_MODE"] = "1"
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            (
+                "import json; from core.config import init_config; "
+                "s = init_config(); "
+                "print(json.dumps({'dev': s.dev_mode, 'db': s.db_path.name}))"
+            ),
+        ],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    payload = json.loads(res.stdout.strip())
+    assert payload == {"dev": False, "db": "studio.db"}

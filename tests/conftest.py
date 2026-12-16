@@ -34,7 +34,7 @@ atexit.register(_cleanup_test_runtime_dir)
                 "working_hours": "Ежедневно с 10:00 до 21:00",
                 "timezone": "Europe/Moscow",
             },
-            "server": {"host": "127.0.0.1", "port": 8080, "dev_mode": True},
+            "server": {"host": "127.0.0.1", "port": 8080},
             "booking": {
                 "slot_step_minutes": 30,
                 "work_start_hour": 10,

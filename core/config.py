@@ -278,15 +278,16 @@ class Settings:
                 if isinstance(raw_pub, str) and raw_pub.strip()
                 else f"http://{self.host}:{self.port}"
             )
-            self.dev_mode: bool = bool(self.server.get("dev_mode", False))
-            env_dev_raw = os.getenv("NAIL_DEV_MODE", "").strip()
-            if env_dev_raw:
-                self.dev_mode = env_dev_raw.lower() in ("1", "true", "yes", "on")
-
             is_preview = is_local_preview_enabled()
+            legacy_dev_flag = bool(self.server.get("dev_mode", False)) or bool(os.getenv("NAIL_DEV_MODE", "").strip())
+            if not is_preview and legacy_dev_flag:
+                logger.warning(
+                    "Ignoring legacy dev_mode / NAIL_DEV_MODE configuration; "
+                    "local preview is enabled exclusively via NAIL_LOCAL_PREVIEW=1."
+                )
+            self.dev_mode: bool = is_preview
             if is_preview:
                 self.host = "127.0.0.1"
-                self.dev_mode = True
                 self.public_url = f"http://127.0.0.1:{self.port}"
                 if PREVIEW_ADMIN_TELEGRAM_ID not in self.admin_telegram_ids:
                     self.admin_telegram_ids = [*self.admin_telegram_ids, PREVIEW_ADMIN_TELEGRAM_ID]

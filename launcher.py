@@ -236,6 +236,17 @@ def preview() -> None:
         shutil.rmtree(preview_dir, ignore_errors=True)
 
 
+def _has_configured_bot_token(root: Path) -> bool:
+    from dotenv import dotenv_values
+
+    from core.config import is_configured_bot_token
+
+    env_path = root / ".env"
+    env_map = dotenv_values(env_path) if env_path.is_file() else {}
+    token = str(env_map.get("BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
+    return is_configured_bot_token(token)
+
+
 def main() -> None:
     from wizard_ui import clear, field, panel
     while True:
@@ -270,7 +281,7 @@ def main() -> None:
                     field("Enter — вернуться в меню")
                     continue
 
-                if server.get("dev_mode", False):
+                if not _has_configured_bot_token(ROOT):
                     panel("Бот пока не подключён", ("Выберите «Подключить своего бота» в главном меню.",))
                 else:
                     print("  Бот запускается. Ctrl+C — остановить и вернуться.")

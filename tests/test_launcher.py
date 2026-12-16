@@ -367,6 +367,7 @@ def test_preview_syncs_env_port_and_regular_launch_clears_preview_env(tmp_path, 
     assert any(":18080/api/health" in u for u in seen_urls)
 
     # Choosing option "3" (regular run) clears NAIL_LOCAL_PREVIEW even if set in current shell
+    (tmp_path / ".env").write_text("BOT_TOKEN=987654:RealBotTokenForLauncherTest\n", encoding="utf-8")
     launched_envs: list[dict] = []
 
     class DoneProc:

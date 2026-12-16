@@ -149,7 +149,7 @@ def test_telegram_setup_disables_demo_and_preserves_other_secrets(tmp_path, monk
     monkeypatch.setattr("setup_wizard.identify_owner", lambda *args: 42)
     assert configure(tmp_path)
     result = json.loads((tmp_path / "data" / "config.json").read_text(encoding="utf-8"))
-    assert result["server"]["dev_mode"] is False
+    assert "dev_mode" not in result["server"]
     assert result["admin_telegram_ids"] == [42]
     assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8")) == config
     assert "SECRET_KEY=keep" in (tmp_path / ".env").read_text(encoding="utf-8")
@@ -231,7 +231,7 @@ def test_local_demo_choice_writes_isolated_preview_config_without_mutating_live_
     preview_cfg_path = tmp_path / "data" / "preview_config.json"
     assert preview_cfg_path.is_file()
     preview_cfg = json.loads(preview_cfg_path.read_text(encoding="utf-8"))
-    assert preview_cfg["server"]["dev_mode"] is True
+    assert "dev_mode" not in preview_cfg["server"]
     assert preview_cfg["server"]["host"] == "127.0.0.1"
     assert preview_cfg["server"]["public_url"] == "http://127.0.0.1:8080"
     assert PREVIEW_ADMIN_TELEGRAM_ID in preview_cfg["admin_telegram_ids"]

@@ -26,7 +26,7 @@ def test_container_configuration_preserves_salon_and_admins(tmp_path):
     module = importlib.import_module("core.container_config")
     module.configure_container(path)
     configured = json.loads(path.read_text(encoding="utf-8"))
-    assert configured["server"] == {"host": "0.0.0.0", "dev_mode": False, "port": 8080}
+    assert configured["server"] == {"host": "0.0.0.0", "port": 8080}
     assert configured["admin_telegram_ids"] == [123]
     assert configured["salon"] == config["salon"]
     assert "python -m core.container_config" in (ROOT / "Dockerfile").read_text(encoding="utf-8")
@@ -36,6 +36,12 @@ def test_docker_compose_persists_config_on_data_volume():
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "NAIL_CONFIG_PATH: /app/data/config.json" in compose
     assert "./data:/app/data" in compose
+
+
+def test_docker_compose_binds_loopback_by_default():
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert '"${NAIL_BIND_HOST:-127.0.0.1}:${NAIL_BIND_PORT:-8080}:8080"' in compose
+    assert '- "8080:8080"' not in compose
 
 
 def test_ensure_persisted_config_seeds_once_and_preserves_changes(tmp_path):
@@ -77,7 +83,7 @@ def test_container_runtime_env_overrides_persisted_server_binding(tmp_path: Path
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "ENV NAIL_SERVER_HOST=0.0.0.0" in dockerfile
     assert "ENV NAIL_SERVER_PORT=8080" in dockerfile
-    assert "ENV NAIL_DEV_MODE=0" in dockerfile
+    assert "ENV NAIL_LOCAL_PREVIEW=0" in dockerfile
 
     persisted_payload = {
         "server": {"host": "127.0.0.1", "port": 8765, "dev_mode": True},
@@ -90,7 +96,8 @@ def test_container_runtime_env_overrides_persisted_server_binding(tmp_path: Path
 
     monkeypatch.setenv("NAIL_SERVER_HOST", "0.0.0.0")
     monkeypatch.setenv("NAIL_SERVER_PORT", "8080")
-    monkeypatch.setenv("NAIL_DEV_MODE", "0")
+    monkeypatch.setenv("NAIL_DEV_MODE", "1")
+    monkeypatch.delenv("NAIL_LOCAL_PREVIEW", raising=False)
 
     loaded = Settings(lazy=True).load(config_path=persisted)
     assert loaded.host == "0.0.0.0"

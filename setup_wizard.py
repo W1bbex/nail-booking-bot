@@ -248,7 +248,8 @@ def _prepare_local_demo(root: Path, config: dict[str, Any], server: dict[str, An
         return False
     demo_config = dict(config)
     demo_server = dict(server)
-    demo_server.update(host="127.0.0.1", dev_mode=True, public_url=f"http://127.0.0.1:{port}")
+    demo_server.pop("dev_mode", None)
+    demo_server.update(host="127.0.0.1", public_url=f"http://127.0.0.1:{port}")
     demo_config["server"] = demo_server
     raw_admins = demo_config.get("admin_telegram_ids")
     demo_admins = list(raw_admins) if isinstance(raw_admins, list) else []
@@ -408,7 +409,8 @@ def _persist_live_configuration(
     lines = [line for line in prev_env.splitlines() if not re.match(r"\s*(?:export\s+)?BOT_TOKEN\s*=", line)]
     lines.append(f"BOT_TOKEN={token}")
     config["admin_telegram_ids"] = _merge_admin_ids(config.get("admin_telegram_ids", []), admin)
-    config["server"].update(public_url=url, dev_mode=False)
+    config["server"].pop("dev_mode", None)
+    config["server"].update(public_url=url)
 
     _atomic_write_text(env_path, "\n".join(lines) + "\n")
     try:
