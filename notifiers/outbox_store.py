@@ -1,6 +1,7 @@
 import json
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.engine import CursorResult
@@ -18,6 +19,60 @@ _CONFIRMED_ASSIGNMENT_EVENTS = {
     "booking_auto_assigned",
     "booking_reassigned",
 }
+
+_EXPECTED_STATUS_BY_EVENT: Dict[str, Set[str]] = {
+    "booking_created": {"pending"},
+    "manual_booking_created": {"confirmed"},
+    "booking_confirmed": {"confirmed"},
+    "booking_claimed": {"confirmed"},
+    "booking_auto_assigned": {"confirmed"},
+    "booking_reassigned": {"confirmed"},
+    "client_accepted_any_master": {"pending"},
+    "booking_awaiting_broadcast": {"pending"},
+    "booking_completed": {"completed"},
+    "booking_cancelled": {"cancelled_by_client", "cancelled_by_admin"},
+    "booking_expired_cancelled": {"cancelled_by_client", "cancelled_by_admin"},
+}
+
+
+@dataclass(frozen=True, slots=True)
+class BookingStalenessSnapshot:
+    """Typed booking state snapshot used to detect superseded outbox notifications."""
+
+    status: str
+    master_id: Optional[int] = None
+    confirmed_at: Optional[datetime] = None
+    booking_date: Optional[date] = None
+    start_time: Optional[time] = None
+    declined_master_ids: Optional[str] = None
+    client_reassign_deadline: Optional[datetime] = None
+    assignment_deadline: Optional[datetime] = None
+
+    @classmethod
+    def from_booking(cls, booking: Any) -> "BookingStalenessSnapshot":
+        """Build a staleness snapshot from a Booking ORM instance."""
+        return cls(
+            status=booking.status,
+            master_id=booking.master_id,
+            confirmed_at=booking.confirmed_at,
+            booking_date=booking.booking_date,
+            start_time=booking.start_time,
+            declined_master_ids=booking.declined_master_ids,
+            client_reassign_deadline=booking.client_reassign_deadline,
+            assignment_deadline=booking.assignment_deadline,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxDeliveryOutcome:
+    """Structured delivery outcome recorded into a NotificationOutbox entry."""
+
+    errors: Sequence[str]
+    handled_keys: Optional[Set[str]] = None
+    permanent_errors: Optional[Sequence[str]] = None
+    retry_after: Optional[int] = None
+    expected_lease: Optional[datetime] = None
+    max_attempts: int = 10
 
 
 def _utc_now_naive() -> datetime:
@@ -75,6 +130,102 @@ def _normalize_utc_iso(value: Any) -> Optional[str]:
     return dt.isoformat(timespec="microseconds")
 
 
+def _declined_flow_status_mismatch(flow_status: str, booking_status: str) -> bool:
+    if flow_status == "declined_specific":
+        return booking_status != "awaiting_client_choice"
+    if flow_status in ("declined_any", "declined_broadcast"):
+        return booking_status != "pending"
+    if flow_status == "all_declined":
+        return booking_status != "cancelled_by_admin"
+    return False
+
+
+def _deadline_matches(expected_raw: Any, actual_dt: Optional[datetime]) -> bool:
+    expected_dl = _normalize_utc_iso(expected_raw)
+    if expected_dl is not None and actual_dt is not None:
+        return expected_dl == _normalize_utc_iso(actual_dt)
+    return True
+
+
+def _is_declined_event_stale(
+    payload: Dict[str, Any],
+    snapshot: BookingStalenessSnapshot,
+) -> bool:
+    flow_status = str(payload.get("flow_status") or "")
+    if _declined_flow_status_mismatch(flow_status, snapshot.status):
+        return True
+
+    expected_date = payload.get("booking_date")
+    if (
+        isinstance(expected_date, str)
+        and snapshot.booking_date is not None
+        and expected_date != snapshot.booking_date.isoformat()
+    ):
+        return True
+
+    expected_start_time = payload.get("start_time")
+    if (
+        isinstance(expected_start_time, str)
+        and snapshot.start_time is not None
+        and expected_start_time != snapshot.start_time.strftime("%H:%M")
+    ):
+        return True
+
+    if flow_status == "declined_specific":
+        expected_declined = payload.get("declined_master_ids")
+        if (
+            isinstance(expected_declined, str)
+            and snapshot.declined_master_ids is not None
+            and expected_declined != (snapshot.declined_master_ids or "")
+        ):
+            return True
+        if not _deadline_matches(payload.get("client_reassign_deadline"), snapshot.client_reassign_deadline):
+            return True
+    elif flow_status == "declined_any":
+        if not _deadline_matches(payload.get("assignment_deadline"), snapshot.assignment_deadline):
+            return True
+    return False
+
+
+def _is_confirmed_assignment_stale(
+    payload: Dict[str, Any],
+    snapshot: BookingStalenessSnapshot,
+) -> bool:
+    expected_master_id = payload.get("master_id")
+    if (
+        type(expected_master_id) is int
+        and snapshot.master_id is not None
+        and expected_master_id != snapshot.master_id
+    ):
+        return True
+    expected_confirmed_at = _normalize_utc_iso(payload.get("confirmed_at"))
+    if expected_confirmed_at is not None:
+        actual_confirmed_at = _normalize_utc_iso(snapshot.confirmed_at)
+        if actual_confirmed_at is None or expected_confirmed_at != actual_confirmed_at:
+            return True
+    return False
+
+
+def is_booking_event_stale(
+    event_type: str,
+    payload: Dict[str, Any],
+    snapshot: BookingStalenessSnapshot,
+) -> bool:
+    """Return True when a queued transitional notification has been superseded by newer booking state."""
+    if event_type == "booking_declined":
+        return _is_declined_event_stale(payload, snapshot)
+
+    allowed = _EXPECTED_STATUS_BY_EVENT.get(event_type)
+    if allowed is None:
+        return False
+    if snapshot.status not in allowed:
+        return True
+
+    if event_type in _CONFIRMED_ASSIGNMENT_EVENTS:
+        return _is_confirmed_assignment_stale(payload, snapshot)
+    return False
+
+
 def is_outbox_event_stale(
     event_type: str,
     payload: Dict[str, Any],
@@ -89,85 +240,28 @@ def is_outbox_event_stale(
     booking_assignment_deadline: Optional[datetime] = None,
 ) -> bool:
     """Return True when a queued transitional notification has been superseded by a newer status or assignment."""
-    expected_by_event = {
-        "booking_created": {"pending"},
-        "manual_booking_created": {"confirmed"},
-        "booking_confirmed": {"confirmed"},
-        "booking_claimed": {"confirmed"},
-        "booking_auto_assigned": {"confirmed"},
-        "booking_reassigned": {"confirmed"},
-        "client_accepted_any_master": {"pending"},
-        "booking_awaiting_broadcast": {"pending"},
-        "booking_completed": {"completed"},
-        "booking_cancelled": {"cancelled_by_client", "cancelled_by_admin"},
-        "booking_expired_cancelled": {"cancelled_by_client", "cancelled_by_admin"},
-    }
-    if event_type == "booking_declined":
-        flow_status = str(payload.get("flow_status") or "")
-        if flow_status == "declined_specific":
-            if booking_status != "awaiting_client_choice":
-                return True
-        elif flow_status in ("declined_any", "declined_broadcast"):
-            if booking_status != "pending":
-                return True
-        elif flow_status == "all_declined":
-            if booking_status != "cancelled_by_admin":
-                return True
+    snapshot = BookingStalenessSnapshot(
+        status=booking_status,
+        master_id=booking_master_id,
+        confirmed_at=booking_confirmed_at,
+        booking_date=booking_date,
+        start_time=booking_start_time,
+        declined_master_ids=booking_declined_master_ids,
+        client_reassign_deadline=booking_client_reassign_deadline,
+        assignment_deadline=booking_assignment_deadline,
+    )
+    return is_booking_event_stale(event_type, payload, snapshot)
 
-        expected_date = payload.get("booking_date")
-        if (
-            isinstance(expected_date, str)
-            and booking_date is not None
-            and expected_date != booking_date.isoformat()
-        ):
-            return True
-        expected_start_time = payload.get("start_time")
-        if (
-            isinstance(expected_start_time, str)
-            and booking_start_time is not None
-            and expected_start_time != booking_start_time.strftime("%H:%M")
-        ):
-            return True
 
-        if flow_status == "declined_specific":
-            expected_declined = payload.get("declined_master_ids")
-            if (
-                isinstance(expected_declined, str)
-                and booking_declined_master_ids is not None
-                and expected_declined != (booking_declined_master_ids or "")
-            ):
-                return True
-            expected_reassign_dl = _normalize_utc_iso(payload.get("client_reassign_deadline"))
-            if expected_reassign_dl is not None and booking_client_reassign_deadline is not None:
-                if expected_reassign_dl != _normalize_utc_iso(booking_client_reassign_deadline):
-                    return True
-        elif flow_status == "declined_any":
-            expected_assign_dl = _normalize_utc_iso(payload.get("assignment_deadline"))
-            if expected_assign_dl is not None and booking_assignment_deadline is not None:
-                if expected_assign_dl != _normalize_utc_iso(booking_assignment_deadline):
-                    return True
-        return False
-
-    allowed = expected_by_event.get(event_type)
-    if allowed is None:
-        return False
-    if booking_status not in allowed:
-        return True
-
-    if event_type in _CONFIRMED_ASSIGNMENT_EVENTS:
-        expected_master_id = payload.get("master_id")
-        if (
-            type(expected_master_id) is int
-            and booking_master_id is not None
-            and expected_master_id != booking_master_id
-        ):
-            return True
-        expected_confirmed_at = _normalize_utc_iso(payload.get("confirmed_at"))
-        if expected_confirmed_at is not None:
-            actual_confirmed_at = _normalize_utc_iso(booking_confirmed_at)
-            if actual_confirmed_at is None or expected_confirmed_at != actual_confirmed_at:
-                return True
-    return False
+def _due_outbox_clause(now: datetime) -> Any:
+    due_time = or_(
+        NotificationOutbox.next_attempt_at.is_(None),
+        NotificationOutbox.next_attempt_at <= now,
+    )
+    return or_(
+        and_(NotificationOutbox.status == "pending", due_time),
+        and_(NotificationOutbox.status == "processing", due_time),
+    )
 
 
 def _refresh_identity_entry(session: AsyncSession, outbox_id: int) -> None:
@@ -197,22 +291,7 @@ async def claim_outbox_with_lease(
         update(NotificationOutbox)
         .where(
             NotificationOutbox.id == outbox_id,
-            or_(
-                and_(
-                    NotificationOutbox.status == "pending",
-                    or_(
-                        NotificationOutbox.next_attempt_at.is_(None),
-                        NotificationOutbox.next_attempt_at <= now,
-                    ),
-                ),
-                and_(
-                    NotificationOutbox.status == "processing",
-                    or_(
-                        NotificationOutbox.next_attempt_at.is_(None),
-                        NotificationOutbox.next_attempt_at <= now,
-                    ),
-                ),
-            ),
+            _due_outbox_clause(now),
         )
         .values(status="processing", next_attempt_at=lease_until)
         .execution_options(synchronize_session=False)
@@ -267,24 +346,7 @@ async def fetch_due_outbox_entries(
     rows = (
         await session.execute(
             select(NotificationOutbox)
-            .where(
-                or_(
-                    and_(
-                        NotificationOutbox.status == "pending",
-                        or_(
-                            NotificationOutbox.next_attempt_at.is_(None),
-                            NotificationOutbox.next_attempt_at <= now,
-                        ),
-                    ),
-                    and_(
-                        NotificationOutbox.status == "processing",
-                        or_(
-                            NotificationOutbox.next_attempt_at.is_(None),
-                            NotificationOutbox.next_attempt_at <= now,
-                        ),
-                    ),
-                )
-            )
+            .where(_due_outbox_clause(now))
             .order_by(NotificationOutbox.id)
             .limit(limit)
             .execution_options(populate_existing=True)
@@ -349,54 +411,47 @@ async def enqueue_notification(
     return entry
 
 
-async def sync_outbox_delivery(
+async def _load_outbox_row_for_sync(
     session: AsyncSession,
     booking_id: Optional[int],
     event_type: str,
-    errors: List[str],
-    *,
-    outbox_id: Optional[int] = None,
-    handled_keys: Optional[Set[str]] = None,
-    permanent_errors: Optional[List[str]] = None,
-    retry_after: Optional[int] = None,
-    expected_lease: Optional[datetime] = None,
-    max_attempts: int = 10,
-) -> bool:
-    """Update outbox delivery status, handled_keys deduplication state, and retry backoff atomically."""
-    if not booking_id and outbox_id is None:
-        return False
+    outbox_id: Optional[int],
+) -> Optional[NotificationOutbox]:
     if outbox_id is not None:
-        row = (
+        return (
             await session.execute(
                 select(NotificationOutbox)
                 .where(NotificationOutbox.id == outbox_id)
                 .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
-    else:
-        row = (
-            await session.execute(
-                select(NotificationOutbox)
-                .where(
-                    NotificationOutbox.booking_id == booking_id,
-                    NotificationOutbox.event_type == event_type,
-                    NotificationOutbox.status == "pending",
-                )
-                .order_by(NotificationOutbox.id)
-                .execution_options(populate_existing=True)
+    return (
+        await session.execute(
+            select(NotificationOutbox)
+            .where(
+                NotificationOutbox.booking_id == booking_id,
+                NotificationOutbox.event_type == event_type,
+                NotificationOutbox.status == "pending",
             )
-        ).scalars().first()
-    if row is None:
-        return False
+            .order_by(NotificationOutbox.id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalars().first()
 
-    exp_lease: Optional[datetime] = None
-    if expected_lease is not None:
-        exp_lease = expected_lease.replace(tzinfo=None)
-        cur_lease = row.next_attempt_at.replace(tzinfo=None) if row.next_attempt_at is not None else None
-        if row.status != "processing" or cur_lease != exp_lease:
-            return False
 
-    payload, valid_payload = parse_outbox_payload(row.payload_json)
+def _lease_matches(row: NotificationOutbox, exp_lease: Optional[datetime]) -> bool:
+    if exp_lease is None:
+        return True
+    cur_lease = row.next_attempt_at.replace(tzinfo=None) if row.next_attempt_at is not None else None
+    return row.status == "processing" and cur_lease == exp_lease
+
+
+def _merge_delivery_payload(
+    raw_json: Optional[str],
+    handled_keys: Optional[Set[str]],
+    permanent_errors: Optional[Sequence[str]],
+) -> Tuple[Dict[str, Any], bool, List[str]]:
+    payload, valid_payload = parse_outbox_payload(raw_json)
     payload_changed = not valid_payload
 
     prev_key_list, keys_repaired = extract_str_list(payload, "handled_keys")
@@ -405,8 +460,7 @@ async def sync_outbox_delivery(
         payload_changed = True
 
     if handled_keys:
-        prev_keys = set(prev_key_list)
-        merged_keys = sorted(prev_keys | handled_keys)
+        merged_keys = sorted(set(prev_key_list) | handled_keys)
         if merged_keys != payload.get("handled_keys"):
             payload["handled_keys"] = merged_keys
             payload_changed = True
@@ -423,7 +477,19 @@ async def sync_outbox_delivery(
         payload["permanent_errors"] = stored_perm
         payload_changed = True
 
-    now = _utc_now_naive()
+    return payload, payload_changed, stored_perm
+
+
+def _build_sync_update_values(
+    row: NotificationOutbox,
+    outcome: OutboxDeliveryOutcome,
+    stored_perm: List[str],
+    payload: Dict[str, Any],
+    payload_changed: bool,
+    now: datetime,
+) -> Dict[str, Any]:
+    errors = outcome.errors
+    permanent_errors = outcome.permanent_errors
     all_errors = list(errors) + stored_perm
     update_values: Dict[str, Any] = {}
     if payload_changed:
@@ -438,26 +504,65 @@ async def sync_outbox_delivery(
             if stored_perm
             else None
         )
-    elif not errors and permanent_errors:
-        update_values["attempts"] = int(row.attempts or 0) + 1
-        update_values["last_error"] = "; ".join(all_errors)[:500]
+        return update_values
+
+    next_attempts = int(row.attempts or 0) + 1
+    update_values["attempts"] = next_attempts
+    update_values["last_error"] = "; ".join(all_errors)[:500]
+
+    if not errors and permanent_errors:
         update_values["status"] = "failed"
         update_values["next_attempt_at"] = None
+        return update_values
+
+    if next_attempts >= outcome.max_attempts:
+        update_values["status"] = "failed"
+        update_values["next_attempt_at"] = None
+        return update_values
+
+    update_values["status"] = "pending"
+    backoff_s = min(300, 15 * (2 ** min(next_attempts, 5)))
+    retry_after = outcome.retry_after
+    if retry_after is not None and not isinstance(retry_after, bool) and retry_after > 0:
+        delay_s = max(backoff_s, min(int(retry_after), MAX_RETRY_AFTER_SECONDS))
     else:
-        next_attempts = int(row.attempts or 0) + 1
-        update_values["attempts"] = next_attempts
-        update_values["last_error"] = "; ".join(all_errors)[:500]
-        if next_attempts >= max_attempts:
-            update_values["status"] = "failed"
-            update_values["next_attempt_at"] = None
-        else:
-            update_values["status"] = "pending"
-            backoff_s = min(300, 15 * (2 ** min(next_attempts, 5)))
-            if retry_after is not None and not isinstance(retry_after, bool) and retry_after > 0:
-                delay_s = max(backoff_s, min(int(retry_after), MAX_RETRY_AFTER_SECONDS))
-            else:
-                delay_s = backoff_s
-            update_values["next_attempt_at"] = now + timedelta(seconds=delay_s)
+        delay_s = backoff_s
+    update_values["next_attempt_at"] = now + timedelta(seconds=delay_s)
+    return update_values
+
+
+async def sync_outbox_delivery_outcome(
+    session: AsyncSession,
+    booking_id: Optional[int],
+    event_type: str,
+    outcome: OutboxDeliveryOutcome,
+    *,
+    outbox_id: Optional[int] = None,
+) -> bool:
+    """Update outbox delivery status, handled_keys deduplication state, and retry backoff atomically."""
+    if not booking_id and outbox_id is None:
+        return False
+    row = await _load_outbox_row_for_sync(session, booking_id, event_type, outbox_id)
+    if row is None:
+        return False
+
+    exp_lease = outcome.expected_lease.replace(tzinfo=None) if outcome.expected_lease is not None else None
+    if not _lease_matches(row, exp_lease):
+        return False
+
+    payload, payload_changed, stored_perm = _merge_delivery_payload(
+        row.payload_json,
+        outcome.handled_keys,
+        outcome.permanent_errors,
+    )
+    update_values = _build_sync_update_values(
+        row,
+        outcome,
+        stored_perm,
+        payload,
+        payload_changed,
+        _utc_now_naive(),
+    )
 
     target_id = row.id
     where_clauses: List[Any] = [NotificationOutbox.id == target_id]
@@ -481,3 +586,34 @@ async def sync_outbox_delivery(
     await session.commit()
     _refresh_identity_entry(session, target_id)
     return True
+
+
+async def sync_outbox_delivery(
+    session: AsyncSession,
+    booking_id: Optional[int],
+    event_type: str,
+    errors: List[str],
+    *,
+    outbox_id: Optional[int] = None,
+    handled_keys: Optional[Set[str]] = None,
+    permanent_errors: Optional[List[str]] = None,
+    retry_after: Optional[int] = None,
+    expected_lease: Optional[datetime] = None,
+    max_attempts: int = 10,
+) -> bool:
+    """Update outbox delivery status, handled_keys deduplication state, and retry backoff atomically."""
+    outcome = OutboxDeliveryOutcome(
+        errors=errors,
+        handled_keys=handled_keys,
+        permanent_errors=permanent_errors,
+        retry_after=retry_after,
+        expected_lease=expected_lease,
+        max_attempts=max_attempts,
+    )
+    return await sync_outbox_delivery_outcome(
+        session,
+        booking_id,
+        event_type,
+        outcome,
+        outbox_id=outbox_id,
+    )
