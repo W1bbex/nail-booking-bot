@@ -17,6 +17,9 @@ from sqlalchemy.pool import StaticPool
 from core.models import Booking
 
 _CONFIGURED_ENGINES: WeakSet[Engine] = WeakSet()
+_SQLITE_READ_ONLY_PREFIXES = frozenset(
+    {"SELECT", "PRAGMA", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"}
+)
 
 
 def configure_sqlite_engine(
@@ -48,8 +51,24 @@ def configure_sqlite_engine(
         @event.listens_for(sync_engine, "begin")
         def _on_sqlite_begin(conn) -> None:
             mode = conn.get_execution_options().get("sqlite_begin_mode")
-            stmt = "BEGIN IMMEDIATE" if mode == "IMMEDIATE" else "BEGIN"
+            effective_mode = "IMMEDIATE" if mode == "IMMEDIATE" else "DEFERRED"
+            stmt = "BEGIN IMMEDIATE" if effective_mode == "IMMEDIATE" else "BEGIN"
             conn.exec_driver_sql(stmt)
+            conn.info["sqlite_begin_mode"] = effective_mode
+            conn.info["sqlite_tx_has_writes"] = False
+
+        @event.listens_for(sync_engine, "before_cursor_execute")
+        def _on_sqlite_before_execute(
+            conn, _cursor, statement, _parameters, _context, _executemany
+        ) -> None:
+            if not conn.in_transaction():
+                return
+            stripped = statement.lstrip()
+            if not stripped:
+                return
+            first_word = stripped.split(None, 1)[0].upper()
+            if first_word not in _SQLITE_READ_ONLY_PREFIXES:
+                conn.info["sqlite_tx_has_writes"] = True
 
 
 def date_lock_key(target_date: date) -> str:
@@ -206,9 +225,41 @@ def _is_sqlite_busy_error(exc: OperationalError) -> bool:
     return "database is locked" in msg or "database table is locked" in msg
 
 
+async def close_readonly_sqlite_transaction(
+    session: AsyncSession,
+    *,
+    preserve_objects: Sequence[object] = (),
+) -> bool:
+    """Close a clean read-only SQLite DEFERRED autobegin transaction so writes can BEGIN IMMEDIATE."""
+    if not isinstance(session, AsyncSession):
+        return False
+    if not _is_sqlite_session(session) or _is_static_pool_sqlite(session):
+        return False
+    if not session.in_transaction():
+        return False
+    if session.new or session.dirty or session.deleted:
+        return False
+
+    conn = await session.connection()
+    if conn.info.get("sqlite_begin_mode") == "IMMEDIATE":
+        return False
+    if conn.info.get("sqlite_tx_has_writes", True):
+        return False
+
+    for obj in preserve_objects:
+        if obj in session:
+            session.expunge(obj)
+    await session.rollback()
+    return True
+
+
 async def _begin_immediate_if_sqlite(session: AsyncSession, *, max_attempts: int = 8) -> None:
-    if not _is_sqlite_session(session) or _is_static_pool_sqlite(session) or session.in_transaction():
+    if not _is_sqlite_session(session) or _is_static_pool_sqlite(session):
         return
+
+    if session.in_transaction():
+        if not await close_readonly_sqlite_transaction(session):
+            return
 
     for attempt in range(max_attempts):
         try:
@@ -292,6 +343,7 @@ async def booking_record_write(
                 )
             ).scalar_one_or_none()
             if booking is not None and date_lock_key(booking.booking_date) not in keys:
+                await session.rollback()
                 continue
             yield booking
             return

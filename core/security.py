@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import is_configured_bot_token, settings
 from core.database import get_db
+from core.db_transactions import close_readonly_sqlite_transaction
 from core.logger import setup_logger
 from core.models import Master, User
 from core.sqlite_errors import matches_sqlite_constraint
@@ -200,7 +201,10 @@ async def get_current_user(
             await db.commit()
             await db.refresh(user)
 
-    if not user.is_active:
+    is_active = bool(user.is_active)
+    await close_readonly_sqlite_transaction(db, preserve_objects=(user,))
+
+    if not is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Ваш профиль деактивирован")
 
     return user

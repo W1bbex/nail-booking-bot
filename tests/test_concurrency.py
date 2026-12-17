@@ -601,6 +601,159 @@ def test_multiprocess_sqlite_wal_prevents_double_booking(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_fastapi_write_routes_emit_begin_immediate_on_file_sqlite(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from api.app import app
+    from core.database import get_db
+    from core.db_transactions import configure_sqlite_engine
+    from core.models import Base, Master, Service, User
+
+    db_file = tmp_path / "fastapi_wal.db"
+    file_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    configure_sqlite_engine(file_engine.sync_engine)
+
+    begins: list[str] = []
+
+    @event.listens_for(file_engine.sync_engine, "before_cursor_execute")
+    def _record_begins(_conn, _cursor, statement, _params, _ctx, _executemany):
+        upper = statement.strip().upper()
+        if upper.startswith("BEGIN"):
+            begins.append(upper)
+
+    async with file_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(file_engine, expire_on_commit=False)
+    async with session_factory() as seed_session:
+        seed_session.add(
+            Master(id=1, full_name="Мастер 1", specialization="Топ", experience_years=5, is_active=True)
+        )
+        seed_session.add(
+            Service(id=1, category="Маникюр", name="Комплекс", duration_minutes=60, price=2000, is_active=True)
+        )
+        seed_session.add(
+            User(id=1, telegram_id=999000101, full_name="Тестовый клиент", phone="+79991112233", role="client")
+        )
+        seed_session.add(
+            User(id=2, telegram_id=5568814893, full_name="Администратор", phone="+79998887766", role="admin")
+        )
+        await seed_session.commit()
+
+    async def override_get_db():
+        async with session_factory() as session:
+            yield session
+
+    target_date = (date.today() + timedelta(days=5)).isoformat()
+    mock_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=101)),
+        edit_message_text=AsyncMock(),
+    )
+    old_bot = getattr(app.state, "bot", None)
+    app.state.bot = mock_bot
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as ac:
+            begins.clear()
+            resp = await ac.post(
+                "/api/bookings",
+                headers={"X-Dev-User-Id": "999000101"},
+                json={
+                    "master_id": 1,
+                    "service_id": 1,
+                    "date": target_date,
+                    "start_time": "12:00",
+                    "client_name": "Тестовый клиент",
+                    "client_phone": "+79991112233",
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            assert "BEGIN IMMEDIATE" in begins, begins
+
+            begins.clear()
+            manual_resp = await ac.post(
+                "/api/admin/manual-booking",
+                headers={"X-Dev-User-Id": "5568814893"},
+                json={
+                    "master_id": 1,
+                    "service_id": 1,
+                    "date": target_date,
+                    "start_time": "15:00",
+                    "client_name": "Ручной клиент",
+                    "client_phone": "+79995556677",
+                },
+            )
+            assert manual_resp.status_code == 200, manual_resp.text
+            assert "BEGIN IMMEDIATE" in begins, begins
+    finally:
+        app.state.bot = old_bot
+        app.dependency_overrides.clear()
+        await file_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_begin_immediate_upgrades_readonly_autobegin_and_preserves_flushed_writes(tmp_path):
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from core.db_transactions import configure_sqlite_engine, serializable_write
+    from core.models import Base, Master
+
+    db_file = tmp_path / "upgrade_tx.db"
+    file_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    configure_sqlite_engine(file_engine.sync_engine)
+
+    begins: list[str] = []
+
+    @event.listens_for(file_engine.sync_engine, "before_cursor_execute")
+    def _record_begins(_conn, _cursor, statement, _params, _ctx, _executemany):
+        upper = statement.strip().upper()
+        if upper.startswith("BEGIN"):
+            begins.append(upper)
+
+    async with file_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(file_engine, expire_on_commit=False)
+    try:
+        # Part A: read-only DEFERRED autobegin is rolled back cleanly and upgraded to BEGIN IMMEDIATE
+        async with session_factory() as session:
+            begins.clear()
+            await session.execute(select(Master))
+            assert session.in_transaction()
+            assert begins == ["BEGIN"]
+
+            async with serializable_write(session, keys=("date:2026-12-20",)):
+                conn = await session.connection()
+                assert conn.info.get("sqlite_begin_mode") == "IMMEDIATE"
+                assert "BEGIN IMMEDIATE" in begins
+
+        # Part B: flushed uncommitted write in the session MUST NOT be rolled back
+        async with session_factory() as session:
+            begins.clear()
+            session.add(
+                Master(full_name="Flushed Master", specialization="Топ", experience_years=4, is_active=True)
+            )
+            await session.flush()
+
+            async with serializable_write(session, exclusive=True):
+                await session.commit()
+
+        async with session_factory() as verify_session:
+            saved = (
+                await verify_session.execute(select(Master).where(Master.full_name == "Flushed Master"))
+            ).scalar_one_or_none()
+            assert saved is not None
+    finally:
+        await file_engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_keyed_async_lock_manager_rw_gate_cancellation_and_weakref_cleanup():
     import gc
 
