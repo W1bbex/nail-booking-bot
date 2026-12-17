@@ -2,11 +2,11 @@
 import asyncio
 import random
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date
-from typing import AsyncGenerator, Dict, Optional, Sequence
-from weakref import WeakKeyDictionary, WeakSet
+from typing import AsyncGenerator, Optional, Sequence
+from weakref import WeakKeyDictionary, WeakSet, WeakValueDictionary
 
 from sqlalchemy import Engine, event, select
 from sqlalchemy.exc import OperationalError
@@ -59,12 +59,16 @@ def date_lock_key(target_date: date) -> str:
 
 @dataclass(slots=True)
 class _LoopTransactionState:
-    cond: asyncio.Condition = field(default_factory=asyncio.Condition)
+    exclusive_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    exclusive_gate: asyncio.Event = field(default_factory=asyncio.Event)
+    no_shared: asyncio.Event = field(default_factory=asyncio.Event)
     active_shared: int = 0
-    waiting_exclusive: int = 0
     exclusive_held: bool = False
-    key_locks: Dict[str, asyncio.Lock] = field(default_factory=dict)
-    key_refs: Dict[str, int] = field(default_factory=dict)
+    key_locks: WeakValueDictionary[str, asyncio.Lock] = field(default_factory=WeakValueDictionary)
+
+    def __post_init__(self) -> None:
+        self.exclusive_gate.set()
+        self.no_shared.set()
 
 
 class _ExclusiveLockProxy:
@@ -117,82 +121,23 @@ class KeyedAsyncLockManager:
 
     async def acquire_exclusive(self) -> None:
         state = self._state()
-        async with state.cond:
-            state.waiting_exclusive += 1
-            try:
-                while state.exclusive_held or state.active_shared > 0:
-                    await state.cond.wait()
-            finally:
-                state.waiting_exclusive -= 1
-            state.exclusive_held = True
+        await state.exclusive_lock.acquire()
+        try:
+            state.exclusive_gate.clear()
+            await state.no_shared.wait()
+        except BaseException:
+            state.exclusive_gate.set()
+            state.exclusive_lock.release()
+            raise
+        state.exclusive_held = True
 
     def release_exclusive(self) -> None:
         state = self._state()
         if not state.exclusive_held:
             return
         state.exclusive_held = False
-        # asyncio.Condition.notify_all requires holding its underlying lock; schedule safely via task if needed.
-        loop = asyncio.get_running_loop()
-        if state.cond.locked():
-            loop.create_task(self._notify_exclusive_released(state))
-            return
-        # Acquire synchronously only when uncontended; fallback to task otherwise.
-        loop.create_task(self._notify_exclusive_released(state))
-
-    async def _notify_exclusive_released(self, state: _LoopTransactionState) -> None:
-        async with state.cond:
-            state.cond.notify_all()
-
-    async def _acquire_shared(self, keys: Sequence[str]) -> list[str]:
-        state = self._state()
-        ordered = sorted(set(keys))
-        async with state.cond:
-            while state.exclusive_held or state.waiting_exclusive > 0:
-                await state.cond.wait()
-            state.active_shared += 1
-
-        acquired: list[str] = []
-        try:
-            for key in ordered:
-                lock = state.key_locks.get(key)
-                if lock is None:
-                    lock = asyncio.Lock()
-                    state.key_locks[key] = lock
-                state.key_refs[key] = state.key_refs.get(key, 0) + 1
-                try:
-                    await lock.acquire()
-                except BaseException:
-                    state.key_refs[key] -= 1
-                    if state.key_refs[key] <= 0:
-                        state.key_refs.pop(key, None)
-                        if not lock.locked():
-                            state.key_locks.pop(key, None)
-                    raise
-                acquired.append(key)
-        except BaseException:
-            await self._release_shared(acquired)
-            raise
-        return ordered
-
-    async def _release_shared(self, ordered: Sequence[str]) -> None:
-        state = self._state()
-        for key in reversed(ordered):
-            lock = state.key_locks.get(key)
-            if lock is not None and lock.locked():
-                lock.release()
-            remaining = state.key_refs.get(key, 0) - 1
-            if remaining <= 0:
-                state.key_refs.pop(key, None)
-                if lock is not None and not lock.locked():
-                    state.key_locks.pop(key, None)
-            else:
-                state.key_refs[key] = remaining
-
-        async with state.cond:
-            if state.active_shared > 0:
-                state.active_shared -= 1
-            if state.active_shared == 0:
-                state.cond.notify_all()
+        state.exclusive_gate.set()
+        state.exclusive_lock.release()
 
     @asynccontextmanager
     async def scoped_lock(
@@ -206,17 +151,31 @@ class KeyedAsyncLockManager:
             try:
                 yield
             finally:
-                state = self._state()
-                async with state.cond:
-                    state.exclusive_held = False
-                    state.cond.notify_all()
+                self.release_exclusive()
             return
 
-        ordered = await self._acquire_shared(keys)
+        state = self._state()
+        while not state.exclusive_gate.is_set():
+            await state.exclusive_gate.wait()
+        state.active_shared += 1
+        state.no_shared.clear()
+
         try:
-            yield
+            locks: list[asyncio.Lock] = []
+            for key in sorted(set(keys)):
+                lock = state.key_locks.get(key)
+                if lock is None:
+                    lock = asyncio.Lock()
+                    state.key_locks[key] = lock
+                locks.append(lock)
+            async with AsyncExitStack() as stack:
+                for lock in locks:
+                    await stack.enter_async_context(lock)
+                yield
         finally:
-            await self._release_shared(ordered)
+            state.active_shared -= 1
+            if state.active_shared == 0:
+                state.no_shared.set()
 
     def exclusive_lock_proxy(self) -> _ExclusiveLockProxy:
         return _ExclusiveLockProxy(self)

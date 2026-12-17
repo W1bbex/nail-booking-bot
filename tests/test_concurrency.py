@@ -598,3 +598,114 @@ def test_multiprocess_sqlite_wal_prevents_double_booking(tmp_path):
     assert [k for k, _ in same_slot_outcomes].count("error") == 0, same_slot_outcomes
     assert [k for k, _ in distinct_outcomes].count("ok") == 4, distinct_outcomes
     assert [k for k, _ in distinct_outcomes].count("error") == 0, distinct_outcomes
+
+
+@pytest.mark.asyncio
+async def test_keyed_async_lock_manager_rw_gate_cancellation_and_weakref_cleanup():
+    import gc
+
+    from core.db_transactions import KeyedAsyncLockManager
+
+    manager = KeyedAsyncLockManager()
+
+    # 1. Distinct keys run concurrently; identical key serializes
+    entered_distinct = [asyncio.Event(), asyncio.Event()]
+    release_distinct = asyncio.Event()
+
+    async def hold_key(idx: int, key: str) -> None:
+        async with manager.scoped_lock(keys=(key,)):
+            entered_distinct[idx].set()
+            await release_distinct.wait()
+
+    t1 = asyncio.create_task(hold_key(0, "date:2026-12-21"))
+    t2 = asyncio.create_task(hold_key(1, "date:2026-12-22"))
+    await asyncio.wait_for(asyncio.gather(entered_distinct[0].wait(), entered_distinct[1].wait()), timeout=2.0)
+    release_distinct.set()
+    await asyncio.gather(t1, t2)
+
+    events: list[str] = []
+    shared_entered = asyncio.Event()
+    release_shared = asyncio.Event()
+    exclusive_waiting = asyncio.Event()
+    exclusive_entered = asyncio.Event()
+
+    async def shared_holder() -> None:
+        async with manager.scoped_lock(keys=("date:2026-12-23",)):
+            events.append("shared1_enter")
+            shared_entered.set()
+            await release_shared.wait()
+            events.append("shared1_exit")
+
+    async def exclusive_holder() -> None:
+        await shared_entered.wait()
+        exclusive_waiting.set()
+        await manager.acquire_exclusive()
+        try:
+            events.append("exclusive_enter")
+            exclusive_entered.set()
+            assert manager.is_exclusive_locked()
+        finally:
+            events.append("exclusive_exit")
+            manager.release_exclusive()
+
+    async def blocked_shared() -> None:
+        await exclusive_waiting.wait()
+        await asyncio.sleep(0.02)
+        assert not manager.is_exclusive_locked()
+        async with manager.scoped_lock(keys=("date:2026-12-23",)):
+            events.append("shared2_enter")
+
+    sh_task = asyncio.create_task(shared_holder())
+    ex_task = asyncio.create_task(exclusive_holder())
+    sh2_task = asyncio.create_task(blocked_shared())
+
+    await shared_entered.wait()
+    await exclusive_waiting.wait()
+    await asyncio.sleep(0.04)
+    assert not exclusive_entered.is_set()
+    release_shared.set()
+    await asyncio.gather(sh_task, ex_task, sh2_task)
+    assert events == [
+        "shared1_enter",
+        "shared1_exit",
+        "exclusive_enter",
+        "exclusive_exit",
+        "shared2_enter",
+    ]
+    assert not manager.is_exclusive_locked()
+
+    # 3. Cancellation while waiting on a second key cleans up the first lock and active_shared
+    first_key_locked = asyncio.Event()
+    release_first_key = asyncio.Event()
+    holder_a = asyncio.Event()
+    release_b = asyncio.Event()
+
+    async def hold_b() -> None:
+        async with manager.scoped_lock(keys=("b",)):
+            first_key_locked.set()
+            await release_b.wait()
+
+    async def waiter_ab() -> None:
+        await first_key_locked.wait()
+        holder_a.set()
+        async with manager.scoped_lock(keys=("a", "b")):
+            await release_first_key.wait()
+
+    tb = asyncio.create_task(hold_b())
+    tab = asyncio.create_task(waiter_ab())
+    await holder_a.wait()
+    await asyncio.sleep(0.02)
+    tab.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tab
+
+    release_b.set()
+    await tb
+
+    # Both "a" and "b" are unlocked and active_shared returned to 0
+    async with manager.scoped_lock(keys=("a", "b")):
+        pass
+    assert manager._state().active_shared == 0
+
+    gc.collect()
+    assert len(manager._state().key_locks) == 0
