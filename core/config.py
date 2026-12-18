@@ -158,6 +158,111 @@ def convert_salon_naive_datetime(
     return value.replace(tzinfo=from_tz, fold=0).astimezone(to_tz).replace(tzinfo=None)
 
 
+def _resolve_config_target_path(
+    config_path: Path | None,
+    explicit_config_path: Path | None,
+) -> Path:
+    target_path = config_path or explicit_config_path or CONFIG_PATH
+    if (
+        is_local_preview_enabled()
+        and config_path is None
+        and explicit_config_path is None
+        and target_path in (BUNDLED_CONFIG_PATH, BASE_DIR / "data" / "config.json")
+    ):
+        return ensure_persisted_config(DATA_DIR / "preview_config.json", seed_path=target_path)
+    return target_path
+
+
+def _validate_booking_hours(booking: Dict[str, Any]) -> None:
+    raw_start = booking.get("work_start_hour", 10)
+    raw_end = booking.get("work_end_hour", 21)
+    if type(raw_start) is not int or type(raw_end) is not int:
+        raise ValueError("work_start_hour и work_end_hour должны быть целыми числами")
+    if not (0 <= raw_start <= 22) or not (1 <= raw_end <= 23) or raw_start >= raw_end:
+        raise ValueError(
+            "Некорректные рабочие часы в booking: требуется 0 <= work_start_hour < work_end_hour <= 23"
+        )
+
+
+def _parse_admin_ids(raw_admin_ids: Any) -> List[int]:
+    if not isinstance(raw_admin_ids, list):
+        return []
+    parsed_admins: List[int] = []
+    for item in raw_admin_ids:
+        try:
+            parsed_admins.append(int(item))
+        except (ValueError, TypeError):
+            logger.warning(f"Ignoring invalid admin telegram ID: {item}")
+    return parsed_admins
+
+
+def _resolve_server_binding(server: Dict[str, Any], *, is_preview: bool) -> tuple[str, int, str]:
+    raw_host = server.get("host")
+    host = raw_host.strip() if isinstance(raw_host, str) and raw_host.strip() else "127.0.0.1"
+    try:
+        raw_port = server.get("port")
+        port = int(raw_port) if raw_port is not None and not isinstance(raw_port, bool) else 8080
+    except (ValueError, TypeError):
+        logger.warning("Invalid server port in config.json, defaulting to 8080")
+        port = 8080
+
+    env_host = os.getenv("NAIL_SERVER_HOST", "").strip()
+    if env_host:
+        host = env_host
+    env_port_raw = os.getenv("NAIL_SERVER_PORT", "").strip()
+    if env_port_raw:
+        try:
+            env_port = int(env_port_raw)
+        except ValueError as port_exc:
+            raise ValueError(f"Некорректный порт NAIL_SERVER_PORT={env_port_raw!r}") from port_exc
+        if not (1 <= env_port <= 65535):
+            raise ValueError(f"Порт NAIL_SERVER_PORT={env_port} должен быть в диапазоне 1..65535")
+        port = env_port
+
+    raw_pub = server.get("public_url")
+    public_url = (
+        raw_pub.strip()
+        if isinstance(raw_pub, str) and raw_pub.strip()
+        else f"http://{host}:{port}"
+    )
+
+    legacy_dev_flag = bool(server.get("dev_mode", False)) or bool(os.getenv("NAIL_DEV_MODE", "").strip())
+    if not is_preview and legacy_dev_flag:
+        logger.warning(
+            "Ignoring legacy dev_mode / NAIL_DEV_MODE configuration; "
+            "local preview is enabled exclusively via NAIL_LOCAL_PREVIEW=1."
+        )
+    if is_preview:
+        host = "127.0.0.1"
+        public_url = f"http://127.0.0.1:{port}"
+    if is_preview and host not in ("127.0.0.1", "::1", "localhost"):
+        raise ValueError("dev_mode разрешён только на локальном интерфейсе")
+    return host, port, public_url
+
+
+def _build_allowed_origins(
+    server: Dict[str, Any],
+    *,
+    host: str,
+    port: int,
+    public_url: str,
+    dev_mode: bool,
+) -> List[str]:
+    parsed_pub = urlparse(public_url)
+    origins_set = {"https://web.telegram.org"}
+    if parsed_pub.scheme and parsed_pub.netloc:
+        origins_set.add(f"{parsed_pub.scheme}://{parsed_pub.netloc}")
+    configured_origins = server.get("allowed_origins", [])
+    if isinstance(configured_origins, list):
+        for origin in configured_origins:
+            if isinstance(origin, str) and origin.strip():
+                origins_set.add(origin.strip().rstrip("/"))
+    if dev_mode or host in ("127.0.0.1", "::1", "localhost"):
+        origins_set.add(f"http://127.0.0.1:{port}")
+        origins_set.add(f"http://localhost:{port}")
+    return sorted(origins_set)
+
+
 class Settings:
     def __init__(self, config_path: Path | None = None, *, lazy: bool = False) -> None:
         self._loaded: bool = False
@@ -196,17 +301,7 @@ class Settings:
 
         # Tier 1: Secrets from environment
         self.bot_token: str = os.getenv("BOT_TOKEN", "").strip()
-
-        target_path = config_path or self._explicit_config_path or CONFIG_PATH
-        if (
-            is_local_preview_enabled()
-            and config_path is None
-            and self._explicit_config_path is None
-            and target_path in (BUNDLED_CONFIG_PATH, BASE_DIR / "data" / "config.json")
-        ):
-            target_path = ensure_persisted_config(DATA_DIR / "preview_config.json", seed_path=target_path)
-
-        # Tier 2: Operational config from JSON
+        target_path = _resolve_config_target_path(config_path, self._explicit_config_path)
         if not target_path.is_file():
             logger.critical(f"Missing configuration file: {target_path}")
             sys.exit(1)
@@ -214,110 +309,43 @@ class Settings:
         try:
             with open(target_path, "r", encoding="utf-8") as f:
                 raw_config: Any = json.load(f)
-
             if not isinstance(raw_config, dict):
                 raise ValueError("Корневой элемент конфигурации должен быть JSON-объектом")
 
             raw_salon = raw_config.get("salon")
             self.salon: Dict[str, Any] = raw_salon if isinstance(raw_salon, dict) else {}
             get_salon_timezone(self.salon.get("timezone") or "Europe/Moscow")
+
             raw_server = raw_config.get("server")
             self.server: Dict[str, Any] = raw_server if isinstance(raw_server, dict) else {}
             raw_booking = raw_config.get("booking")
             self.booking: Dict[str, Any] = raw_booking if isinstance(raw_booking, dict) else {}
-            raw_start = self.booking.get("work_start_hour", 10)
-            raw_end = self.booking.get("work_end_hour", 21)
-            if type(raw_start) is not int or type(raw_end) is not int:
-                raise ValueError("work_start_hour и work_end_hour должны быть целыми числами")
-            if not (0 <= raw_start <= 22) or not (1 <= raw_end <= 23) or raw_start >= raw_end:
-                raise ValueError(
-                    "Некорректные рабочие часы в booking: требуется 0 <= work_start_hour < work_end_hour <= 23"
-                )
+            _validate_booking_hours(self.booking)
 
-            raw_admin_ids = raw_config.get("admin_telegram_ids", [])
-            if not isinstance(raw_admin_ids, list):
-                raw_admin_ids = []
-            parsed_admins: List[int] = []
-            for item in raw_admin_ids:
-                try:
-                    parsed_admins.append(int(item))
-                except (ValueError, TypeError):
-                    logger.warning(f"Ignoring invalid admin telegram ID: {item}")
-            self.admin_telegram_ids: List[int] = parsed_admins
-
+            self.admin_telegram_ids: List[int] = _parse_admin_ids(raw_config.get("admin_telegram_ids", []))
             raw_masters = raw_config.get("initial_masters")
             self.initial_masters: List[Dict[str, Any]] = raw_masters if isinstance(raw_masters, list) else []
             raw_services = raw_config.get("initial_services")
             self.initial_services: List[Dict[str, Any]] = raw_services if isinstance(raw_services, list) else []
 
-            # Server convenience
-            raw_host = self.server.get("host")
-            self.host: str = raw_host.strip() if isinstance(raw_host, str) and raw_host.strip() else "127.0.0.1"
-            try:
-                raw_port = self.server.get("port")
-                self.port: int = int(raw_port) if raw_port is not None and not isinstance(raw_port, bool) else 8080
-            except (ValueError, TypeError):
-                logger.warning("Invalid server port in config.json, defaulting to 8080")
-                self.port = 8080
-            # Runtime container/environment overrides take precedence over persisted config.json
-            env_host = os.getenv("NAIL_SERVER_HOST", "").strip()
-            if env_host:
-                self.host = env_host
-            env_port_raw = os.getenv("NAIL_SERVER_PORT", "").strip()
-            if env_port_raw:
-                try:
-                    env_port = int(env_port_raw)
-                except ValueError as port_exc:
-                    raise ValueError(f"Некорректный порт NAIL_SERVER_PORT={env_port_raw!r}") from port_exc
-                if not (1 <= env_port <= 65535):
-                    raise ValueError(f"Порт NAIL_SERVER_PORT={env_port} должен быть в диапазоне 1..65535")
-                self.port = env_port
-            raw_pub = self.server.get("public_url")
-            self.public_url: str = (
-                raw_pub.strip()
-                if isinstance(raw_pub, str) and raw_pub.strip()
-                else f"http://{self.host}:{self.port}"
-            )
             is_preview = is_local_preview_enabled()
-            legacy_dev_flag = bool(self.server.get("dev_mode", False)) or bool(os.getenv("NAIL_DEV_MODE", "").strip())
-            if not is_preview and legacy_dev_flag:
-                logger.warning(
-                    "Ignoring legacy dev_mode / NAIL_DEV_MODE configuration; "
-                    "local preview is enabled exclusively via NAIL_LOCAL_PREVIEW=1."
-                )
             self.dev_mode: bool = is_preview
-            if is_preview:
-                self.host = "127.0.0.1"
-                self.public_url = f"http://127.0.0.1:{self.port}"
-                if PREVIEW_ADMIN_TELEGRAM_ID not in self.admin_telegram_ids:
-                    self.admin_telegram_ids = [*self.admin_telegram_ids, PREVIEW_ADMIN_TELEGRAM_ID]
-            if self.dev_mode and self.host not in ("127.0.0.1", "::1", "localhost"):
-                raise ValueError("dev_mode разрешён только на локальном интерфейсе")
-
-            # Explicit trusted CORS origins (no wildcard regex in production)
-            parsed_pub = urlparse(self.public_url)
-            pub_origin = (
-                f"{parsed_pub.scheme}://{parsed_pub.netloc}"
-                if parsed_pub.scheme and parsed_pub.netloc
-                else ""
+            self.host, self.port, self.public_url = _resolve_server_binding(
+                self.server, is_preview=is_preview
             )
-            configured_origins = self.server.get("allowed_origins", [])
-            origins_set = {"https://web.telegram.org"}
-            if pub_origin:
-                origins_set.add(pub_origin)
-            if isinstance(configured_origins, list):
-                for o in configured_origins:
-                    if isinstance(o, str) and o.strip():
-                        origins_set.add(o.strip().rstrip("/"))
-            if self.dev_mode or self.host in ("127.0.0.1", "::1", "localhost"):
-                origins_set.add(f"http://127.0.0.1:{self.port}")
-                origins_set.add(f"http://localhost:{self.port}")
-            self.allowed_origins: List[str] = sorted(origins_set)
+            if is_preview and PREVIEW_ADMIN_TELEGRAM_ID not in self.admin_telegram_ids:
+                self.admin_telegram_ids = [*self.admin_telegram_ids, PREVIEW_ADMIN_TELEGRAM_ID]
+            self.allowed_origins: List[str] = _build_allowed_origins(
+                self.server,
+                host=self.host,
+                port=self.port,
+                public_url=self.public_url,
+                dev_mode=self.dev_mode,
+            )
         except Exception as e:
             logger.critical(f"Failed to load or validate configuration from {target_path}: {e}")
             sys.exit(1)
 
-        # Database connection URL
         effective_db_path = (DATA_DIR / "preview.db") if is_preview else DB_PATH
         self.db_path: Path = effective_db_path
         self.database_url: str = f"sqlite+aiosqlite:///{effective_db_path.as_posix()}"

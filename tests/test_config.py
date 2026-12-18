@@ -330,3 +330,38 @@ def test_legacy_dev_mode_config_and_env_ignored_without_local_preview(tmp_path: 
     assert res.returncode == 0, res.stderr
     payload = json.loads(res.stdout.strip())
     assert payload == {"dev": False, "db": "studio.db"}
+
+
+def test_config_helper_parsers_and_allowed_origins():
+    from core.config import (
+        _build_allowed_origins,
+        _parse_admin_ids,
+        _validate_booking_hours,
+    )
+
+    assert _parse_admin_ids([101, "202", "bad", None, 303]) == [101, 202, 303]
+    assert _parse_admin_ids("not-a-list") == []
+
+    _validate_booking_hours({"work_start_hour": 0, "work_end_hour": 23})
+    for bad in (
+        {"work_start_hour": True, "work_end_hour": 21},
+        {"work_start_hour": 18, "work_end_hour": 18},
+        {"work_start_hour": 10, "work_end_hour": 24},
+    ):
+        with pytest.raises(ValueError):
+            _validate_booking_hours(bad)
+
+    origins = _build_allowed_origins(
+        {"allowed_origins": ["https://studio.example.com/", "  "]},
+        host="127.0.0.1",
+        port=8080,
+        public_url="https://bot.example.com/miniapp",
+        dev_mode=False,
+    )
+    assert origins == [
+        "http://127.0.0.1:8080",
+        "http://localhost:8080",
+        "https://bot.example.com",
+        "https://studio.example.com",
+        "https://web.telegram.org",
+    ]
