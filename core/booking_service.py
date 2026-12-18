@@ -24,8 +24,9 @@ from core.booking_guards import (
     get_booking_with_relations,
     get_or_update_client_user,
     is_active_slot_integrity_error,
-    is_client_overlap_integrity_error,
+    load_active_service,
     mask_phone,
+    normalize_client_contact,
     resolve_booking_master,
     validate_booking_time_window,
 )
@@ -42,14 +43,15 @@ from core.models import (
     ACTIVE_BOOKING_STATUSES,
     Booking,
     IdempotencyRecord,
+    Master,
     NotificationOutbox,
-    Service,
     User,
     build_booking_version_token,
     to_money,
 )
 from core.security import canonical_phone_digits, deterministic_virtual_telegram_id, normalize_phone
 from core.slot_service import resolve_booking_interval_end
+from core.sqlite_errors import sqlite_error_name, translate_booking_integrity_error
 
 logger = setup_logger("booking_service")
 
@@ -272,15 +274,94 @@ async def create_booking(
     )
 
 
+def _build_booking_entity(
+    *,
+    user: User,
+    master: Master,
+    service: Any,
+    request: BookingRequest,
+    end_time: time,
+    is_any_master: bool,
+    auto_confirm: bool,
+    clean_name: str,
+    clean_phone: str,
+    clean_comment: Optional[str],
+    now_salon: datetime,
+    now_utc: datetime,
+) -> Booking:
+    """Build a new Booking ORM instance with assignment deadline and initial status."""
+    deadline, deadline_zone = (
+        calculate_assignment_deadline(request.booking_date, request.start_time, now_salon=now_salon)
+        if (not auto_confirm) and is_any_master
+        else (None, None)
+    )
+    return Booking(
+        client_user_id=user.id,
+        master_id=master.id,
+        service_id=service.id,
+        booking_date=request.booking_date,
+        start_time=request.start_time,
+        end_time=end_time,
+        price=to_money(service.price),
+        status="confirmed" if auto_confirm else "pending",
+        is_any_master=is_any_master,
+        assignment_deadline=deadline,
+        deadline_tz=deadline_zone,
+        client_name=clean_name,
+        client_phone=clean_phone,
+        comment=clean_comment,
+        created_at=now_utc,
+        confirmed_at=now_utc if auto_confirm else None,
+    )
+
+
+def _enqueue_booking_creation_records(
+    session: AsyncSession,
+    booking: Booking,
+    *,
+    request: BookingRequest,
+    options: BookingOptions,
+    master_id: int,
+    now_utc: datetime,
+    existing_idem: Optional[IdempotencyRecord],
+) -> Optional[NotificationOutbox]:
+    """Add outbox notification and idempotency record after flushing the new booking."""
+    outbox_entry: Optional[NotificationOutbox] = None
+    if options.outbox_event_type:
+        outbox_payload: Dict[str, Any] = {"client_telegram_id": request.client_telegram_id}
+        if options.actor_admin_id is not None:
+            outbox_payload["actor_admin_id"] = options.actor_admin_id
+        if options.auto_confirm:
+            outbox_payload["master_id"] = master_id
+            outbox_payload["confirmed_at"] = format_utc_iso(now_utc)
+        outbox_entry = add_outbox_event(session, options.outbox_event_type, booking.id, outbox_payload)
+
+    if options.idempotency_key:
+        if existing_idem is not None:
+            existing_idem.booking_id = booking.id
+            existing_idem.request_hash = options.idempotency_hash or ""
+        else:
+            session.add(
+                IdempotencyRecord(
+                    scope="create_booking",
+                    actor_telegram_id=request.client_telegram_id,
+                    idempotency_key=options.idempotency_key,
+                    request_hash=options.idempotency_hash or "",
+                    booking_id=booking.id,
+                    response_json="{}",
+                )
+            )
+    return outbox_entry
+
+
 async def create_booking_from_request(
     session: AsyncSession,
     request: BookingRequest,
     options: BookingOptions = BookingOptions(),
 ) -> BookingMutationResult:
+    """Validate availability, persist a new booking atomically, and enqueue side-effect records."""
     client_telegram_id = request.client_telegram_id
     booking_date, start_time = request.booking_date, request.start_time
-    comment = request.comment
-    auto_confirm = options.auto_confirm
     async with serializable_write(session, keys=(date_lock_key(booking_date),)):
         existing_idem, existing_booking = await find_idempotent_replay(
             session, client_telegram_id, options.idempotency_key, options.idempotency_hash
@@ -293,15 +374,7 @@ async def create_booking_from_request(
                 idempotent_replay=True,
             )
 
-        service = (await session.execute(
-            select(Service).where(
-                Service.id == request.service_id,
-                Service.is_active.is_(True),
-                Service.archived_at.is_(None),
-            )
-        )).scalar_one_or_none()
-        if not service:
-            raise EntityNotFoundError("Услуга не найдена или не активна")
+        service = await load_active_service(session, request.service_id)
         ensure_service_offer_matches(service, request.expected_price, request.expected_duration_minutes)
 
         now_salon = get_salon_now()
@@ -327,83 +400,53 @@ async def create_booking_from_request(
         )
         await ensure_master_interval_free(session, master, booking_date, start_time, end_time)
 
-        clean_name = request.client_name.strip() or "Гость"
-        raw_phone = request.client_phone.strip()
-        clean_phone = normalize_phone(raw_phone) or raw_phone
+        clean_name, clean_phone, clean_comment = normalize_client_contact(
+            request.client_name, request.client_phone, request.comment
+        )
         user = await get_or_update_client_user(
             session, user, client_telegram_id, clean_name, clean_phone
         )
 
         now_utc = datetime.now(timezone.utc)
-        has_deadline = (not auto_confirm) and is_any_master
-        deadline, deadline_zone = (
-            calculate_assignment_deadline(booking_date, start_time, now_salon=now_salon)
-            if has_deadline
-            else (None, None)
-        )
-        clean_comment = comment.strip() if isinstance(comment, str) else None
-        booking = Booking(
-            client_user_id=user.id,
-            master_id=master.id,
-            service_id=service.id,
-            booking_date=booking_date,
-            start_time=start_time,
+        booking = _build_booking_entity(
+            user=user,
+            master=master,
+            service=service,
+            request=request,
             end_time=end_time,
-            price=to_money(service.price),
-            status="confirmed" if auto_confirm else "pending",
             is_any_master=is_any_master,
-            assignment_deadline=deadline,
-            deadline_tz=deadline_zone,
-            client_name=clean_name,
-            client_phone=clean_phone,
-            comment=clean_comment or None,
-            created_at=now_utc,
-            confirmed_at=now_utc if auto_confirm else None,
+            auto_confirm=options.auto_confirm,
+            clean_name=clean_name,
+            clean_phone=clean_phone,
+            clean_comment=clean_comment,
+            now_salon=now_salon,
+            now_utc=now_utc,
         )
         master_name = master.full_name
         session.add(booking)
         outbox_entry: Optional[NotificationOutbox] = None
         try:
             await session.flush()
-            if options.outbox_event_type:
-                outbox_payload: Dict[str, Any] = {"client_telegram_id": client_telegram_id}
-                if options.actor_admin_id is not None:
-                    outbox_payload["actor_admin_id"] = options.actor_admin_id
-                if auto_confirm:
-                    outbox_payload["master_id"] = master.id
-                    outbox_payload["confirmed_at"] = format_utc_iso(now_utc)
-                outbox_entry = add_outbox_event(session, options.outbox_event_type, booking.id, outbox_payload)
-            if options.idempotency_key:
-                if existing_idem is not None:
-                    existing_idem.booking_id = booking.id
-                    existing_idem.request_hash = options.idempotency_hash or ""
-                else:
-                    session.add(
-                        IdempotencyRecord(
-                            scope="create_booking",
-                            actor_telegram_id=client_telegram_id,
-                            idempotency_key=options.idempotency_key,
-                            request_hash=options.idempotency_hash or "",
-                            booking_id=booking.id,
-                            response_json="{}",
-                        )
-                    )
+            outbox_entry = _enqueue_booking_creation_records(
+                session,
+                booking,
+                request=request,
+                options=options,
+                master_id=master.id,
+                now_utc=now_utc,
+                existing_idem=existing_idem,
+            )
             await session.commit()
         except IntegrityError as e:
             await session.rollback()
-            if is_client_overlap_integrity_error(e):
-                raise BookingConflictError(
-                    f"У вас уже есть активная запись на {start_time.strftime('%H:%M')} — "
-                    f"{end_time.strftime('%H:%M')}"
-                )
-            if is_active_slot_integrity_error(e):
-                raise BookingConflictError(
-                    f"Выбранное время ({start_time.strftime('%H:%M')} — {end_time.strftime('%H:%M')}) "
-                    f"уже занято другим клиентом у мастера {master_name}"
-                )
-            sqlite_err_name = getattr(getattr(e, "orig", None), "sqlite_errorname", None)
+            conflict = translate_booking_integrity_error(
+                e, start_time=start_time, end_time=end_time, master_name=master_name
+            )
+            if conflict is not None:
+                raise conflict from e
             logger.error(
-                f"Неожиданная ошибка целостности БД при создании брони ({type(e).__name__}: {sqlite_err_name})"
+                f"Неожиданная ошибка целостности БД при создании брони "
+                f"({type(e).__name__}: {sqlite_error_name(e)})"
             )
             raise
 

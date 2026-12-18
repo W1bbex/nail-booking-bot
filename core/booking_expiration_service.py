@@ -19,10 +19,49 @@ from core.booking_guards import add_outbox_event, get_booking_with_relations
 from core.config import get_salon_now, get_salon_timezone, settings
 from core.db_transactions import serializable_write
 from core.logger import setup_logger
-from core.models import Booking
+from core.models import Booking, Master
 from core.schedule_service import get_free_active_masters
 
 logger = setup_logger("booking_expiration_service")
+
+
+async def _evaluate_expired_booking_candidates(
+    session: AsyncSession,
+    booking: Booking,
+    *,
+    now_m: datetime,
+    allow_master_search: bool = True,
+) -> tuple[bool, list[int], list[Master], datetime]:
+    """Compute visit start flag, declined masters, free alternatives, and refreshed clock."""
+    visit_started = is_deadline_expired(
+        datetime.combine(booking.booking_date, booking.start_time), None, now_salon=now_m
+    )
+    cur_declined = parse_declined_master_ids(booking.declined_master_ids)
+    other_free = (
+        []
+        if (visit_started or not allow_master_search)
+        else await get_free_active_masters(
+            session,
+            booking.booking_date,
+            booking.start_time,
+            booking.end_time,
+            exclude_ids=cur_declined,
+            exclude_booking_id=booking.id,
+        )
+    )
+    fresh_now = get_salon_now()
+    visit_started = is_deadline_expired(
+        datetime.combine(booking.booking_date, booking.start_time), None, now_salon=fresh_now
+    )
+    return visit_started, cur_declined, other_free, fresh_now
+
+
+def _build_expiration_notification(
+    has_bot: bool,
+    event_type: str,
+    payload: Dict[str, Any],
+) -> Optional[Tuple[str, Dict[str, Any]]]:
+    return (event_type, payload) if has_bot else None
 
 
 async def _process_expired_awaiting_booking(
@@ -34,25 +73,8 @@ async def _process_expired_awaiting_booking(
 ) -> Tuple[bool, Optional[Tuple[str, Dict[str, Any]]]]:
     booking_id = booking.id
     try:
-        visit_started = is_deadline_expired(
-            datetime.combine(booking.booking_date, booking.start_time), None, now_salon=now_m
-        )
-        cur_declined = parse_declined_master_ids(booking.declined_master_ids)
-        other_free = (
-            []
-            if visit_started
-            else await get_free_active_masters(
-                session,
-                booking.booking_date,
-                booking.start_time,
-                booking.end_time,
-                exclude_ids=cur_declined,
-                exclude_booking_id=booking.id,
-            )
-        )
-        fresh_now = get_salon_now()
-        visit_started = is_deadline_expired(
-            datetime.combine(booking.booking_date, booking.start_time), None, now_salon=fresh_now
+        visit_started, cur_declined, other_free, fresh_now = await _evaluate_expired_booking_candidates(
+            session, booking, now_m=now_m, allow_master_search=True
         )
         if not visit_started and other_free:
             booking.is_any_master = True
@@ -71,19 +93,11 @@ async def _process_expired_awaiting_booking(
             )
             await session.commit()
             logger.info(f"Booking #{booking.id} client reassign deadline expired -> switched to pending broadcast")
-            if has_bot:
-                return (
-                    True,
-                    (
-                        "booking_awaiting_broadcast",
-                        {
-                            "booking_id": booking.id,
-                            "outbox_id": outbox_entry.id,
-                            "exclude_ids": cur_declined,
-                        },
-                    ),
-                )
-            return True, None
+            return True, _build_expiration_notification(
+                has_bot,
+                "booking_awaiting_broadcast",
+                {"booking_id": booking.id, "outbox_id": outbox_entry.id, "exclude_ids": cur_declined},
+            )
 
         booking.status = "cancelled_by_admin"
         booking.client_reassign_deadline = None
@@ -100,18 +114,11 @@ async def _process_expired_awaiting_booking(
             f"Booking #{booking.id} client reassign deadline expired "
             f"({'visit already started' if visit_started else 'with no free masters'}). Status: cancelled_by_admin."
         )
-        if has_bot:
-            return (
-                True,
-                (
-                    "booking_expired_cancelled",
-                    {
-                        "booking_id": booking.id,
-                        "outbox_id": outbox_entry.id,
-                    },
-                ),
-            )
-        return True, None
+        return True, _build_expiration_notification(
+            has_bot,
+            "booking_expired_cancelled",
+            {"booking_id": booking.id, "outbox_id": outbox_entry.id},
+        )
     except SQLAlchemyError as db_err:
         await session.rollback()
         logger.error(f"Failed to process expired awaiting_client_choice booking #{booking_id}: {db_err}", exc_info=True)
@@ -128,25 +135,8 @@ async def _process_expired_pending_booking(
 ) -> Tuple[bool, Optional[Tuple[str, Dict[str, Any]]]]:
     booking_id = booking.id
     try:
-        visit_started = is_deadline_expired(
-            datetime.combine(booking.booking_date, booking.start_time), None, now_salon=now_m
-        )
-        cur_declined = parse_declined_master_ids(booking.declined_master_ids)
-        other_free = (
-            []
-            if (visit_started or not auto_assign_enabled)
-            else await get_free_active_masters(
-                session,
-                booking.booking_date,
-                booking.start_time,
-                booking.end_time,
-                exclude_ids=cur_declined,
-                exclude_booking_id=booking.id,
-            )
-        )
-        fresh_now = get_salon_now()
-        visit_started = is_deadline_expired(
-            datetime.combine(booking.booking_date, booking.start_time), None, now_salon=fresh_now
+        visit_started, cur_declined, other_free, _fresh_now = await _evaluate_expired_booking_candidates(
+            session, booking, now_m=now_m, allow_master_search=auto_assign_enabled
         )
 
         if not visit_started and auto_assign_enabled and other_free:
@@ -173,20 +163,16 @@ async def _process_expired_pending_booking(
             )
             await session.commit()
             logger.info(f"Booking #{booking.id} auto-assigned to master {best_master.full_name} upon timeout")
-            if has_bot:
-                return (
-                    True,
-                    (
-                        "booking_auto_assigned",
-                        {
-                            "booking_id": booking.id,
-                            "outbox_id": outbox_entry.id,
-                            "master_name": best_master.full_name,
-                            "client_telegram_id": client_tg_id,
-                        },
-                    ),
-                )
-            return True, None
+            return True, _build_expiration_notification(
+                has_bot,
+                "booking_auto_assigned",
+                {
+                    "booking_id": booking.id,
+                    "outbox_id": outbox_entry.id,
+                    "master_name": best_master.full_name,
+                    "client_telegram_id": client_tg_id,
+                },
+            )
 
         booking.status = "cancelled_by_admin"
         booking.assignment_deadline = None
@@ -202,18 +188,11 @@ async def _process_expired_pending_booking(
             f"Booking #{booking.id} expired "
             f"({'after visit start' if visit_started else 'without auto-assignment'}). Cancelled and alerting owners."
         )
-        if has_bot:
-            return (
-                True,
-                (
-                    "booking_expired_cancelled",
-                    {
-                        "booking_id": booking.id,
-                        "outbox_id": outbox_entry.id,
-                    },
-                ),
-            )
-        return True, None
+        return True, _build_expiration_notification(
+            has_bot,
+            "booking_expired_cancelled",
+            {"booking_id": booking.id, "outbox_id": outbox_entry.id},
+        )
     except SQLAlchemyError as db_err:
         await session.rollback()
         logger.error(f"Failed to process expired pending booking #{booking_id}: {db_err}", exc_info=True)

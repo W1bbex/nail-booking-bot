@@ -1087,3 +1087,57 @@ async def test_manual_booking_api_rejects_stale_expected_price_or_duration(clien
         headers={"X-Dev-User-Id": "5568814893"},
     )
     assert res.status_code == 409
+
+
+def test_translate_booking_integrity_error_maps_all_sqlite_constraints():
+    import sqlite3
+
+    from sqlalchemy.exc import IntegrityError
+
+    from core.exceptions import BookingConflictError
+    from core.sqlite_errors import translate_booking_integrity_error
+
+    def _make_integrity_error(code: int, message: str) -> IntegrityError:
+        orig = sqlite3.IntegrityError(message)
+        orig.sqlite_errorcode = code  # type: ignore[attr-defined]
+        return IntegrityError("INSERT", {}, orig)
+
+    client_err = translate_booking_integrity_error(
+        _make_integrity_error(sqlite3.SQLITE_CONSTRAINT_TRIGGER, "BOOKING_CLIENT_INTERVAL_OVERLAP"),
+        start_time=time(10, 0),
+        end_time=time(11, 0),
+    )
+    assert isinstance(client_err, BookingConflictError)
+    assert "активная запись на 10:00 — 11:00" in str(client_err)
+
+    master_err = translate_booking_integrity_error(
+        _make_integrity_error(sqlite3.SQLITE_CONSTRAINT_TRIGGER, "BOOKING_MASTER_INTERVAL_OVERLAP"),
+        start_time=time(12, 0),
+        end_time=time(13, 0),
+        master_name="Анна",
+    )
+    assert isinstance(master_err, BookingConflictError)
+    assert "у мастера Анна" in str(master_err)
+
+    blocked_err = translate_booking_integrity_error(
+        _make_integrity_error(sqlite3.SQLITE_CONSTRAINT_TRIGGER, "BOOKING_BLOCKED_INTERVAL_OVERLAP"),
+        start_time=time(14, 0),
+        end_time=time(15, 0),
+    )
+    assert isinstance(blocked_err, BookingConflictError)
+    assert "14:00 — 15:00" in str(blocked_err)
+
+    unique_err = translate_booking_integrity_error(
+        _make_integrity_error(
+            sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+            "UNIQUE constraint failed: bookings.master_id, bookings.booking_date, bookings.start_time",
+        ),
+        master_name="Анна",
+    )
+    assert isinstance(unique_err, BookingConflictError)
+    assert "Мастер Анна уже занят" in str(unique_err)
+
+    unknown = translate_booking_integrity_error(
+        _make_integrity_error(sqlite3.SQLITE_CONSTRAINT_TRIGGER, "SOME_OTHER_TRIGGER")
+    )
+    assert unknown is None

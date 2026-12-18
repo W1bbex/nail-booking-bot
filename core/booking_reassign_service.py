@@ -20,8 +20,8 @@ from core.booking_guards import (
     ensure_service_offer_matches,
     find_master_slot_conflict,
     get_or_update_client_user,
-    is_active_slot_integrity_error,
-    is_client_overlap_integrity_error,
+    load_active_service,
+    normalize_client_contact,
     resolve_booking_master,
     validate_booking_time_window,
 )
@@ -30,10 +30,10 @@ from core.config import get_salon_now, settings
 from core.db_transactions import booking_record_write
 from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
-from core.models import Booking, Master, NotificationOutbox, Service, to_money
+from core.models import Booking, Master, NotificationOutbox, Service, User, to_money
 from core.schedule_service import get_free_active_masters
-from core.security import normalize_phone
 from core.slot_service import resolve_booking_interval_end
+from core.sqlite_errors import translate_booking_integrity_error
 
 logger = setup_logger("booking_reassign_service")
 
@@ -204,8 +204,12 @@ async def admin_reassign_booking(
             await session.commit()
         except IntegrityError as e:
             await session.rollback()
-            if is_active_slot_integrity_error(e):
-                raise BookingConflictError(f"Мастер {master_name} уже занят в это время") from e
+            conflict = translate_booking_integrity_error(
+                e,
+                slot_conflict_message=f"Мастер {master_name} уже занят в это время",
+            )
+            if conflict is not None:
+                raise conflict from e
             logger.error(f"Неожиданная ошибка целостности базы данных при переназначении записи #{booking_id}: {e}")
             raise
         logger.info(
@@ -233,6 +237,67 @@ def _validate_reassign_preconditions(
     return booking
 
 
+def _apply_client_reassign_fields(
+    booking: Booking,
+    *,
+    user: User,
+    service: Service,
+    master: Master,
+    is_any_master: bool,
+    booking_date: date,
+    start_time: time,
+    end_time: time,
+    same_slot: bool,
+    declined_ids: list[int],
+    clean_name: str,
+    clean_phone: str,
+    clean_comment: Optional[str],
+    now_salon: datetime,
+) -> None:
+    """Mutate booking fields in place for a client reassignment request."""
+    booking.client_user_id = user.id
+    booking.service_id = service.id
+    booking.service = service
+    booking.master_id = master.id
+    booking.master = master
+    booking.is_any_master = is_any_master
+    booking.booking_date = booking_date
+    booking.start_time = start_time
+    booking.end_time = end_time
+    booking.price = to_money(service.price)
+    booking.status = "pending"
+    booking.confirmed_at = None
+    booking.client_reassign_deadline = None
+    booking.assignment_deadline, booking.deadline_tz = (
+        calculate_assignment_deadline(booking_date, start_time, now_salon=now_salon)
+        if is_any_master
+        else (None, None)
+    )
+    booking.declined_master_ids = (
+        ",".join(str(x) for x in declined_ids) if declined_ids else None
+    ) if same_slot else None
+    booking.client_name = clean_name
+    booking.client_phone = clean_phone
+    booking.comment = clean_comment
+
+
+def _enqueue_client_reassign_outbox(
+    session: AsyncSession,
+    booking_id: int,
+    client_telegram_id: int,
+    declined_ids: list[int],
+) -> NotificationOutbox:
+    """Enqueue outbox notification for a client-reassigned booking."""
+    outbox_payload: dict[str, object] = {
+        "client_telegram_id": client_telegram_id,
+        "sync_cards": True,
+        "dedup_sent": True,
+    }
+    if declined_ids:
+        outbox_payload["exclude_ids"] = declined_ids
+    return add_outbox_event(session, "booking_created", booking_id, outbox_payload)
+
+
 async def client_reassign_booking_from_request(
     session: AsyncSession,
     booking_id: int,
@@ -248,17 +313,7 @@ async def client_reassign_booking_from_request(
         current = now_salon or get_salon_now()
         booking = _validate_reassign_preconditions(raw_booking, client_telegram_id, current)
 
-        service = (
-            await session.execute(
-                select(Service).where(
-                    Service.id == request.service_id,
-                    Service.is_active.is_(True),
-                    Service.archived_at.is_(None),
-                )
-            )
-        ).scalar_one_or_none()
-        if not service:
-            raise EntityNotFoundError("Услуга не найдена или не активна")
+        service = await load_active_service(session, request.service_id)
         ensure_service_offer_matches(service, request.expected_price, request.expected_duration_minutes)
 
         end_time = resolve_booking_interval_end(booking_date, start_time, service.duration_minutes)
@@ -291,63 +346,41 @@ async def client_reassign_booking_from_request(
             session, master, booking_date, start_time, end_time, exclude_booking_id=booking.id
         )
 
-        clean_name = request.client_name.strip() or "Гость"
-        raw_phone = request.client_phone.strip()
-        clean_phone = normalize_phone(raw_phone) or raw_phone
-        clean_comment = request.comment.strip() if isinstance(request.comment, str) else None
+        clean_name, clean_phone, clean_comment = normalize_client_contact(
+            request.client_name, request.client_phone, request.comment
+        )
         user = await get_or_update_client_user(
             session, booking.client_user, client_telegram_id, clean_name, clean_phone
         )
-
-        booking.client_user_id = user.id
-        booking.service_id = service.id
-        booking.service = service
-        booking.master_id = master.id
-        booking.master = master
-        booking.is_any_master = is_any_master
-        booking.booking_date = booking_date
-        booking.start_time = start_time
-        booking.end_time = end_time
-        booking.price = to_money(service.price)
-        booking.status = "pending"
-        booking.confirmed_at = None
-        booking.client_reassign_deadline = None
-        booking.assignment_deadline, booking.deadline_tz = (
-            calculate_assignment_deadline(booking_date, start_time, now_salon=current)
-            if is_any_master
-            else (None, None)
+        _apply_client_reassign_fields(
+            booking,
+            user=user,
+            service=service,
+            master=master,
+            is_any_master=is_any_master,
+            booking_date=booking_date,
+            start_time=start_time,
+            end_time=end_time,
+            same_slot=same_slot,
+            declined_ids=declined_ids,
+            clean_name=clean_name,
+            clean_phone=clean_phone,
+            clean_comment=clean_comment,
+            now_salon=current,
         )
-        booking.declined_master_ids = (
-            ",".join(str(x) for x in declined_ids) if declined_ids else None
-        ) if same_slot else None
-        booking.client_name = clean_name
-        booking.client_phone = clean_phone
-        booking.comment = clean_comment or None
 
         outbox_entry: Optional[NotificationOutbox] = None
         try:
             if enqueue_outbox:
-                outbox_payload: dict[str, object] = {
-                    "client_telegram_id": client_telegram_id,
-                    "sync_cards": True,
-                    "dedup_sent": True,
-                }
-                if declined_ids:
-                    outbox_payload["exclude_ids"] = declined_ids
-                outbox_entry = add_outbox_event(session, "booking_created", booking.id, outbox_payload)
+                outbox_entry = _enqueue_client_reassign_outbox(
+                    session, booking.id, client_telegram_id, declined_ids
+                )
             await session.commit()
         except IntegrityError as e:
             await session.rollback()
-            if is_client_overlap_integrity_error(e):
-                raise BookingConflictError(
-                    f"У вас уже есть активная запись на {start_time.strftime('%H:%M')} — "
-                    f"{end_time.strftime('%H:%M')}"
-                ) from e
-            if is_active_slot_integrity_error(e):
-                raise BookingConflictError(
-                    f"Выбранное время ({start_time.strftime('%H:%M')} — {end_time.strftime('%H:%M')}) "
-                    "уже занято у выбранного мастера"
-                ) from e
+            conflict = translate_booking_integrity_error(e, start_time=start_time, end_time=end_time)
+            if conflict is not None:
+                raise conflict from e
             logger.error(
                 f"Неожиданная ошибка целостности БД при переоформлении записи #{booking_id} ({type(e).__name__})"
             )

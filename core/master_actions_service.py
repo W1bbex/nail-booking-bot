@@ -14,11 +14,7 @@ from core.booking_deadlines import (
     parse_declined_master_ids,
     store_elapsed_deadline,
 )
-from core.booking_guards import (
-    add_outbox_event,
-    find_master_slot_conflict,
-    is_active_slot_integrity_error,
-)
+from core.booking_guards import add_outbox_event, find_master_slot_conflict
 from core.booking_service import MasterActionResult
 from core.config import get_salon_now
 from core.db_transactions import booking_record_write
@@ -30,6 +26,7 @@ from core.models import (
     build_booking_version_token,
 )
 from core.schedule_service import get_free_active_masters
+from core.sqlite_errors import is_active_slot_integrity_error
 
 logger = setup_logger("master_actions_service")
 

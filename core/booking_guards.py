@@ -1,11 +1,9 @@
 """Shared validation guards, master/slot conflict checks, outbox, and idempotency helpers."""
 import json
-import sqlite3
 from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -28,31 +26,14 @@ from core.models import (
     to_money,
 )
 from core.schedule_service import get_masters_sorted_by_daily_load
-from core.security import canonical_phone_digits
+from core.security import canonical_phone_digits, normalize_phone
 from core.slot_service import DST_INTERVAL_ERROR, OUTSIDE_HOURS_ERROR, get_available_slots
-from core.sqlite_errors import matches_sqlite_constraint
-
-
-def is_client_overlap_integrity_error(exc: IntegrityError) -> bool:
-    return matches_sqlite_constraint(
-        exc, sqlite3.SQLITE_CONSTRAINT_TRIGGER, "BOOKING_CLIENT_INTERVAL_OVERLAP"
-    )
-
-
-def is_active_slot_integrity_error(exc: IntegrityError) -> bool:
-    return (
-        matches_sqlite_constraint(
-            exc, sqlite3.SQLITE_CONSTRAINT_TRIGGER, "BOOKING_MASTER_INTERVAL_OVERLAP"
-        )
-        or matches_sqlite_constraint(
-            exc, sqlite3.SQLITE_CONSTRAINT_TRIGGER, "BOOKING_BLOCKED_INTERVAL_OVERLAP"
-        )
-        or matches_sqlite_constraint(
-            exc,
-            sqlite3.SQLITE_CONSTRAINT_UNIQUE,
-            "UNIQUE constraint failed: bookings.master_id, bookings.booking_date, bookings.start_time",
-        )
-    )
+from core.sqlite_errors import (
+    is_active_slot_integrity_error as is_active_slot_integrity_error,
+)
+from core.sqlite_errors import (
+    is_client_overlap_integrity_error as is_client_overlap_integrity_error,
+)
 
 
 def mask_phone(phone: str) -> str:
@@ -97,6 +78,35 @@ async def get_booking_with_relations(
         stmt = stmt.execution_options(populate_existing=True)
     res = await session.execute(stmt)
     return res.scalar_one_or_none()
+
+
+async def load_active_service(session: AsyncSession, service_id: int) -> Service:
+    """Load an active non-archived service or raise EntityNotFoundError."""
+    service = (
+        await session.execute(
+            select(Service).where(
+                Service.id == service_id,
+                Service.is_active.is_(True),
+                Service.archived_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if service is None:
+        raise EntityNotFoundError("Услуга не найдена или не активна")
+    return service
+
+
+def normalize_client_contact(
+    client_name: str,
+    client_phone: str,
+    comment: Optional[str],
+) -> Tuple[str, str, Optional[str]]:
+    """Normalize client display name, phone number, and optional booking comment."""
+    clean_name = client_name.strip() or "Гость"
+    raw_phone = client_phone.strip()
+    clean_phone = normalize_phone(raw_phone) or raw_phone
+    clean_comment = comment.strip() if isinstance(comment, str) else None
+    return clean_name, clean_phone, clean_comment or None
 
 
 async def find_idempotent_replay(
