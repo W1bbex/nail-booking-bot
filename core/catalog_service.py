@@ -94,7 +94,6 @@ async def create_master(
 
     session.add(master)
     await session.commit()
-    await session.refresh(master)
     logger.info(f"Master #{master.id} '{master.full_name}' created")
     return master
 
@@ -173,7 +172,6 @@ async def update_master(
             return bound
 
         await session.commit()
-        await session.refresh(master)
         logger.info(f"Master #{master.id} '{master.full_name}' updated")
         return master
 
@@ -200,7 +198,6 @@ async def toggle_master_active(
 
         master.is_active = next_active
         await session.commit()
-        await session.refresh(master)
         logger.info(f"Master #{master.id} '{master.full_name}' active set to {master.is_active}")
         return master
 
@@ -234,7 +231,6 @@ async def delete_master(
         master.is_active = False
         master.archived_at = datetime.now(timezone.utc)
         await session.commit()
-        await session.refresh(master)
         logger.info(f"Master #{master.id} '{master.full_name}' archived by admin {admin_telegram_id}")
         return master
 
@@ -289,7 +285,6 @@ async def create_service(
     )
     session.add(service)
     await session.commit()
-    await session.refresh(service)
     logger.info(f"Service #{service.id} '{service.name}' created in category '{service.category}'")
     return service
 
@@ -344,7 +339,6 @@ async def update_service(
             service.is_active = bool(is_active)
 
         await session.commit()
-        await session.refresh(service)
         logger.info(f"Service #{service.id} '{service.name}' updated")
         return service
 
@@ -378,7 +372,6 @@ async def delete_service(
         service.is_active = False
         service.archived_at = datetime.now(timezone.utc)
         await session.commit()
-        await session.refresh(service)
         logger.info(f"Service #{service.id} '{service.name}' archived by admin {admin_telegram_id}")
         return service
 
@@ -405,7 +398,6 @@ async def update_service_price(
 
         service.price = money_price
         await session.commit()
-        await session.refresh(service)
         logger.info(f"Service #{service.id} '{service.name}' price updated to {service.price} by admin {admin_telegram_id}")
         return service
 
@@ -433,6 +425,5 @@ async def toggle_service_active(
         else:
             service.is_active = not service.is_active
         await session.commit()
-        await session.refresh(service)
         logger.info(f"Service #{service.id} '{service.name}' active state set to {service.is_active}")
         return service

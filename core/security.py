@@ -167,11 +167,11 @@ async def get_current_user(
             telegram_id=telegram_id,
             full_name=full_name,
             role="admin" if is_admin else "client",
+            is_active=True,
         )
         db.add(user)
         try:
             await db.commit()
-            await db.refresh(user)
         except IntegrityError as exc:
             await db.rollback()
             if not matches_sqlite_constraint(
@@ -188,7 +188,6 @@ async def get_current_user(
             if user.role != "admin":
                 user.role = "admin"
                 await db.commit()
-                await db.refresh(user)
         elif user.role == "admin":
             # Demoted from admin: restore master role if bound to an active Master, otherwise client
             bound_master = (await db.execute(
@@ -199,7 +198,6 @@ async def get_current_user(
             )).scalars().first()
             user.role = "master" if bound_master else "client"
             await db.commit()
-            await db.refresh(user)
 
     is_active = bool(user.is_active)
     await close_readonly_sqlite_transaction(db, preserve_objects=(user,))

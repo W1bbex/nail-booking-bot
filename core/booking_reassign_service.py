@@ -120,7 +120,6 @@ async def client_accept_any_master(
             else None
         )
         await session.commit()
-        await session.refresh(booking)
         logger.info(f"Client {client_telegram_id} accepted any master for booking #{booking.id}. Status: pending.")
         return MasterActionResult(
             ok=True,
@@ -209,7 +208,6 @@ async def admin_reassign_booking(
                 raise BookingConflictError(f"Мастер {master_name} уже занят в это время") from e
             logger.error(f"Неожиданная ошибка целостности базы данных при переназначении записи #{booking_id}: {e}")
             raise
-        await session.refresh(booking)
         logger.info(
             f"Booking #{booking.id} manually reassigned to master {master.full_name} by admin {admin_telegram_id}"
         )
@@ -354,7 +352,6 @@ async def client_reassign_booking_from_request(
                 f"Неожиданная ошибка целостности БД при переоформлении записи #{booking_id} ({type(e).__name__})"
             )
             raise
-        await session.refresh(booking)
         logger.info(
             f"Booking #{booking.id} updated by client {client_telegram_id}: "
             f"master={master.full_name}, slot={booking_date.isoformat()} {start_time.strftime('%H:%M')}"

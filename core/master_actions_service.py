@@ -198,7 +198,6 @@ async def claim_booking_by_master(
                 )
             logger.error(f"Неожиданная ошибка целостности БД при принятии записи #{booking_id} ({type(e).__name__})")
             raise
-        await session.refresh(booking)
         logger.info(f"Booking #{booking.id} claimed by master {master.full_name} (tg: {master_telegram_id})")
         return MasterActionResult(
             ok=True,
@@ -244,7 +243,6 @@ async def _decline_broadcast_master(
         else None
     )
     await session.commit()
-    await session.refresh(booking)
     return MasterActionResult(
         ok=True,
         message="declined_broadcast",
@@ -311,7 +309,6 @@ async def _decline_assigned_any_master(
         else None
     )
     await session.commit()
-    await session.refresh(booking)
     return MasterActionResult(
         ok=True,
         message=flow_status,
@@ -350,7 +347,6 @@ async def _decline_specific_master(
         else None
     )
     await session.commit()
-    await session.refresh(booking)
     logger.info(f"Master {master_name} declined specific booking #{booking.id}. Status: awaiting_client_choice.")
     return MasterActionResult(
         ok=True,

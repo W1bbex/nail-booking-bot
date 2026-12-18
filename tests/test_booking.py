@@ -1,17 +1,30 @@
 from datetime import date, datetime, time, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_assignment_service import decline_booking_by_master
+from core.booking_assignment_service import (
+    admin_reassign_booking,
+    claim_booking_by_master,
+    client_accept_any_master,
+    client_reassign_booking_from_request,
+    decline_booking_by_master,
+)
+from core.booking_expiration_service import process_expired_bookings
 from core.booking_service import (
     BookingMutationResult,
+    BookingOptions,
+    BookingRequest,
     cancel_booking,
     complete_booking,
     confirm_booking,
     create_booking,
+    create_booking_from_request,
 )
 from core.config import get_salon_now
+from core.models import Booking, Master
 
 
 @pytest.mark.asyncio
@@ -537,3 +550,208 @@ async def test_booking_mutations_return_typed_results_without_dynamic_orm_attrs(
         assert not hasattr(replayed.booking, attr)
         assert not hasattr(confirmed_first.booking, attr)
         assert not hasattr(confirmed_second.booking, attr)
+
+
+@pytest.mark.asyncio
+async def test_booking_mutations_succeed_without_post_commit_refresh(
+    db_session: AsyncSession,
+    monkeypatch,
+):
+    m1 = (await db_session.execute(select(Master).where(Master.id == 1))).scalar_one()
+    m2 = (await db_session.execute(select(Master).where(Master.id == 2))).scalar_one()
+    m1.telegram_id = 777000111
+    m2.telegram_id = 777000222
+    await db_session.commit()
+
+    future_date = get_salon_now().date() + timedelta(days=4)
+    past_date = get_salon_now().date() - timedelta(days=1)
+
+    past_booking = (
+        await create_booking(
+            session=db_session,
+            client_telegram_id=999000101,
+            client_name="Прошлый Визит",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=2,
+            booking_date=future_date,
+            start_time=time(10, 0),
+            outbox_event_type=None,
+        )
+    ).booking
+    past_booking.booking_date = past_date
+    past_booking.status = "confirmed"
+    await db_session.commit()
+
+    refresh_spy = AsyncMock(side_effect=RuntimeError("post-commit refresh must not run"))
+    monkeypatch.setattr(db_session, "refresh", refresh_spy)
+
+    # 1. Create booking
+    created = await create_booking_from_request(
+        db_session,
+        BookingRequest(
+            client_telegram_id=999000101,
+            client_name="Дарья",
+            client_phone="+79991112233",
+            master_id=1,
+            service_id=2,
+            booking_date=future_date,
+            start_time=time(11, 0),
+        ),
+        BookingOptions(),
+    )
+    assert created.booking.id is not None
+    assert created.booking.status == "pending"
+    assert created.outbox_id is not None
+
+    # 2. Confirm booking
+    confirmed = await confirm_booking(db_session, created.booking.id, admin_telegram_id=5568814893)
+    assert confirmed.changed is True
+    assert confirmed.booking.status == "confirmed"
+    assert confirmed.booking.confirmed_at is not None
+
+    # 3. Cancel booking
+    to_cancel = await create_booking_from_request(
+        db_session,
+        BookingRequest(
+            client_telegram_id=999000202,
+            client_name="Вторая Клиентка",
+            client_phone="+79990002233",
+            master_id=1,
+            service_id=2,
+            booking_date=future_date,
+            start_time=time(12, 0),
+        ),
+    )
+    cancelled = await cancel_booking(
+        db_session,
+        to_cancel.booking.id,
+        actor_telegram_id=5568814893,
+        is_admin_action=True,
+    )
+    assert cancelled.booking.status == "cancelled_by_admin"
+
+    # 4. Complete past booking
+    completed = await complete_booking(db_session, past_booking.id, admin_telegram_id=5568814893)
+    assert completed.booking.status == "completed"
+
+    # 5. Any-master claim
+    any_booking = (
+        await create_booking_from_request(
+            db_session,
+            BookingRequest(
+                client_telegram_id=999000303,
+                client_name="Любой Мастер",
+                client_phone="+79990003344",
+                master_id=0,
+                service_id=2,
+                booking_date=future_date,
+                start_time=time(13, 0),
+            ),
+        )
+    ).booking
+    claimed = await claim_booking_by_master(db_session, any_booking.id, master_telegram_id=777000222)
+    assert claimed.ok is True
+    assert claimed.booking is not None
+    assert claimed.booking.status == "confirmed"
+    assert claimed.booking.master_id == 2
+
+    # 6. Master decline -> client accept any master
+    spec_booking = (
+        await create_booking_from_request(
+            db_session,
+            BookingRequest(
+                client_telegram_id=999000404,
+                client_name="Отказ Клиент",
+                client_phone="+79990004455",
+                master_id=1,
+                service_id=2,
+                booking_date=future_date,
+                start_time=time(14, 0),
+            ),
+        )
+    ).booking
+    declined = await decline_booking_by_master(db_session, spec_booking.id, master_telegram_id=777000111)
+    assert declined.ok is True
+    assert declined.booking is not None
+    assert declined.booking.status == "awaiting_client_choice"
+
+    accepted_any = await client_accept_any_master(db_session, spec_booking.id, client_telegram_id=999000404)
+    assert accepted_any.ok is True
+    assert accepted_any.booking is not None
+    assert accepted_any.booking.status == "pending"
+
+    # 7. Master decline -> client reassign -> admin reassign
+    reassign_booking = (
+        await create_booking_from_request(
+            db_session,
+            BookingRequest(
+                client_telegram_id=999000505,
+                client_name="Перенос Клиент",
+                client_phone="+79990005566",
+                master_id=1,
+                service_id=2,
+                booking_date=future_date,
+                start_time=time(15, 0),
+            ),
+        )
+    ).booking
+    await decline_booking_by_master(db_session, reassign_booking.id, master_telegram_id=777000111)
+    client_reassigned = await client_reassign_booking_from_request(
+        db_session,
+        reassign_booking.id,
+        BookingRequest(
+            client_telegram_id=999000505,
+            client_name="Перенос Клиент",
+            client_phone="+79990005566",
+            master_id=2,
+            service_id=2,
+            booking_date=future_date,
+            start_time=time(16, 0),
+        ),
+    )
+    assert client_reassigned.booking.status == "pending"
+    assert client_reassigned.booking.master_id == 2
+
+    admin_reassigned = await admin_reassign_booking(
+        db_session, reassign_booking.id, new_master_id=1, admin_telegram_id=5568814893
+    )
+    assert admin_reassigned.booking.status == "confirmed"
+    assert admin_reassigned.booking.master_id == 1
+
+    # 8. Expired bookings sweep
+    expired_booking = (
+        await create_booking_from_request(
+            db_session,
+            BookingRequest(
+                client_telegram_id=999000606,
+                client_name="Просрочка",
+                client_phone="+79990006677",
+                master_id=1,
+                service_id=2,
+                booking_date=future_date,
+                start_time=time(17, 0),
+            ),
+        )
+    ).booking
+    expired_booking.assignment_deadline = get_salon_now().replace(tzinfo=None) - timedelta(minutes=5)
+    expired_booking.deadline_tz = None
+    await db_session.commit()
+
+    processed = await process_expired_bookings(db_session, bot=None)
+    assert processed >= 1
+
+    # Verify persisted DB state directly without refresh()
+    persisted = {
+        row.id: row
+        for row in (await db_session.execute(select(Booking))).scalars().all()
+    }
+    assert persisted[created.booking.id].status == "confirmed"
+    assert persisted[to_cancel.booking.id].status == "cancelled_by_admin"
+    assert persisted[past_booking.id].status == "completed"
+    assert persisted[any_booking.id].status == "confirmed"
+    assert persisted[spec_booking.id].status == "pending"
+    assert persisted[reassign_booking.id].status == "confirmed"
+    assert persisted[reassign_booking.id].master_id == 1
+    assert persisted[expired_booking.id].status in ("confirmed", "cancelled_by_admin")
+    assert refresh_spy.await_count == 0

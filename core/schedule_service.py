@@ -205,7 +205,6 @@ async def block_time_interval(
                     "Невозможно заблокировать интервал: на это время уже есть активная запись"
                 ) from exc
             raise
-        await session.refresh(interval)
         logger.info(f"Blocked interval created for master {master_id} on {block_date}: {start_time}-{end_time}")
         return interval
 
@@ -290,8 +289,6 @@ async def block_all_masters_time_interval(
                     "Невозможно заблокировать интервал: на это время уже есть активная запись"
                 ) from exc
             raise
-        for interval in created_intervals:
-            await session.refresh(interval)
         logger.info(
             f"Blocked intervals batch created for {len(created_intervals)} masters on {block_date}: {start_time}-{end_time}"
         )

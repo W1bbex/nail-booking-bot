@@ -173,7 +173,6 @@ async def commit_master_telegram_binding(
             raise
         master = master_ref
 
-    await session.refresh(master)
     logger.info(f"Master #{master.id} '{master.full_name}' bound to telegram_id {valid_tg_id}")
     return master
 
@@ -289,7 +288,6 @@ async def bind_master_by_admin_telegram_id(
             master.bind_token_hash = None
             master.bind_token_expires_at = None
             await session.commit()
-            await session.refresh(master)
             return master
 
         return await commit_master_telegram_binding(

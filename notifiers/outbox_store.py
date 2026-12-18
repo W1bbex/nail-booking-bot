@@ -407,7 +407,6 @@ async def enqueue_notification(
     )
     session.add(entry)
     await session.commit()
-    await session.refresh(entry)
     return entry
 
 

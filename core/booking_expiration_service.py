@@ -70,7 +70,6 @@ async def _process_expired_awaiting_booking(
                 {"exclude_ids": cur_declined, "sync_cards": True},
             )
             await session.commit()
-            await session.refresh(booking)
             logger.info(f"Booking #{booking.id} client reassign deadline expired -> switched to pending broadcast")
             if has_bot:
                 return (
@@ -97,7 +96,6 @@ async def _process_expired_awaiting_booking(
             {"sync_cards": True},
         )
         await session.commit()
-        await session.refresh(booking)
         logger.warning(
             f"Booking #{booking.id} client reassign deadline expired "
             f"({'visit already started' if visit_started else 'with no free masters'}). Status: cancelled_by_admin."
@@ -174,10 +172,6 @@ async def _process_expired_pending_booking(
                 },
             )
             await session.commit()
-            await session.refresh(
-                booking,
-                attribute_names=["master_id", "status", "confirmed_at", "assignment_deadline"],
-            )
             logger.info(f"Booking #{booking.id} auto-assigned to master {best_master.full_name} upon timeout")
             if has_bot:
                 return (
@@ -204,7 +198,6 @@ async def _process_expired_pending_booking(
             {"sync_cards": True},
         )
         await session.commit()
-        await session.refresh(booking, attribute_names=["status", "assignment_deadline"])
         logger.warning(
             f"Booking #{booking.id} expired "
             f"({'after visit start' if visit_started else 'without auto-assignment'}). Cancelled and alerting owners."

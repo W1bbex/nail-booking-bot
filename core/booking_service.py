@@ -406,7 +406,6 @@ async def create_booking_from_request(
                 f"Неожиданная ошибка целостности БД при создании брони ({type(e).__name__}: {sqlite_err_name})"
             )
             raise
-        await session.refresh(booking)
 
         logger.info(
             f"Booking created #{booking.id}: user_id={user.id} (phone={mask_phone(clean_phone)}) -> "
@@ -493,7 +492,6 @@ async def cancel_booking(
             outbox_entry = add_outbox_event(session, "booking_cancelled", booking.id, event_payload)
 
         await session.commit()
-        await session.refresh(booking, attribute_names=["status"])
         logger.info(f"Booking #{booking.id} cancelled. New status: {booking.status}")
         return BookingMutationResult(
             booking=booking,
@@ -544,10 +542,6 @@ async def confirm_booking(
                 },
             )
         await session.commit()
-        await session.refresh(
-            booking,
-            attribute_names=["status", "confirmed_at", "assignment_deadline", "client_reassign_deadline"],
-        )
         logger.info(f"Booking #{booking.id} confirmed by admin {admin_telegram_id}")
         return BookingMutationResult(
             booking=booking,
@@ -581,7 +575,6 @@ async def complete_booking(
         if enqueue_outbox:
             outbox_entry = add_outbox_event(session, "booking_completed", booking.id, {"sync_cards": True})
         await session.commit()
-        await session.refresh(booking, attribute_names=["status"])
         logger.info(f"Booking #{booking.id} marked as completed by admin {admin_telegram_id}")
         return BookingMutationResult(
             booking=booking,
