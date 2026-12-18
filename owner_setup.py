@@ -55,35 +55,113 @@ def mini_app_status(token: str, bot: dict) -> tuple[str, str]:
     return main_status, menu_status
 
 
+def _poll_escape_pressed() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import msvcrt
+
+        if msvcrt.kbhit():
+            key = msvcrt.getwch()
+            if key == "\x1b":
+                return True
+            if key in ("\x00", "\xe0"):
+                msvcrt.getwch()
+    except ImportError:
+        pass
+    return False
+
+
+def _extract_start_candidate(
+    update: object,
+    *,
+    started: int,
+    seen_update_ids: set[int],
+) -> tuple[dict, dict, dict] | None:
+    if not isinstance(update, dict):
+        return None
+    update_id = update.get("update_id")
+    if isinstance(update_id, int):
+        if update_id in seen_update_ids:
+            return None
+        seen_update_ids.add(update_id)
+    message = update.get("message") or {}
+    chat = message.get("chat") or {}
+    user = message.get("from") or {}
+    cmd_parts = (message.get("text") or "").split(maxsplit=1)[0:1]
+    command = cmd_parts[0].split("@", 1)[0] if cmd_parts else ""
+    if (
+        message.get("date", 0) < started
+        or chat.get("type") != "private"
+        or user.get("is_bot")
+        or not user.get("id")
+        or command != "/start"
+    ):
+        return None
+    return message, chat, user
+
+
+def _confirm_owner_candidate(
+    token: str,
+    message: dict,
+    chat: dict,
+    user: dict,
+    *,
+    expected_username: str | None,
+) -> int | None:
+    from wizard_ui import choose
+
+    if expected_username and (user.get("username") or "").casefold() != expected_username.casefold():
+        print("  Это другой аккаунт. Ждём /start от указанного пользователя.")
+        return None
+    try:
+        api_call(token, "sendMessage", {"chat_id": chat["id"], "text": "Проверьте терминал."})
+    except SetupError:
+        print("  Не удалось отправить ответ в Telegram. Проверьте профиль ниже.")
+    name = " ".join(filter(None, (user.get("first_name"), user.get("last_name")))) or "Без имени"
+    name = "".join(ch for ch in name if ch.isprintable())
+    handle = "@" + user["username"] if user.get("username") else "имя пользователя не указано"
+    stamp = datetime.fromtimestamp(message["date"]).strftime("%H:%M:%S")
+    print(f"\n  {stamp}  {name}  |  ID: {user['id']}  |  {handle}")
+    if expected_username:
+        print(f"  @{expected_username} найден. Владелец определён.")
+        return int(user["id"])
+    answer = choose(
+        "Назначить владельцем?",
+        (("1", "Да, это мой аккаунт"), ("2", "Нет, ждать другого")),
+        (name, f"ID: {user['id']} · {handle}"),
+    )
+    if answer in ("1", "д", "да", "y", "yes"):
+        return int(user["id"])
+    print("  Не назначаем администратора. Отправьте /start ещё раз с нужного аккаунта.")
+    return None
+
+
 def identify_owner(token: str, username: str, *, timeout: float = 180, expected_username: str | None = None) -> int | None:
-    from wizard_ui import choose, clear, panel
+    from wizard_ui import clear, panel
+
     webhook = api_call(token, "getWebhookInfo")
     if webhook.get("url"):
         raise SetupError("У бота включён webhook. Для настройки нужен свободный тестовый бот; webhook не изменён.")
 
     clear()
-    panel("Ждём сообщение в Telegram", (f"Откройте @{username} и отправьте /start.",
-          f"Ждём @{expected_username}." if expected_username else "Покажем профиль первого написавшего.",
-          "Esc / Ctrl+C — назад. Ожидание до 3 минут."))
+    panel(
+        "Ждём сообщение в Telegram",
+        (
+            f"Откройте @{username} и отправьте /start.",
+            f"Ждём @{expected_username}." if expected_username else "Покажем профиль первого написавшего.",
+            "Esc / Ctrl+C — назад. Ожидание до 3 минут.",
+        ),
+    )
     started = int(time.time()) - 60
     deadline = time.monotonic() + timeout
     seen_update_ids: set[int] = set()
     while time.monotonic() < deadline:
-        if sys.platform == "win32":
-            try:
-                import msvcrt
-                if msvcrt.kbhit():
-                    key = msvcrt.getwch()
-                    if key == "\x1b":
-                        return None
-                    if key in ("\x00", "\xe0"):
-                        msvcrt.getwch()
-            except ImportError:
-                pass
+        if _poll_escape_pressed():
+            return None
         # Never send `offset` from setup wizard so pending updates in Telegram queue are not acknowledged/discarded
-        params = {"timeout": 2, "allowed_updates": '["message"]'}
         try:
-            updates = api_call(token, "getUpdates", params)
+            updates = api_call(token, "getUpdates", {"timeout": 2, "allowed_updates": '["message"]'})
         except SetupError as exc:
             err_text = str(exc)
             if "отклонил токен" in err_text or "уже запущен" in err_text:
@@ -94,40 +172,11 @@ def identify_owner(token: str, username: str, *, timeout: float = 180, expected_
             time.sleep(1)
             continue
         for update in updates:
-            if not isinstance(update, dict):
+            candidate = _extract_start_candidate(update, started=started, seen_update_ids=seen_update_ids)
+            if candidate is None:
                 continue
-            update_id = update.get("update_id")
-            if isinstance(update_id, int):
-                if update_id in seen_update_ids:
-                    continue
-                seen_update_ids.add(update_id)
-            message = update.get("message") or {}
-            chat = message.get("chat") or {}
-            user = message.get("from") or {}
-            command = (message.get("text") or "").split(maxsplit=1)[0:1]
-            command = command[0].split("@", 1)[0] if command else ""
-            if (message.get("date", 0) < started or chat.get("type") != "private"
-                    or user.get("is_bot") or not user.get("id") or command != "/start"):
-                continue
-            if expected_username and (user.get("username") or "").casefold() != expected_username.casefold():
-                print("  Это другой аккаунт. Ждём /start от указанного пользователя.")
-                continue
-            try:
-                api_call(token, "sendMessage", {"chat_id": chat["id"], "text": "Проверьте терминал."})
-            except SetupError:
-                print("  Не удалось отправить ответ в Telegram. Проверьте профиль ниже.")
-            name = " ".join(filter(None, (user.get("first_name"), user.get("last_name")))) or "Без имени"
-            name = "".join(ch for ch in name if ch.isprintable())
-            handle = "@" + user["username"] if user.get("username") else "имя пользователя не указано"
-            stamp = datetime.fromtimestamp(message["date"]).strftime("%H:%M:%S")
-            print(f"\n  {stamp}  {name}  |  ID: {user['id']}  |  {handle}")
-            if expected_username:
-                print(f"  @{expected_username} найден. Владелец определён.")
-                return int(user["id"])
-            answer = choose("Назначить владельцем?", (("1", "Да, это мой аккаунт"), ("2", "Нет, ждать другого")),
-                            (name, f"ID: {user['id']} · {handle}"))
-            if answer in ("1", "д", "да", "y", "yes"):
-                return int(user["id"])
-            print("  Не назначаем администратора. Отправьте /start ещё раз с нужного аккаунта.")
+            owner_id = _confirm_owner_candidate(token, *candidate, expected_username=expected_username)
+            if owner_id is not None:
+                return owner_id
     print("  Время ожидания истекло. Повторите настройку, когда будете готовы.")
     return None
