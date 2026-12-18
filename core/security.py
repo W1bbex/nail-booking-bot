@@ -106,6 +106,100 @@ def validate_telegram_init_data(init_data: str, bot_token: str) -> Dict[str, Any
     return pairs
 
 
+def _resolve_request_identity(
+    *,
+    request: Optional[Request],
+    x_telegram_init_data: Optional[str],
+    x_dev_user_id: Optional[str],
+    x_forwarded_for: Optional[str],
+    x_real_ip: Optional[str],
+) -> tuple[int, str]:
+    init_data_str = x_telegram_init_data if isinstance(x_telegram_init_data, str) else None
+    is_external = _is_proxied_external(request, x_forwarded_for, x_real_ip)
+
+    if settings.dev_mode and not is_external and (not init_data_str or init_data_str.startswith("dev")):
+        if x_dev_user_id and x_dev_user_id.isascii() and x_dev_user_id.isdigit():
+            telegram_id = int(x_dev_user_id)
+            return telegram_id, f"Тестовый пользователь #{telegram_id}"
+        telegram_id = settings.admin_telegram_ids[0] if settings.admin_telegram_ids else 999000111
+        return telegram_id, "Тестовый администратор (Dev)"
+
+    if not is_configured_bot_token(settings.bot_token):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Бот ещё не подключён к Telegram",
+        )
+    if not init_data_str:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Доступ разрешён только из Telegram Mini App (отсутствует X-Telegram-Init-Data)",
+        )
+
+    try:
+        parsed = validate_telegram_init_data(init_data_str, settings.bot_token)
+        tg_user = parsed.get("user") or {}
+        telegram_id = int(tg_user.get("id", 0))
+        first = tg_user.get("first_name") or ""
+        last = tg_user.get("last_name") or ""
+        full_name = f"{first} {last}".strip() or "Telegram пользователь"
+    except Exception as e:
+        logger.warning(f"Auth failed: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Ошибка проверки Telegram авторизации: {e}",
+        )
+
+    if not telegram_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Не удалось определить Telegram ID")
+    return telegram_id, full_name
+
+
+async def _get_or_create_user(db: AsyncSession, telegram_id: int, full_name: str) -> User:
+    user = (await db.execute(select(User).where(User.telegram_id == telegram_id))).scalar_one_or_none()
+    if user is not None:
+        return user
+
+    user = User(
+        telegram_id=telegram_id,
+        full_name=full_name,
+        role="admin" if settings.is_admin(telegram_id) else "client",
+        is_active=True,
+    )
+    db.add(user)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if not matches_sqlite_constraint(
+            exc, sqlite3.SQLITE_CONSTRAINT_UNIQUE, "UNIQUE constraint failed: users.telegram_id"
+        ):
+            raise
+        user = (await db.execute(select(User).where(User.telegram_id == telegram_id))).scalar_one_or_none()
+        if user is None:
+            await db.rollback()
+            raise
+    return user
+
+
+async def _sync_user_admin_role(db: AsyncSession, user: User, telegram_id: int) -> None:
+    if settings.is_admin(telegram_id):
+        if user.role != "admin":
+            user.role = "admin"
+            await db.commit()
+        return
+
+    if user.role == "admin":
+        bound_master = (
+            await db.execute(
+                select(Master)
+                .where(Master.telegram_id == telegram_id, Master.archived_at.is_(None))
+                .order_by(Master.id.desc())
+            )
+        ).scalars().first()
+        user.role = "master" if bound_master else "client"
+        await db.commit()
+
+
 async def get_current_user(
     request: Request = cast(Request, None),
     x_telegram_init_data: Optional[str] = Header(None, alias="X-Telegram-Init-Data"),
@@ -114,90 +208,15 @@ async def get_current_user(
     x_real_ip: Optional[str] = Header(None, alias="X-Real-IP"),
     db: AsyncSession = Depends(get_db),
 ) -> User:
-    telegram_id: Optional[int] = None
-    full_name: str = "Гость студии"
-
-    # 1. Dev/Demo Mode handling
-    init_data_str = x_telegram_init_data if isinstance(x_telegram_init_data, str) else None
-    is_external = _is_proxied_external(request, x_forwarded_for, x_real_ip)
-
-    if settings.dev_mode and not is_external and (not init_data_str or init_data_str.startswith("dev")):
-        if x_dev_user_id and x_dev_user_id.isascii() and x_dev_user_id.isdigit():
-            telegram_id = int(x_dev_user_id)
-            full_name = f"Тестовый пользователь #{telegram_id}"
-        else:
-            # Default to first admin in dev mode if requested, or standard client
-            telegram_id = settings.admin_telegram_ids[0] if settings.admin_telegram_ids else 999000111
-            full_name = "Тестовый администратор (Dev)"
-    else:
-        # 2. Production cryptographic verification
-        if not is_configured_bot_token(settings.bot_token):
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Бот ещё не подключён к Telegram",
-            )
-        if not init_data_str:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Доступ разрешён только из Telegram Mini App (отсутствует X-Telegram-Init-Data)",
-            )
-
-        try:
-            parsed = validate_telegram_init_data(init_data_str, settings.bot_token)
-            tg_user = parsed.get("user") or {}
-            telegram_id = int(tg_user.get("id", 0))
-            first = tg_user.get("first_name") or ""
-            last = tg_user.get("last_name") or ""
-            full_name = f"{first} {last}".strip() or "Telegram пользователь"
-        except Exception as e:
-            logger.warning(f"Auth failed: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Ошибка проверки Telegram авторизации: {e}",
-            )
-
-    if not telegram_id:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Не удалось определить Telegram ID")
-
-    # Fetch or auto-register user in DB
-    user = (await db.execute(select(User).where(User.telegram_id == telegram_id))).scalar_one_or_none()
-    if not user:
-        is_admin = settings.is_admin(telegram_id)
-        user = User(
-            telegram_id=telegram_id,
-            full_name=full_name,
-            role="admin" if is_admin else "client",
-            is_active=True,
-        )
-        db.add(user)
-        try:
-            await db.commit()
-        except IntegrityError as exc:
-            await db.rollback()
-            if not matches_sqlite_constraint(
-                exc, sqlite3.SQLITE_CONSTRAINT_UNIQUE, "UNIQUE constraint failed: users.telegram_id"
-            ):
-                raise
-            user = (await db.execute(select(User).where(User.telegram_id == telegram_id))).scalar_one_or_none()
-            if user is None:
-                await db.rollback()
-                raise
-    else:
-        # Update admin role dynamically based on settings.admin_telegram_ids without clobbering master role
-        if settings.is_admin(telegram_id):
-            if user.role != "admin":
-                user.role = "admin"
-                await db.commit()
-        elif user.role == "admin":
-            # Demoted from admin: restore master role if bound to an active Master, otherwise client
-            bound_master = (await db.execute(
-                select(Master).where(
-                    Master.telegram_id == telegram_id,
-                    Master.archived_at.is_(None)
-                ).order_by(Master.id.desc())
-            )).scalars().first()
-            user.role = "master" if bound_master else "client"
-            await db.commit()
+    telegram_id, full_name = _resolve_request_identity(
+        request=request,
+        x_telegram_init_data=x_telegram_init_data,
+        x_dev_user_id=x_dev_user_id,
+        x_forwarded_for=x_forwarded_for,
+        x_real_ip=x_real_ip,
+    )
+    user = await _get_or_create_user(db, telegram_id, full_name)
+    await _sync_user_admin_role(db, user, telegram_id)
 
     is_active = bool(user.is_active)
     await close_readonly_sqlite_transaction(db, preserve_objects=(user,))
