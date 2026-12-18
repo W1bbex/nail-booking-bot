@@ -10,6 +10,7 @@ MINIAPP_DIR = Path(__file__).resolve().parents[1] / "miniapp"
 CORE_SCRIPTS = ("date_utils.js", "api_client.js")
 ALL_MODULES = (
     "client_catalog.js",
+    "client_slots.js",
     "client_booking.js",
     "client_bookings.js",
     "admin.js",
@@ -32,10 +33,11 @@ def _run_miniapp_node(
         pytest.skip("Node.js runtime not installed")
 
     ordered_modules = list(modules)
-    if "client_booking.js" in ordered_modules and "client_catalog.js" not in ordered_modules:
-        if (MINIAPP_DIR / "client_catalog.js").is_file():
-            idx = ordered_modules.index("client_booking.js")
-            ordered_modules.insert(idx, "client_catalog.js")
+    if "client_booking.js" in ordered_modules:
+        for dep_name in ("client_catalog.js", "client_slots.js"):
+            if dep_name not in ordered_modules and (MINIAPP_DIR / dep_name).is_file():
+                idx = ordered_modules.index("client_booking.js")
+                ordered_modules.insert(idx, dep_name)
 
     core_js = "\n".join((MINIAPP_DIR / name).read_text(encoding="utf-8") for name in CORE_SCRIPTS)
     app_js = (MINIAPP_DIR / "app.js").read_text(encoding="utf-8")
@@ -141,6 +143,7 @@ def test_miniapp_scripts_expose_all_html_handlers():
         "api_client.js",
         "app.js",
         "client_catalog.js",
+        "client_slots.js",
         "client_booking.js",
         "client_bookings.js",
         "admin_services.js",
@@ -152,7 +155,11 @@ def test_miniapp_scripts_expose_all_html_handlers():
         assert (MINIAPP_DIR / expected).is_file()
     assert local_scripts.index("date_utils.js") < local_scripts.index("app.js")
     assert local_scripts.index("api_client.js") < local_scripts.index("app.js")
-    assert local_scripts.index("client_catalog.js") < local_scripts.index("client_booking.js")
+    assert (
+        local_scripts.index("client_catalog.js")
+        < local_scripts.index("client_slots.js")
+        < local_scripts.index("client_booking.js")
+    )
 
     referenced_methods = sorted(set(re.findall(r"\bapp\.([A-Za-z_][A-Za-z0-9_]*)\(", html)))
     assert len(referenced_methods) >= 15
