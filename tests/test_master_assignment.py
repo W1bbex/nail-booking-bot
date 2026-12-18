@@ -762,15 +762,16 @@ async def test_bind_master_by_telegram_duplicate_protection(db_session):
     m2 = Master(full_name="Мастер Б", specialization="Педикюр", experience_years=4, telegram_username="duplicate_user", is_active=True)
     db_session.add_all([m1, m2])
     await db_session.commit()
+    m1_id, m2_id = m1.id, m2.id
 
-    invite_1 = await create_master_bind_invite(db_session, m1.id)
+    invite_1 = await create_master_bind_invite(db_session, m1_id)
     claimed = await bind_master_by_invite_token(db_session, 777666555, invite_1.token)
     assert claimed.telegram_id == 777666555
 
     with pytest.raises(BookingConflictError):
-        await bind_master_by_admin_telegram_id(db_session, m2.id, 777666555)
+        await bind_master_by_admin_telegram_id(db_session, m2_id, 777666555)
 
-    invite_2 = await create_master_bind_invite(db_session, m2.id)
+    invite_2 = await create_master_bind_invite(db_session, m2_id)
     with pytest.raises(BookingConflictError):
         await bind_master_by_invite_token(db_session, 777666555, invite_2.token)
 
@@ -1108,13 +1109,20 @@ async def test_admin_reassign_rejects_overdue_pending_and_ended_confirmed(
     b_awaiting.booking_date = past_date
     b_ended.booking_date = past_date
     await db_session.commit()
+    pending_id, awaiting_id, ended_id, ongoing_id = (
+        b_pending.id,
+        b_awaiting.id,
+        b_ended.id,
+        b_ongoing.id,
+    )
+    mid_visit_now = datetime.combine(b_ongoing.booking_date, b_ongoing.start_time) + timedelta(minutes=1)
 
     with pytest.raises(ValueError, match="просрочен"):
-        await admin_reassign_booking(db_session, b_pending.id, new_master_id=2, admin_telegram_id=9001)
+        await admin_reassign_booking(db_session, pending_id, new_master_id=2, admin_telegram_id=9001)
     with pytest.raises(ValueError, match="просрочен"):
-        await admin_reassign_booking(db_session, b_awaiting.id, new_master_id=2, admin_telegram_id=9001)
+        await admin_reassign_booking(db_session, awaiting_id, new_master_id=2, admin_telegram_id=9001)
     with pytest.raises(ValueError, match="окончания"):
-        await admin_reassign_booking(db_session, b_ended.id, new_master_id=2, admin_telegram_id=9001)
+        await admin_reassign_booking(db_session, ended_id, new_master_id=2, admin_telegram_id=9001)
 
     await db_session.refresh(b_pending)
     await db_session.refresh(b_awaiting)
@@ -1124,9 +1132,8 @@ async def test_admin_reassign_rejects_overdue_pending_and_ended_confirmed(
     assert b_ended.status == "confirmed" and b_ended.master_id == 1
 
     # Emergency reassignment remains allowed while an already-confirmed visit is in progress
-    mid_visit_now = datetime.combine(b_ongoing.booking_date, b_ongoing.start_time) + timedelta(minutes=1)
     monkeypatch.setattr("core.booking_assignment_service.get_salon_now", lambda: mid_visit_now)
-    reassigned = await admin_reassign_booking(db_session, b_ongoing.id, new_master_id=2, admin_telegram_id=9001)
+    reassigned = await admin_reassign_booking(db_session, ongoing_id, new_master_id=2, admin_telegram_id=9001)
     assert reassigned.booking.master_id == 2
     assert reassigned.booking.status == "confirmed"
 
@@ -1204,6 +1211,7 @@ async def test_client_reassign_booking_updates_in_place_and_validates_constraint
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
     masters[0].telegram_id = 301
     masters[1].telegram_id = 302
+    master_1_id, master_2_id = masters[0].id, masters[1].id
     await db_session.commit()
 
     target_date = get_salon_now().date() + timedelta(days=5)
@@ -1212,7 +1220,7 @@ async def test_client_reassign_booking_updates_in_place_and_validates_constraint
         client_telegram_id=999000401,
         client_name="Мария",
         client_phone="+79990004401",
-        master_id=masters[0].id,
+        master_id=master_1_id,
         service_id=1,
         booking_date=target_date,
         start_time=time(14, 0),
@@ -1228,7 +1236,7 @@ async def test_client_reassign_booking_updates_in_place_and_validates_constraint
             db_session,
             booking_id,
             client_telegram_id=999000999,
-            master_id=masters[1].id,
+            master_id=master_2_id,
             service_id=1,
             booking_date=target_date,
             start_time=time(14, 0),
@@ -1241,7 +1249,7 @@ async def test_client_reassign_booking_updates_in_place_and_validates_constraint
             db_session,
             booking_id,
             client_telegram_id=999000401,
-            master_id=masters[0].id,
+            master_id=master_1_id,
             service_id=1,
             booking_date=target_date,
             start_time=time(14, 0),
@@ -1254,7 +1262,7 @@ async def test_client_reassign_booking_updates_in_place_and_validates_constraint
         db_session,
         booking_id,
         client_telegram_id=999000401,
-        master_id=masters[1].id,
+        master_id=master_2_id,
         service_id=1,
         booking_date=target_date,
         start_time=time(14, 0),
@@ -1264,7 +1272,7 @@ async def test_client_reassign_booking_updates_in_place_and_validates_constraint
     )
     assert reassigned.booking.id == booking_id
     assert reassigned.booking.status == "pending"
-    assert reassigned.booking.master_id == masters[1].id
+    assert reassigned.booking.master_id == master_2_id
     assert reassigned.booking.client_reassign_deadline is None
     assert reassigned.outbox_id is not None
 
@@ -1281,7 +1289,7 @@ async def test_client_reassign_booking_updates_in_place_and_validates_constraint
             db_session,
             booking_id,
             client_telegram_id=999000401,
-            master_id=masters[1].id,
+            master_id=master_2_id,
             service_id=1,
             booking_date=target_date,
             start_time=time(16, 0),

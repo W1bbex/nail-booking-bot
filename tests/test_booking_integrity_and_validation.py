@@ -785,6 +785,7 @@ async def test_init_db_runs_alembic_and_enforces_numeric_price_and_text_declined
             )
             assert svc.price == Decimal("2150.75")
 
+            svc_id = svc.id
             long_declined = ",".join(str(i) for i in range(100, 220))
             assert len(long_declined) > 400
 
@@ -796,15 +797,16 @@ async def test_init_db_runs_alembic_and_enforces_numeric_price_and_text_declined
                     client_name="Test Precision",
                     client_phone="+79990001122",
                     master_id=1,
-                    service_id=svc.id,
+                    service_id=svc_id,
                     booking_date=target_day,
                     start_time=time(10, 0),
                 )
             ).booking
+            b1_id = b1.id
             b1.declined_master_ids = long_declined
             await session.commit()
 
-            refreshed = await session.get(Booking, b1.id)
+            refreshed = await session.get(Booking, b1_id)
             assert refreshed is not None
             assert refreshed.price == Decimal("2150.75")
             assert refreshed.declined_master_ids == long_declined
@@ -816,11 +818,13 @@ async def test_init_db_runs_alembic_and_enforces_numeric_price_and_text_declined
                     client_name="Conflict User",
                     client_phone="+79990001123",
                     master_id=1,
-                    service_id=svc.id,
+                    service_id=svc_id,
                     booking_date=target_day,
                     start_time=time(10, 0),
                 )
 
+            refreshed = await session.get(Booking, b1_id)
+            assert refreshed is not None
             refreshed.status = "cancelled_by_client"
             await session.commit()
 
@@ -831,12 +835,12 @@ async def test_init_db_runs_alembic_and_enforces_numeric_price_and_text_declined
                     client_name="Replacement User",
                     client_phone="+79990001123",
                     master_id=1,
-                    service_id=svc.id,
+                    service_id=svc_id,
                     booking_date=target_day,
                     start_time=time(10, 0),
                 )
             ).booking
-            assert b2.id != refreshed.id
+            assert b2.id != b1_id
     finally:
         await temp_engine.dispose()
 

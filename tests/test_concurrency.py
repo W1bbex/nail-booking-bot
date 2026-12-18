@@ -862,3 +862,283 @@ async def test_keyed_async_lock_manager_rw_gate_cancellation_and_weakref_cleanup
 
     gc.collect()
     assert len(manager._state().key_locks) == 0
+
+
+@pytest.mark.asyncio
+async def test_sqlite_tx_write_tracking_for_cte_comments_pragma_and_mixed_queries(tmp_path):
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from core.db_transactions import configure_sqlite_engine, serializable_write
+    from core.models import Base, Master
+
+    db_file = tmp_path / "write_tracking.db"
+    file_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    configure_sqlite_engine(file_engine.sync_engine)
+
+    begins: list[str] = []
+
+    from sqlalchemy import event
+
+    @event.listens_for(file_engine.sync_engine, "before_cursor_execute")
+    def _record_begins(_conn, _cursor, statement, _params, _ctx, _executemany):
+        upper = statement.strip().upper()
+        if upper.startswith("BEGIN"):
+            begins.append(upper)
+
+    async with file_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(file_engine, expire_on_commit=False)
+    try:
+        # 1. Pure SELECT stays read-only and upgrades cleanly to BEGIN IMMEDIATE
+        async with session_factory() as session:
+            begins.clear()
+            await session.execute(select(Master))
+            conn = await session.connection()
+            assert conn.info.get("sqlite_tx_has_writes") is False
+            async with serializable_write(session, keys=("date:2026-12-24",)):
+                conn = await session.connection()
+                assert conn.info.get("sqlite_begin_mode") == "IMMEDIATE"
+                assert "BEGIN IMMEDIATE" in begins
+
+        # 2. CTE, leading comments, and PRAGMA fail safe (sqlite_tx_has_writes=True, no auto-rollback)
+        for sql in (
+            "WITH cte AS (SELECT 1 AS v) SELECT v FROM cte",
+            "/* leading comment */ SELECT 1",
+            "-- line comment\nSELECT 1",
+            "PRAGMA user_version",
+        ):
+            async with session_factory() as session:
+                begins.clear()
+                await session.execute(text(sql))
+                conn = await session.connection()
+                assert conn.info.get("sqlite_tx_has_writes") is True, sql
+                async with serializable_write(session, keys=("date:2026-12-24",)):
+                    assert "BEGIN IMMEDIATE" not in begins, sql
+                await session.rollback()
+
+        # 3. Mixed read + write preserves flushed changes inside serializable_write
+        async with session_factory() as session:
+            await session.execute(select(Master))
+            session.add(Master(full_name="Mixed Tx Master", specialization="Топ", experience_years=2, is_active=True))
+            await session.flush()
+            conn = await session.connection()
+            assert conn.info.get("sqlite_tx_has_writes") is True
+            async with serializable_write(session, exclusive=True):
+                await session.commit()
+
+        async with session_factory() as verify_session:
+            saved = (
+                await verify_session.execute(select(Master).where(Master.full_name == "Mixed Tx Master"))
+            ).scalar_one_or_none()
+            assert saved is not None
+    finally:
+        await file_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_serializable_write_rolls_back_on_unhandled_exception(tmp_path):
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from core.db_transactions import configure_sqlite_engine, serializable_write
+    from core.models import Base, Master
+
+    db_file = tmp_path / "rollback_on_exc.db"
+    file_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    configure_sqlite_engine(file_engine.sync_engine)
+
+    async with file_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(file_engine, expire_on_commit=False)
+    try:
+        async with session_factory() as s1:
+            with pytest.raises(RuntimeError, match="boom"):
+                async with serializable_write(s1, keys=("date:2026-12-25",)):
+                    s1.add(Master(full_name="Uncommitted Master", specialization="", experience_years=1, is_active=True))
+                    await s1.flush()
+                    raise RuntimeError("boom")
+            assert not s1.in_transaction()
+
+        async with session_factory() as s2:
+            leaked = (
+                await s2.execute(select(Master).where(Master.full_name == "Uncommitted Master"))
+            ).scalar_one_or_none()
+            assert leaked is None
+            async with serializable_write(s2, keys=("date:2026-12-25",)):
+                conn = await s2.connection()
+                assert conn.info.get("sqlite_begin_mode") == "IMMEDIATE"
+    finally:
+        await file_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_file_sqlite_wal_concurrent_writes_and_mass_cancellation(tmp_path):
+    import gc
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from core.config import get_salon_now
+    from core.db_transactions import configure_sqlite_engine, serializable_write, transaction_manager
+    from core.exceptions import BookingConflictError
+    from core.models import Base, Master, Service
+
+    db_file = tmp_path / "wal_stress.db"
+    file_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    configure_sqlite_engine(file_engine.sync_engine)
+
+    async with file_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(file_engine, expire_on_commit=False)
+    try:
+        async with session_factory() as seed_session:
+            seed_session.add(Master(id=1, full_name="Стресс Мастер", specialization="Топ", experience_years=5, is_active=True))
+            seed_session.add(Service(id=1, category="Маникюр", name="Стресс Услуга", duration_minutes=60, price=1500, is_active=True))
+            await seed_session.commit()
+
+        target_date = get_salon_now().date() + timedelta(days=5)
+
+        async def try_create(idx: int) -> Booking:
+            async with session_factory() as s:
+                return (
+                    await create_booking(
+                        session=s,
+                        client_telegram_id=998000100 + idx,
+                        client_name=f"Стресс Клиент {idx}",
+                        client_phone=f"+799911100{idx:02d}",
+                        master_id=1,
+                        service_id=1,
+                        booking_date=target_date,
+                        start_time=time(12, 0),
+                    )
+                ).booking
+
+        outcomes = await asyncio.gather(*(try_create(i) for i in range(10)), return_exceptions=True)
+        successes = [item for item in outcomes if isinstance(item, Booking)]
+        conflicts = [item for item in outcomes if isinstance(item, BookingConflictError)]
+        other_errors = [item for item in outcomes if not isinstance(item, (Booking, BookingConflictError))]
+        assert other_errors == []
+        assert len(successes) == 1
+        assert len(conflicts) == 9
+
+        # Mass cancellation of in-flight keyed + exclusive tasks leaves lock state clean
+        async def _run_mass_cancellation() -> None:
+            gate = asyncio.Event()
+            holder_entered = asyncio.Event()
+
+            async def holder() -> None:
+                async with session_factory() as s:
+                    async with serializable_write(s, keys=("stress-k1", "stress-k2")):
+                        holder_entered.set()
+                        await gate.wait()
+
+            async def waiter(key: str, *, excl: bool = False) -> None:
+                async with session_factory() as s:
+                    async with serializable_write(s, keys=() if excl else (key,), exclusive=excl):
+                        await asyncio.sleep(0.01)
+
+            holder_task = asyncio.create_task(holder())
+            await holder_entered.wait()
+            waiter_tasks = [
+                asyncio.create_task(waiter("stress-k1")),
+                asyncio.create_task(waiter("stress-k2")),
+                asyncio.create_task(waiter("", excl=True)),
+                asyncio.create_task(waiter("stress-k1")),
+                asyncio.create_task(waiter("stress-k2")),
+            ]
+            await asyncio.sleep(0.02)
+            for task in waiter_tasks[:3]:
+                task.cancel()
+            gate.set()
+
+            waiter_results = await asyncio.gather(holder_task, *waiter_tasks, return_exceptions=True)
+            assert not isinstance(waiter_results[0], BaseException)
+            for cancelled_res in waiter_results[1:4]:
+                assert isinstance(cancelled_res, asyncio.CancelledError)
+            for finished_res in waiter_results[4:]:
+                assert not isinstance(finished_res, BaseException)
+
+        await _run_mass_cancellation()
+        # Yield once so asyncio.gather's wakeup Handle exits _run_once and releases Task tracebacks
+        await asyncio.sleep(0)
+
+        assert not transaction_manager.is_exclusive_locked()
+        assert transaction_manager._state().active_shared == 0
+        gc.collect()
+        assert len(transaction_manager._state().key_locks) == 0
+
+        # Subsequent write on the same file SQLite DB works normally
+        async with session_factory() as final_session:
+            follow_up = (
+                await create_booking(
+                    session=final_session,
+                    client_telegram_id=998000999,
+                    client_name="Финал Клиент",
+                    client_phone="+79991119999",
+                    master_id=1,
+                    service_id=1,
+                    booking_date=target_date,
+                    start_time=time(14, 0),
+                )
+            ).booking
+            assert follow_up.id is not None
+    finally:
+        await file_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unblock_and_manual_client_resolver_do_not_leave_deferred_tx(tmp_path):
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from core.booking_service import resolve_manual_client_telegram_id
+    from core.config import get_salon_now
+    from core.db_transactions import configure_sqlite_engine
+    from core.models import Base, Master
+    from core.schedule_service import block_time_interval, unblock_time_interval
+
+    db_file = tmp_path / "peek_tx.db"
+    file_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    configure_sqlite_engine(file_engine.sync_engine)
+
+    begins_by_conn: dict[int, list[str]] = {}
+
+    @event.listens_for(file_engine.sync_engine, "before_cursor_execute")
+    def _record_begins(conn, _cursor, statement, _params, _ctx, _executemany):
+        upper = statement.strip().upper()
+        if upper.startswith("BEGIN"):
+            begins_by_conn.setdefault(id(conn), []).append(upper)
+
+    async with file_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(file_engine, expire_on_commit=False)
+    try:
+        async with session_factory() as seed_session:
+            seed_session.add(Master(id=1, full_name="Мастер Блока", specialization="", experience_years=3, is_active=True))
+            await seed_session.commit()
+
+        async with session_factory() as session:
+            virtual_id = await resolve_manual_client_telegram_id(session, "+79990001122")
+            assert virtual_id < 0
+            assert not session.in_transaction()
+
+        block_date = get_salon_now().date() + timedelta(days=2)
+        async with session_factory() as session:
+            interval = await block_time_interval(
+                session,
+                master_id=1,
+                block_date=block_date,
+                start_time=time(13, 0),
+                end_time=time(14, 0),
+                reason="Обед",
+            )
+
+        async with session_factory() as session:
+            begins_by_conn.clear()
+            await unblock_time_interval(session, interval.id)
+            immediate_conns = [stmts for stmts in begins_by_conn.values() if "BEGIN IMMEDIATE" in stmts]
+            assert immediate_conns == [["BEGIN IMMEDIATE"]]
+    finally:
+        await file_engine.dispose()

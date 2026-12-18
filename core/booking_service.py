@@ -30,7 +30,12 @@ from core.booking_guards import (
     validate_booking_time_window,
 )
 from core.config import get_salon_now, settings
-from core.db_transactions import booking_record_write, date_lock_key, serializable_write
+from core.db_transactions import (
+    booking_record_write,
+    close_readonly_sqlite_transaction,
+    date_lock_key,
+    serializable_write,
+)
 from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import (
@@ -129,43 +134,46 @@ async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -
         phone_candidates.add("8" + target_digits[1:])
         phone_candidates.add(target_digits)
 
-    if phone_candidates:
-        matching_clients = (
-            await session.execute(
-                select(User)
-                .where(User.telegram_id < 0, User.phone.in_(phone_candidates))
-                .order_by(User.id.asc())
-            )
-        ).scalars().all()
-        for existing_client in matching_clients:
-            if not target_digits or canonical_phone_digits(existing_client.phone or "") == target_digits:
-                return existing_client.telegram_id
+    try:
+        if phone_candidates:
+            matching_clients = (
+                await session.execute(
+                    select(User)
+                    .where(User.telegram_id < 0, User.phone.in_(phone_candidates))
+                    .order_by(User.id.asc())
+                )
+            ).scalars().all()
+            for existing_client in matching_clients:
+                if not target_digits or canonical_phone_digits(existing_client.phone or "") == target_digits:
+                    return existing_client.telegram_id
 
-    if target_digits:
-        users_with_phone = (
-            await session.execute(
-                select(User)
-                .where(User.telegram_id < 0, User.phone.is_not(None))
-                .order_by(User.id.asc())
-            )
-        ).scalars().all()
-        for existing_user in users_with_phone:
-            if canonical_phone_digits(existing_user.phone or "") == target_digits:
-                return existing_user.telegram_id
+        if target_digits:
+            users_with_phone = (
+                await session.execute(
+                    select(User)
+                    .where(User.telegram_id < 0, User.phone.is_not(None))
+                    .order_by(User.id.asc())
+                )
+            ).scalars().all()
+            for existing_user in users_with_phone:
+                if canonical_phone_digits(existing_user.phone or "") == target_digits:
+                    return existing_user.telegram_id
 
-    seed_phone = norm_phone or clean_phone
-    for attempt in range(1000):
-        salt = "" if attempt == 0 else str(attempt)
-        candidate_id = deterministic_virtual_telegram_id(seed_phone, salt=salt)
-        holder = (
-            await session.execute(select(User).where(User.telegram_id == candidate_id))
-        ).scalar_one_or_none()
-        if holder is None:
-            return candidate_id
-        if target_digits and canonical_phone_digits(holder.phone or "") == target_digits:
-            return holder.telegram_id
+        seed_phone = norm_phone or clean_phone
+        for attempt in range(1000):
+            salt = "" if attempt == 0 else str(attempt)
+            candidate_id = deterministic_virtual_telegram_id(seed_phone, salt=salt)
+            holder = (
+                await session.execute(select(User).where(User.telegram_id == candidate_id))
+            ).scalar_one_or_none()
+            if holder is None:
+                return candidate_id
+            if target_digits and canonical_phone_digits(holder.phone or "") == target_digits:
+                return holder.telegram_id
 
-    raise ValueError("Не удалось выделить уникальный виртуальный ID клиента")
+        raise ValueError("Не удалось выделить уникальный виртуальный ID клиента")
+    finally:
+        await close_readonly_sqlite_transaction(session)
 
 
 async def list_bookings(

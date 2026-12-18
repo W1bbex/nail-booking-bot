@@ -223,13 +223,15 @@ async def test_client_reassign_booking_api_endpoint(client: AsyncClient, db_sess
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
     masters[0].telegram_id = 301
     masters[1].telegram_id = 302
+    master_1_id = masters[0].id
+    master_2_id = masters[1].id
     await db_session.commit()
 
     target_date = (date.today() + timedelta(days=6)).strftime("%Y-%m-%d")
     res_book = await client.post(
         "/api/bookings",
         json={
-            "master_id": masters[0].id,
+            "master_id": master_1_id,
             "service_id": 1,
             "date": target_date,
             "start_time": "12:00",
@@ -248,7 +250,7 @@ async def test_client_reassign_booking_api_endpoint(client: AsyncClient, db_sess
     bad_same = await client.post(
         f"/api/bookings/{booking_id}/reassign",
         json={
-            "master_id": masters[0].id,
+            "master_id": master_1_id,
             "service_id": 1,
             "date": target_date,
             "start_time": "12:00",
@@ -263,7 +265,7 @@ async def test_client_reassign_booking_api_endpoint(client: AsyncClient, db_sess
     foreign = await client.post(
         f"/api/bookings/{booking_id}/reassign",
         json={
-            "master_id": masters[1].id,
+            "master_id": master_2_id,
             "service_id": 1,
             "date": target_date,
             "start_time": "12:00",
@@ -282,7 +284,7 @@ async def test_client_reassign_booking_api_endpoint(client: AsyncClient, db_sess
     ok_res = await client.post(
         f"/api/bookings/{booking_id}/reassign",
         json={
-            "master_id": masters[1].id,
+            "master_id": master_2_id,
             "service_id": 1,
             "date": target_date,
             "start_time": "12:00",
@@ -298,13 +300,13 @@ async def test_client_reassign_booking_api_endpoint(client: AsyncClient, db_sess
     if projection_fails:
         assert body["master"] is None
     else:
-        assert body["master"]["id"] == masters[1].id
+        assert body["master"]["id"] == master_2_id
 
     # Reassigning again when status is no longer awaiting_client_choice -> 400
     repeat = await client.post(
         f"/api/bookings/{booking_id}/reassign",
         json={
-            "master_id": masters[1].id,
+            "master_id": master_2_id,
             "service_id": 1,
             "date": target_date,
             "start_time": "13:00",
@@ -460,6 +462,8 @@ async def test_booking_and_reassign_reject_stale_service_offer_mismatch(
 
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
     masters[0].telegram_id = 301
+    master_1_id = masters[0].id
+    master_2_id = masters[1].id
     service = (await db_session.execute(select(Service).where(Service.id == 1))).scalar_one()
     orig_price = float(service.price)
     orig_dur = int(service.duration_minutes)
@@ -471,7 +475,7 @@ async def test_booking_and_reassign_reject_stale_service_offer_mismatch(
     bad_price = await client.post(
         "/api/bookings",
         json={
-            "master_id": masters[0].id,
+            "master_id": master_1_id,
             "service_id": 1,
             "date": target_date,
             "start_time": "12:00",
@@ -487,7 +491,7 @@ async def test_booking_and_reassign_reject_stale_service_offer_mismatch(
     ok_book = await client.post(
         "/api/bookings",
         json={
-            "master_id": masters[0].id,
+            "master_id": master_1_id,
             "service_id": 1,
             "date": target_date,
             "start_time": "12:00",
@@ -507,7 +511,7 @@ async def test_booking_and_reassign_reject_stale_service_offer_mismatch(
     bad_dur_reassign = await client.post(
         f"/api/bookings/{booking_id}/reassign",
         json={
-            "master_id": masters[1].id,
+            "master_id": master_2_id,
             "service_id": 1,
             "date": target_date,
             "start_time": "12:00",

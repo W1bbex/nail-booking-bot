@@ -573,6 +573,7 @@ async def test_deactivate_master_blocked_with_pending_booking_allowed_with_confi
             start_time=time(11, 0),
         )
     ).booking
+    booking_id = booking.id
     assert booking.status == "pending"
 
     with pytest.raises(ValueError, match="неподтверждённая запись"):
@@ -582,7 +583,7 @@ async def test_deactivate_master_blocked_with_pending_booking_allowed_with_confi
         await update_master(db_session, 1, is_active=False, admin_telegram_id=5568814893)
 
     # Once confirmed, deactivating master for new online bookings is allowed
-    await confirm_booking(db_session, booking.id, 5568814893)
+    await confirm_booking(db_session, booking_id, 5568814893)
     deactivated = await toggle_master_active(db_session, 1, admin_telegram_id=5568814893)
     assert deactivated.is_active is False
 

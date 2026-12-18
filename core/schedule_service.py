@@ -5,7 +5,7 @@ from typing import Any, List, Optional, Tuple
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import selectinload
 
 from core.catalog_service import get_all_masters
@@ -336,11 +336,13 @@ async def unblock_time_interval(
 
     peek_date = expected_date
     if peek_date is None:
-        peek_date = (
-            await session.execute(
-                select(BlockedInterval.booking_date).where(BlockedInterval.id == interval_id)
-            )
-        ).scalar_one_or_none()
+        stmt = select(BlockedInterval.booking_date).where(BlockedInterval.id == interval_id)
+        bind = session.bind
+        if not session.in_transaction() and isinstance(bind, AsyncEngine):
+            async with bind.connect() as peek_conn:
+                peek_date = (await peek_conn.execute(stmt)).scalar_one_or_none()
+        else:
+            peek_date = (await session.execute(stmt)).scalar_one_or_none()
     lock_keys = [date_lock_key(peek_date)] if peek_date is not None else [f"block:{interval_id}"]
 
     async with serializable_write(session, keys=lock_keys):

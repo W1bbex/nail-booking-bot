@@ -110,19 +110,21 @@ async def test_admin_cancels_booking_inside_client_deadline(db_session: AsyncSes
         )
     ).booking
 
+    booking_id = booking.id
     cancellation_time = datetime.combine(target_date, time(15, 0)) - timedelta(minutes=minutes_before_start)
     monkeypatch.setattr("core.booking_service.get_salon_now", lambda: cancellation_time)
     with pytest.raises(ValueError, match="не позднее чем за 2 ч"):
         await cancel_booking(
-            session=db_session, booking_id=booking.id,
+            session=db_session, booking_id=booking_id,
             actor_telegram_id=999000101, is_admin_action=False,
         )
+    await db_session.refresh(booking)
     assert booking.status == "pending"
 
     cancelled = (
         await cancel_booking(
             session=db_session,
-            booking_id=booking.id,
+            booking_id=booking_id,
             actor_telegram_id=999000199,
             is_admin_action=True,
         )

@@ -14,11 +14,17 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.pool import StaticPool
 
+from core.logger import setup_logger
 from core.models import Booking
 
+logger = setup_logger("db_transactions")
+
 _CONFIGURED_ENGINES: WeakSet[Engine] = WeakSet()
+# Conservative read-only prefix allowlist: any other SQL start (including WITH/CTE,
+# leading comments, or PRAGMA) marks sqlite_tx_has_writes=True so auto-rollback never
+# discards a potential write when upgrading to BEGIN IMMEDIATE.
 _SQLITE_READ_ONLY_PREFIXES = frozenset(
-    {"SELECT", "PRAGMA", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"}
+    {"SELECT", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"}
 )
 
 
@@ -115,7 +121,14 @@ class _ExclusiveLockProxy:
 
 
 class KeyedAsyncLockManager:
-    """Per-event-loop RW gate with dead-lock-free canonically sorted keyed locks."""
+    """Per-event-loop RW gate with deadlock-free canonically sorted keyed locks.
+
+    Lock acquisition order:
+    - Exclusive scope: acquire ``exclusive_lock`` -> clear ``exclusive_gate`` (blocking new
+      shared readers/writers so exclusive writers cannot starve) -> await ``no_shared``.
+    - Keyed scope: wait while ``exclusive_gate`` is cleared -> increment ``active_shared`` ->
+      acquire per-key locks strictly in ``sorted(set(keys))`` order via ``AsyncExitStack``.
+    """
 
     def __init__(self) -> None:
         self._states: WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopTransactionState] = (
@@ -281,14 +294,41 @@ async def serializable_write(
     keys: Sequence[str] = (),
     exclusive: bool = False,
 ) -> AsyncGenerator[None, None]:
-    """Serialize conflicting write scopes in-loop and open BEGIN IMMEDIATE on SQLite."""
+    """Acquire in-process write locks and start SQLite BEGIN IMMEDIATE.
+
+    Concurrency layers:
+    1. KeyedAsyncLockManager: per-event-loop RW gate + sorted key locks (prevents in-loop
+       races and deadlocks when multiple keys are locked). Non-reentrant.
+    2. SQLite BEGIN IMMEDIATE + busy_timeout / bounded backoff: serializes cross-process
+       writers before any write statement runs; clean read-only DEFERRED autobegin
+       transactions are rolled back and upgraded automatically.
+    3. DB constraints & triggers (partial unique index + overlap triggers): final
+       integrity backstop.
+
+    Transaction contract:
+    - Callers own explicit ``await session.commit()`` on mutation paths.
+    - On any unhandled exception (including ``CancelledError``), an active transaction
+      on ``session`` is rolled back automatically before releasing the lock.
+    - Do not nest ``serializable_write`` calls on the same event loop.
+    """
     use_exclusive = exclusive or not keys or _is_static_pool_sqlite(session)
     async with transaction_manager.scoped_lock(
         keys=() if use_exclusive else keys,
         exclusive=use_exclusive,
     ):
         await _begin_immediate_if_sqlite(session)
-        yield
+        try:
+            yield
+        except BaseException:
+            if isinstance(session, AsyncSession) and session.in_transaction():
+                try:
+                    await session.rollback()
+                except Exception:
+                    logger.warning(
+                        "Failed to rollback session on serializable_write exit",
+                        exc_info=True,
+                    )
+            raise
 
 
 async def _peek_booking_date(session: AsyncSession, booking_id: int) -> Optional[date]:
