@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.booking_service import get_booking_with_relations
 from core.logger import setup_logger
 from core.models import Booking, NotificationOutbox
+from notifiers.card_sync import sync_booking_messages
 from notifiers.outbox_store import (
     BookingStalenessSnapshot,
     OutboxDeliveryOutcome,
@@ -26,7 +27,6 @@ from notifiers.telegram_transport import (
     notify_admins,
     notify_assigned_master,
     notify_client_message,
-    sync_booking_messages,
 )
 
 logger = setup_logger("booking_notifier")

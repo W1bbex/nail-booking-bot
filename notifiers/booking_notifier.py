@@ -9,6 +9,7 @@ from notifiers.assignment_notifiers import (
     notify_master_claimed,
     notify_master_declined,
 )
+from notifiers.card_sync import sync_booking_messages
 from notifiers.delivery_engine import (
     DeliveryContext,
     init_delivery_tracking,
@@ -23,7 +24,6 @@ from notifiers.lifecycle_notifiers import (
     notify_booking_reassigned,
     notify_manual_booking_created,
 )
-from notifiers.telegram_transport import sync_booking_messages
 from ui.dashboards import notification_booking_confirmed
 
 # Backward-compatible internal aliases preserved for existing test imports/monkeypatches.

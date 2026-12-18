@@ -1686,3 +1686,39 @@ async def test_outbox_worker_registry_and_unknown_event_handling(db_session, mon
     assert unknown_row.status == "failed"
     assert unknown_row.last_error == "Unknown event_type: nonexistent_event_type"
 
+
+def test_telegram_errors_classification_and_button_stripping():
+    from types import SimpleNamespace
+
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    from notifiers.telegram_errors import (
+        extract_retry_after_seconds,
+        is_harmless_edit_error,
+        is_permanent_telegram_error,
+        is_unrecoverable_edit_error,
+        strip_tg_user_buttons,
+    )
+
+    assert is_permanent_telegram_error(RuntimeError("Forbidden: bot was blocked by the user")) is True
+    assert is_permanent_telegram_error(RuntimeError("timeout")) is False
+    assert is_harmless_edit_error(RuntimeError("Bad Request: message is not modified")) is True
+    assert is_unrecoverable_edit_error(RuntimeError("Bad Request: message is not modified")) is False
+    assert is_unrecoverable_edit_error(RuntimeError("Bad Request: message to edit not found")) is True
+
+    assert extract_retry_after_seconds(SimpleNamespace(retry_after=2.2)) == 3  # type: ignore[arg-type]
+    assert extract_retry_after_seconds(SimpleNamespace(retry_after=True)) is None  # type: ignore[arg-type]
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Написать", url="tg://user?id=12345"),
+                InlineKeyboardButton(text="Подтвердить", callback_data="admin_confirm:1"),
+            ]
+        ]
+    )
+    stripped = strip_tg_user_buttons(kb)
+    assert stripped is not None
+    assert [[btn.text for btn in row] for row in stripped.inline_keyboard] == [["Подтвердить"]]
+    assert strip_tg_user_buttons(stripped) is None
+
