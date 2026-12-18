@@ -12,14 +12,16 @@ from core.booking_service import get_booking_with_relations
 from core.logger import setup_logger
 from core.models import Booking, NotificationOutbox
 from notifiers.card_sync import sync_booking_messages
-from notifiers.outbox_store import (
+from notifiers.outbox_staleness import (
     BookingStalenessSnapshot,
-    OutboxDeliveryOutcome,
-    claim_outbox_lease_if_needed,
     extract_str_list,
     is_booking_event_stale,
-    mark_outbox_terminal,
     parse_outbox_payload,
+)
+from notifiers.outbox_store import (
+    OutboxDeliveryOutcome,
+    claim_outbox_lease_if_needed,
+    mark_outbox_terminal,
     sync_outbox_delivery_outcome,
 )
 from notifiers.telegram_transport import (

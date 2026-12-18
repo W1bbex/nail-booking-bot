@@ -24,17 +24,19 @@ from notifiers.lifecycle_notifiers import (
     notify_booking_reassigned,
     notify_manual_booking_created,
 )
-from notifiers.outbox_store import (
+from notifiers.outbox_staleness import (
     BookingStalenessSnapshot,
-    OutboxDeliveryOutcome,
-    claim_outbox_with_lease,
     extract_int_list,
     extract_str_list,
-    fetch_due_outbox_entries,
     is_booking_event_stale,
     is_outbox_event_stale,
-    mark_outbox_terminal,
     parse_outbox_payload,
+)
+from notifiers.outbox_store import (
+    OutboxDeliveryOutcome,
+    claim_outbox_with_lease,
+    fetch_due_outbox_entries,
+    mark_outbox_terminal,
     sync_outbox_delivery_outcome,
 )
 
