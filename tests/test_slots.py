@@ -558,3 +558,17 @@ async def test_slots_enforce_min_lead_time_across_midnight(db_session, monkeypat
         )
     ).booking
     assert ok_booking.id is not None
+
+
+def test_classify_slot_conflict_precedence():
+    from types import SimpleNamespace
+
+    from core.slot_service import _classify_slot_conflict
+
+    booking = SimpleNamespace(start_time=time(12, 0), end_time=time(13, 0))
+    blk = SimpleNamespace(start_time=time(12, 0), end_time=time(14, 0))
+
+    assert _classify_slot_conflict(time(12, 0), time(13, 0), [booking], [blk], None) == "booked"
+    assert _classify_slot_conflict(time(13, 0), time(14, 0), [booking], [blk], None) == "break"
+    assert _classify_slot_conflict(time(15, 0), time(16, 0), [], [], {time(15, 0)}) == "booked"
+    assert _classify_slot_conflict(time(16, 0), time(17, 0), [booking], [blk], {time(15, 0)}) is None

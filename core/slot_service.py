@@ -71,6 +71,34 @@ def _resolve_slot_query_context(
     return current_dt
 
 
+def _compute_earliest_slot_utc(current_dt: datetime, *, ignore_lead_time: bool) -> datetime:
+    min_lead_minutes = 0 if ignore_lead_time else int(settings.booking.get("min_lead_minutes", 30))
+    tz = get_salon_timezone(str(settings.salon.get("timezone") or "Europe/Moscow"))
+    current_utc = (
+        current_dt.astimezone(timezone.utc)
+        if current_dt.tzinfo is not None
+        else current_dt.replace(tzinfo=tz).astimezone(timezone.utc)
+    )
+    return current_utc + timedelta(minutes=min_lead_minutes)
+
+
+def _classify_slot_conflict(
+    slot_start: time,
+    slot_end: time,
+    existing_bookings: Sequence[Booking],
+    blocked_intervals: Sequence[BlockedInterval],
+    blocked_start_times: Optional[set[time]],
+) -> Optional[str]:
+    """Return 'booked', 'break', or None for a candidate slot interval."""
+    if any(slot_start < b.end_time and slot_end > b.start_time for b in existing_bookings):
+        return "booked"
+    if any(slot_start < blk.end_time and slot_end > blk.start_time for blk in blocked_intervals):
+        return "break"
+    if blocked_start_times and slot_start in blocked_start_times:
+        return "booked"
+    return None
+
+
 def _calculate_master_slots(
     master: Master,
     service: Service,
@@ -91,75 +119,38 @@ def _calculate_master_slots(
     step_minutes = int(settings.booking.get("slot_step_minutes", 30))
     if step_minutes <= 0:
         raise ValueError("Шаг слота (slot_step_minutes) должен быть больше 0")
+
     duration_minutes = service.duration_minutes
-
-    work_start = time(start_hour, 0)
-    work_end = time(end_hour, 0)
-
-    min_lead_minutes = 0 if ignore_lead_time else int(settings.booking.get("min_lead_minutes", 30))
-    tz = get_salon_timezone(str(settings.salon.get("timezone") or "Europe/Moscow"))
-    current_utc = (
-        current_dt.astimezone(timezone.utc)
-        if current_dt.tzinfo is not None
-        else current_dt.replace(tzinfo=tz).astimezone(timezone.utc)
-    )
-    earliest_utc = current_utc + timedelta(minutes=min_lead_minutes)
-
+    earliest_utc = _compute_earliest_slot_utc(current_dt, ignore_lead_time=ignore_lead_time)
     slots: List[Dict[str, Any]] = []
-    cursor_dt = datetime.combine(target_date, work_start)
-    work_end_dt = datetime.combine(target_date, work_end)
+    cursor_dt = datetime.combine(target_date, time(start_hour, 0))
+    work_end_dt = datetime.combine(target_date, time(end_hour, 0))
+    step_delta = timedelta(minutes=step_minutes)
+    duration_delta = timedelta(minutes=duration_minutes)
 
-    while cursor_dt + timedelta(minutes=duration_minutes) <= work_end_dt:
+    while cursor_dt + duration_delta <= work_end_dt:
         slot_start_time = cursor_dt.time()
+        cursor_dt += step_delta
+
         slot_end_time = booking_interval_end(target_date, slot_start_time, duration_minutes)
-        if slot_end_time is None:
-            cursor_dt += timedelta(minutes=step_minutes)
+        if slot_end_time is None or salon_local_to_utc(target_date, slot_start_time) < earliest_utc:
             continue
 
-        # Check if in past or inside lead-time window using true UTC instant
-        slot_start_utc = salon_local_to_utc(target_date, slot_start_time)
-        if slot_start_utc < earliest_utc:
-            cursor_dt += timedelta(minutes=step_minutes)
+        conflict_reason = _classify_slot_conflict(
+            slot_start_time, slot_end_time, existing_bookings, blocked_intervals, blocked_start_times
+        )
+        if conflict_reason is not None and not include_unavailable:
             continue
 
-        # Check overlapping bookings: [slot_start, slot_end) vs [b_start, b_end)
-        has_booking_conflict = False
-        for b in existing_bookings:
-            if slot_start_time < b.end_time and slot_end_time > b.start_time:
-                has_booking_conflict = True
-                break
-
-        # Check overlapping blocked intervals
-        has_block_conflict = False
-        if not has_booking_conflict:
-            for blk in blocked_intervals:
-                if slot_start_time < blk.end_time and slot_end_time > blk.start_time:
-                    has_block_conflict = True
-                    break
-
-        has_declined_conflict = bool(blocked_start_times and slot_start_time in blocked_start_times)
-
-        if has_booking_conflict or has_block_conflict or has_declined_conflict:
-            if include_unavailable:
-                slots.append({
-                    "start_time": slot_start_time.strftime("%H:%M"),
-                    "end_time": slot_end_time.strftime("%H:%M"),
-                    "duration_minutes": duration_minutes,
-                    "available": False,
-                    "reason": "break" if has_block_conflict else "booked",
-                })
-            cursor_dt += timedelta(minutes=step_minutes)
-            continue
-
-        slots.append({
-            "start_time": slot_start_time.strftime("%H:%M"),
-            "end_time": slot_end_time.strftime("%H:%M"),
-            "duration_minutes": duration_minutes,
-            "available": True,
-            "reason": None,
-        })
-
-        cursor_dt += timedelta(minutes=step_minutes)
+        slots.append(
+            {
+                "start_time": slot_start_time.strftime("%H:%M"),
+                "end_time": slot_end_time.strftime("%H:%M"),
+                "duration_minutes": duration_minutes,
+                "available": conflict_reason is None,
+                "reason": conflict_reason,
+            }
+        )
 
     return slots
 
