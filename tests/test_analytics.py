@@ -98,8 +98,10 @@ def test_calculate_schedule_stats_with_bookings():
 
 def test_admin_manual_booking_router_included():
     from handlers.admin_blocks import admin_blocks_router
+    from handlers.admin_bookings import admin_bookings_router
     from handlers.admin_services import admin_services_router
 
+    assert admin_bookings_router in admin_router.sub_routers
     assert admin_manual_booking_router in admin_router.sub_routers
     assert admin_blocks_router in admin_router.sub_routers
     assert admin_services_router in admin_router.sub_routers
