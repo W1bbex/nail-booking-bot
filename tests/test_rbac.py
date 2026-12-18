@@ -181,6 +181,10 @@ def test_deterministic_virtual_telegram_id_stability():
 
 def test_production_auth_valid_and_tampered():
     """Verify production HMAC validation works with valid data and rejects forged/expired sessions."""
+    from core.security import MAX_AUTH_AGE_SECONDS
+
+    assert MAX_AUTH_AGE_SECONDS == 10800
+
     token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
     user_payload = {"id": 987654321, "first_name": "Anna", "username": "anna_nail"}
 
@@ -189,11 +193,16 @@ def test_production_auth_valid_and_tampered():
     assert parsed["user"]["id"] == 987654321
     assert parsed["user"]["first_name"] == "Anna"
 
+    valid_near_limit = generate_valid_init_data(
+        token, user_payload, auth_date=int(time.time()) - (MAX_AUTH_AGE_SECONDS - 60)
+    )
+    assert validate_telegram_init_data(valid_near_limit, token)["user"]["id"] == 987654321
+
     tampered_data = valid_data.replace("987654321", "111111111")
     with pytest.raises(ValueError, match="не прошла проверку подлинности"):
         validate_telegram_init_data(tampered_data, token)
 
-    expired_date = int(time.time()) - 100000
+    expired_date = int(time.time()) - (MAX_AUTH_AGE_SECONDS + 60)
     expired_data = generate_valid_init_data(token, user_payload, auth_date=expired_date)
     with pytest.raises(ValueError, match="Срок действия сессии Telegram истёк"):
         validate_telegram_init_data(expired_data, token)

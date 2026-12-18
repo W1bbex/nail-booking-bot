@@ -20,7 +20,7 @@ from core.sqlite_errors import matches_sqlite_constraint
 
 logger = setup_logger("security")
 
-MAX_AUTH_AGE_SECONDS = 86400  # 24 hours
+MAX_AUTH_AGE_SECONDS = 10800  # 3 hours
 
 
 TRUSTED_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
