@@ -241,6 +241,12 @@ def _wait_preview_health(process: subprocess.Popen, address: str) -> None:
     print("\n  Не удалось открыть пример. Проверьте сообщение об ошибке выше.")
 
 
+def _subprocess_creationflags() -> int:
+    if sys.platform == "win32":
+        return subprocess.CREATE_NEW_PROCESS_GROUP
+    return 0
+
+
 def preview() -> None:
     from wizard_ui import panel
     config_path = _resolve_launcher_config_path(ROOT)
@@ -267,7 +273,7 @@ def preview() -> None:
     env.pop("NAIL_CONFIG_PATH", None)
     print("\n  Открываем пример. Подождите несколько секунд.\n"
           "  Чтобы закончить просмотр, вернитесь сюда и нажмите Enter.\n")
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+    creationflags = _subprocess_creationflags()
     process = subprocess.Popen(
         [sys.executable, "-u", str(ROOT / "bot.py")], cwd=ROOT, env=env,
         creationflags=creationflags,
@@ -311,7 +317,7 @@ def _run_configured_bot() -> None:
         return
 
     print("  Бот запускается. Ctrl+C — остановить и вернуться.")
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+    creationflags = _subprocess_creationflags()
     run_env = copy_process_env()
     run_env["NAIL_LOCAL_PREVIEW"] = "0"
     run_env.pop("NAIL_BASE_DIR", None)
