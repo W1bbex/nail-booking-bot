@@ -4,7 +4,6 @@ import json
 import sqlite3
 import time
 from datetime import date, timedelta
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlencode
 
@@ -14,12 +13,12 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.auth import get_current_user
 from core.booking_service import cancel_booking, create_booking
 from core.config import settings
 from core.models import Master, User
 from core.security import (
     deterministic_virtual_telegram_id,
-    get_current_user,
     validate_telegram_init_data,
 )
 
@@ -132,8 +131,8 @@ async def test_client_cannot_cancel_foreign_booking(db_session: AsyncSession):
 
 @pytest.mark.asyncio
 async def test_master_role_not_overwritten_by_get_current_user(db_session: AsyncSession):
+    from api.auth import get_current_user
     from core.models import User
-    from core.security import get_current_user
 
     master_tg_id = 777000333
     master_user = User(
@@ -282,14 +281,14 @@ async def test_auto_register_preserves_unrelated_integrity_error(db_session, mon
 
 
 def test_proxy_ip_spoofing_rejected_as_external():
-    from core.security import _is_proxied_external
+    from core.security import is_proxied_external
 
-    assert _is_proxied_external(x_forwarded_for="127.0.0.1, 198.51.100.2") is True
-    assert _is_proxied_external(x_forwarded_for="198.51.100.2, 127.0.0.1") is True
-    assert _is_proxied_external(x_real_ip="198.51.100.2") is True
+    assert is_proxied_external(x_forwarded_for="127.0.0.1, 198.51.100.2") is True
+    assert is_proxied_external(x_forwarded_for="198.51.100.2, 127.0.0.1") is True
+    assert is_proxied_external(x_real_ip="198.51.100.2") is True
 
-    assert _is_proxied_external(x_forwarded_for="127.0.0.1", x_real_ip="127.0.0.1") is False
-    assert _is_proxied_external(x_forwarded_for="localhost", x_real_ip="::1") is False
+    assert is_proxied_external(x_forwarded_for="127.0.0.1", x_real_ip="127.0.0.1") is False
+    assert is_proxied_external(x_forwarded_for="localhost", x_real_ip="::1") is False
 
 
 @pytest.mark.asyncio
@@ -332,21 +331,13 @@ async def test_api_me_exposes_master_details_for_owner_master(client, db_session
 
 @pytest.mark.asyncio
 async def test_external_host_header_blocks_dev_mode_without_forwarded_headers(client: AsyncClient, monkeypatch):
-    from core.security import _is_proxied_external
+    from core.security import is_proxied_external
 
     for external_host in ("salon.example.com", "salon.example.com:443"):
-        req = SimpleNamespace(
-            client=SimpleNamespace(host="127.0.0.1"),
-            headers={"host": external_host},
-        )
-        assert _is_proxied_external(request=req) is True
+        assert is_proxied_external(client_host="127.0.0.1", host_header=external_host) is True
 
     for local_host in ("127.0.0.1:8080", "[::1]:8080", "localhost:8080"):
-        req = SimpleNamespace(
-            client=SimpleNamespace(host="127.0.0.1"),
-            headers={"host": local_host},
-        )
-        assert _is_proxied_external(request=req) is False
+        assert is_proxied_external(client_host="127.0.0.1", host_header=local_host) is False
 
     monkeypatch.setattr(settings, "dev_mode", True)
     monkeypatch.setattr(settings, "bot_token", "987654321:ValidLookingBotTokenSecret")

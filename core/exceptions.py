@@ -1,5 +1,7 @@
 """Domain exception hierarchy replacing fragile text-based HTTP error mapping."""
 
+from __future__ import annotations
+
 
 class DomainError(ValueError):
     """Base domain validation or business-rule error (maps to HTTP 400)."""
@@ -15,3 +17,11 @@ class DomainPermissionError(PermissionError):
 
 class BookingConflictError(DomainError):
     """Raised on slot overlap, master collision, or duplicate active client booking."""
+
+
+class AuthenticationError(Exception):
+    """Raised when request identity cannot be authenticated (maps to HTTP 401)."""
+
+
+class AuthServiceUnavailableError(Exception):
+    """Raised when authentication cannot run because the bot is not configured (maps to HTTP 503)."""

@@ -5,11 +5,11 @@ import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 
+from api.auth import require_admin
 from core import booking_service
 from core import config as core_config
 from core.config import settings
 from core.models import Master, User
-from core.security import require_admin
 
 MASTER_ID = 777001
 ADMIN_ID = 999000199

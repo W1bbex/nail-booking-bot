@@ -1,19 +1,21 @@
+"""Pure Telegram initData verification, identity resolution, user sync, and phone utilities."""
+
+from __future__ import annotations
+
 import hashlib
 import hmac
 import json
 import sqlite3
 import time
-from typing import Any, Dict, Optional, cast
+from typing import Any
 from urllib.parse import parse_qsl
 
-from fastapi import Depends, Header, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import is_configured_bot_token, settings
-from core.database import get_db
-from core.db_transactions import close_readonly_sqlite_transaction
+from core.exceptions import AuthenticationError, AuthServiceUnavailableError
 from core.logger import setup_logger
 from core.models import Master, User
 from core.sqlite_errors import matches_sqlite_constraint
@@ -21,8 +23,6 @@ from core.sqlite_errors import matches_sqlite_constraint
 logger = setup_logger("security")
 
 MAX_AUTH_AGE_SECONDS = 10800  # 3 hours
-
-
 TRUSTED_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
 
 
@@ -41,46 +41,41 @@ def _extract_host_name(raw_host: str) -> str:
     return cleaned
 
 
-def _is_proxied_external(
-    request: Optional[Request] = None,
-    x_forwarded_for: Optional[str] = None,
-    x_real_ip: Optional[str] = None,
+def is_proxied_external(
+    *,
+    client_host: str | None = None,
+    host_header: str | None = None,
+    x_forwarded_for: str | None = None,
+    x_real_ip: str | None = None,
 ) -> bool:
-    """Detects whether the incoming request originated from an external network."""
-    # 1. Direct socket peer and Host header checks
-    if request is not None:
-        if request.client and request.client.host:
-            if request.client.host.strip().lower() not in TRUSTED_LOCAL_HOSTS:
-                return True
-        raw_host = request.headers.get("host") if hasattr(request, "headers") else None
-        if isinstance(raw_host, str) and raw_host.strip():
-            if _extract_host_name(raw_host) not in TRUSTED_LOCAL_HOSTS:
-                return True
-
-    # 2. X-Real-IP check
-    if isinstance(x_real_ip, str) and x_real_ip.strip():
-        if x_real_ip.strip().lower() not in TRUSTED_LOCAL_HOSTS:
-            return True
-
-    # 3. X-Forwarded-For chain inspection (any external hop indicates external traversal)
+    """Return True when request metadata indicates an external or reverse-proxied origin."""
     if isinstance(x_forwarded_for, str) and x_forwarded_for.strip():
-        for raw in x_forwarded_for.split(","):
-            cleaned = raw.strip().lower()
-            if cleaned and cleaned not in TRUSTED_LOCAL_HOSTS:
-                return True
-
+        parts = [p.strip() for p in x_forwarded_for.split(",") if p.strip()]
+        if any(_extract_host_name(ip) not in TRUSTED_LOCAL_HOSTS for ip in parts):
+            return True
+    if isinstance(x_real_ip, str) and x_real_ip.strip():
+        if _extract_host_name(x_real_ip) not in TRUSTED_LOCAL_HOSTS:
+            return True
+    if isinstance(client_host, str) and client_host.strip():
+        if _extract_host_name(client_host) not in TRUSTED_LOCAL_HOSTS:
+            return True
+    if isinstance(host_header, str) and host_header.strip():
+        if _extract_host_name(host_header) not in TRUSTED_LOCAL_HOSTS:
+            return True
     return False
 
 
-
-def validate_telegram_init_data(init_data: str, bot_token: str) -> Dict[str, Any]:
+def validate_telegram_init_data(init_data: str, bot_token: str) -> dict[str, Any]:
+    """Validate Telegram WebApp initData HMAC-SHA256 signature and auth_date freshness."""
     if not init_data:
-        raise ValueError("Отсутствуют данные авторизации Telegram (initData)")
+        raise ValueError("Пустой initData")
+    if not bot_token:
+        raise ValueError("Отсутствует токен бота для валидации")
 
-    pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+    pairs: dict[str, Any] = dict(parse_qsl(init_data, keep_blank_values=True))
     received_hash = pairs.pop("hash", None)
     if not received_hash:
-        raise ValueError("Отсутствует контрольный хеш hash в initData")
+        raise ValueError("Отсутствует параметр hash в initData")
 
     check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
     secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
@@ -100,22 +95,29 @@ def validate_telegram_init_data(init_data: str, bot_token: str) -> Dict[str, Any
     if "user" in pairs:
         try:
             pairs["user"] = json.loads(pairs["user"])
-        except Exception:
-            pass
+        except json.JSONDecodeError as exc:
+            raise ValueError("Некорректный JSON поля user в Telegram initData") from exc
 
     return pairs
 
 
-def _resolve_request_identity(
+def resolve_request_identity(
     *,
-    request: Optional[Request],
-    x_telegram_init_data: Optional[str],
-    x_dev_user_id: Optional[str],
-    x_forwarded_for: Optional[str],
-    x_real_ip: Optional[str],
+    client_host: str | None = None,
+    host_header: str | None = None,
+    x_telegram_init_data: str | None = None,
+    x_dev_user_id: str | None = None,
+    x_forwarded_for: str | None = None,
+    x_real_ip: str | None = None,
 ) -> tuple[int, str]:
+    """Resolve authenticated (telegram_id, full_name) from headers or local dev mode."""
     init_data_str = x_telegram_init_data if isinstance(x_telegram_init_data, str) else None
-    is_external = _is_proxied_external(request, x_forwarded_for, x_real_ip)
+    is_external = is_proxied_external(
+        client_host=client_host,
+        host_header=host_header,
+        x_forwarded_for=x_forwarded_for,
+        x_real_ip=x_real_ip,
+    )
 
     if settings.dev_mode and not is_external and (not init_data_str or init_data_str.startswith("dev")):
         if x_dev_user_id and x_dev_user_id.isascii() and x_dev_user_id.isdigit():
@@ -125,36 +127,32 @@ def _resolve_request_identity(
         return telegram_id, "Тестовый администратор (Dev)"
 
     if not is_configured_bot_token(settings.bot_token):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Бот ещё не подключён к Telegram",
-        )
+        raise AuthServiceUnavailableError("Бот ещё не подключён к Telegram")
     if not init_data_str:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Доступ разрешён только из Telegram Mini App (отсутствует X-Telegram-Init-Data)",
+        raise AuthenticationError(
+            "Доступ разрешён только из Telegram Mini App (отсутствует X-Telegram-Init-Data)"
         )
 
     try:
         parsed = validate_telegram_init_data(init_data_str, settings.bot_token)
-        tg_user = parsed.get("user") or {}
+        tg_user = parsed.get("user")
+        if not isinstance(tg_user, dict):
+            raise ValueError("Некорректные данные пользователя в initData")
         telegram_id = int(tg_user.get("id", 0))
         first = tg_user.get("first_name") or ""
         last = tg_user.get("last_name") or ""
         full_name = f"{first} {last}".strip() or "Telegram пользователь"
-    except Exception as e:
-        logger.warning(f"Auth failed: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Ошибка проверки Telegram авторизации: {e}",
-        )
+    except Exception as exc:
+        logger.warning(f"Auth failed: {exc}")
+        raise AuthenticationError(f"Ошибка проверки Telegram авторизации: {exc}") from exc
 
     if not telegram_id:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Не удалось определить Telegram ID")
+        raise AuthenticationError("Не удалось определить Telegram ID")
     return telegram_id, full_name
 
 
-async def _get_or_create_user(db: AsyncSession, telegram_id: int, full_name: str) -> User:
+async def get_or_create_user(db: AsyncSession, telegram_id: int, full_name: str) -> User:
+    """Return existing user by Telegram ID or create a new record safely under concurrency."""
     user = (await db.execute(select(User).where(User.telegram_id == telegram_id))).scalar_one_or_none()
     if user is not None:
         return user
@@ -181,7 +179,8 @@ async def _get_or_create_user(db: AsyncSession, telegram_id: int, full_name: str
     return user
 
 
-async def _sync_user_admin_role(db: AsyncSession, user: User, telegram_id: int) -> None:
+async def sync_user_admin_role(db: AsyncSession, user: User, telegram_id: int) -> None:
+    """Synchronize stored user.role with configured admin_telegram_ids and active master binding."""
     if settings.is_admin(telegram_id):
         if user.role != "admin":
             user.role = "admin"
@@ -199,42 +198,6 @@ async def _sync_user_admin_role(db: AsyncSession, user: User, telegram_id: int) 
         user.role = "master" if bound_master else "client"
         await db.commit()
 
-
-async def get_current_user(
-    request: Request = cast(Request, None),
-    x_telegram_init_data: Optional[str] = Header(None, alias="X-Telegram-Init-Data"),
-    x_dev_user_id: Optional[str] = Header(None, alias="X-Dev-User-Id"),
-    x_forwarded_for: Optional[str] = Header(None, alias="X-Forwarded-For"),
-    x_real_ip: Optional[str] = Header(None, alias="X-Real-IP"),
-    db: AsyncSession = Depends(get_db),
-) -> User:
-    telegram_id, full_name = _resolve_request_identity(
-        request=request,
-        x_telegram_init_data=x_telegram_init_data,
-        x_dev_user_id=x_dev_user_id,
-        x_forwarded_for=x_forwarded_for,
-        x_real_ip=x_real_ip,
-    )
-    user = await _get_or_create_user(db, telegram_id, full_name)
-    await _sync_user_admin_role(db, user, telegram_id)
-
-    is_active = bool(user.is_active)
-    await close_readonly_sqlite_transaction(db, preserve_objects=(user,))
-
-    if not is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Ваш профиль деактивирован")
-
-    return user
-
-
-async def require_admin(user: User = Depends(get_current_user)) -> User:
-    """Only configured administrator identities can use the administrator API."""
-    if not settings.is_admin(user.telegram_id):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Недостаточно прав: раздел доступен только администраторам",
-        )
-    return user
 
 def canonical_phone_digits(phone: str) -> str:
     """Extracts digits and normalizes Russian national 11-digit '8...' numbers to '7...'."""

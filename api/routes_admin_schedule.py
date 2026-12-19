@@ -1,10 +1,13 @@
+from __future__ import annotations
+
 from datetime import datetime
-from typing import Optional
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.admin_common import handle_admin_service_error
+from api.auth import require_admin
 from api.schemas import (
     AdminBlockResponse,
     AdminScheduleResponse,
@@ -23,7 +26,6 @@ from core.schedule_service import (
     get_day_schedule,
     unblock_time_interval,
 )
-from core.security import require_admin
 from core.validation import parse_strict_date, parse_strict_time
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -31,15 +33,15 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 @router.get("/schedule", response_model=AdminScheduleResponse)
 async def get_admin_schedule(
-    date_str: Optional[str] = Query(None, alias="date"),
-    admin_user: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
+    admin_user: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    date_str: Annotated[str | None, Query(alias="date")] = None,
 ) -> dict:
     if date_str:
         try:
             target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Неверный формат даты")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="Неверный формат даты") from e
     else:
         target_date = get_salon_now().date()
 
@@ -84,10 +86,10 @@ async def get_admin_schedule(
 @router.delete("/block/{interval_id}", response_model=AdminUnblockResponse)
 async def api_admin_unblock(
     interval_id: int,
-    expected_date: Optional[str] = Query(default=None),
-    expected_token: Optional[str] = Query(default=None),
-    admin_user: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
+    admin_user: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    expected_date: Annotated[str | None, Query()] = None,
+    expected_token: Annotated[str | None, Query()] = None,
 ) -> dict:
     parsed_expected_date = None
     if expected_date is not None and expected_date.strip():
@@ -97,7 +99,7 @@ async def api_admin_unblock(
             raise HTTPException(
                 status_code=400,
                 detail=f"Некорректный формат expected_date: {parse_err}",
-            )
+            ) from parse_err
     cleaned_token = expected_token.strip() if expected_token is not None and expected_token.strip() else None
     try:
         interval = await unblock_time_interval(
@@ -109,14 +111,14 @@ async def api_admin_unblock(
         )
         return {"success": True, "id": interval.id, "message": "Интервал успешно разблокирован"}
     except (DomainError, PermissionError, LookupError, ValueError) as e:
-        raise handle_admin_service_error(e)
+        raise handle_admin_service_error(e) from e
 
 
 @router.post("/block", response_model=AdminBlockResponse)
 async def api_admin_block(
     payload: BlockIntervalRequest,
-    admin_user: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
+    admin_user: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_db)],
 ) -> dict:
     try:
         b_date = parse_strict_date(payload.date)
@@ -126,7 +128,7 @@ async def api_admin_block(
         raise HTTPException(
             status_code=400,
             detail=f"Некорректный формат даты или времени: {parse_err}",
-        )
+        ) from parse_err
 
     try:
         if payload.master_id == 0:
@@ -169,4 +171,4 @@ async def api_admin_block(
             "reason": interval.reason,
         }
     except (DomainError, PermissionError, LookupError, ValueError) as e:
-        raise handle_admin_service_error(e)
+        raise handle_admin_service_error(e) from e

@@ -1,10 +1,14 @@
-from typing import Awaitable, Callable, List, Optional
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from typing import Annotated
 
 from aiogram import Bot
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.admin_common import handle_admin_service_error
+from api.auth import require_admin
 from api.dependencies import get_bot
 from api.schemas import (
     AdminBookingListItem,
@@ -26,7 +30,7 @@ from core.database import get_db
 from core.exceptions import BookingConflictError, DomainError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import User
-from core.security import normalize_phone, require_admin
+from core.security import normalize_phone
 from notifiers.booking_notifier import (
     notify_booking_cancelled,
     notify_booking_completed,
@@ -63,13 +67,13 @@ async def _run_post_commit_notification(
                 )
 
 
-@router.get("/bookings", response_model=List[AdminBookingListItem])
+@router.get("/bookings", response_model=list[AdminBookingListItem])
 async def list_admin_bookings(
-    status_filter: Optional[str] = Query(None, alias="status"),
-    limit: int = Query(100, ge=1, le=500),
-    offset: int = Query(0, ge=0),
-    admin_user: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
+    admin_user: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[dict]:
     bookings = await list_bookings(db, status_filter=status_filter, limit=limit, offset=offset)
     return [
@@ -96,14 +100,14 @@ async def list_admin_bookings(
 @router.post("/bookings/{booking_id}/confirm", response_model=BookingStatusActionResponse)
 async def api_admin_confirm(
     booking_id: int,
-    admin_user: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
-    bot: Optional[Bot] = Depends(get_bot),
+    admin_user: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    bot: Annotated[Bot | None, Depends(get_bot)],
 ) -> dict:
     try:
         result = await confirm_booking(db, booking_id, admin_user.telegram_id, sync_cards=True)
     except (DomainError, PermissionError, LookupError, ValueError) as e:
-        raise handle_admin_service_error(e)
+        raise handle_admin_service_error(e) from e
 
     booking = result.booking
     response = {"success": True, "booking_id": booking.id, "status": booking.status}
@@ -126,9 +130,9 @@ async def api_admin_confirm(
 @router.post("/bookings/{booking_id}/cancel", response_model=BookingStatusActionResponse)
 async def api_admin_cancel(
     booking_id: int,
-    admin_user: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
-    bot: Optional[Bot] = Depends(get_bot),
+    admin_user: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    bot: Annotated[Bot | None, Depends(get_bot)],
 ) -> dict:
     try:
         result = await cancel_booking(
@@ -144,7 +148,7 @@ async def api_admin_cancel(
             },
         )
     except (DomainError, PermissionError, LookupError, ValueError) as e:
-        raise handle_admin_service_error(e)
+        raise handle_admin_service_error(e) from e
 
     booking = result.booking
     response = {"success": True, "booking_id": booking.id, "status": booking.status}
@@ -170,14 +174,14 @@ async def api_admin_cancel(
 @router.post("/bookings/{booking_id}/complete", response_model=BookingStatusActionResponse)
 async def api_admin_complete(
     booking_id: int,
-    admin_user: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
-    bot: Optional[Bot] = Depends(get_bot),
+    admin_user: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    bot: Annotated[Bot | None, Depends(get_bot)],
 ) -> dict:
     try:
         result = await complete_booking(db, booking_id, admin_user.telegram_id)
     except (DomainError, PermissionError, LookupError, ValueError) as e:
-        raise handle_admin_service_error(e)
+        raise handle_admin_service_error(e) from e
 
     booking = result.booking
     response = {"success": True, "booking_id": booking.id, "status": booking.status}
@@ -200,9 +204,9 @@ async def api_admin_complete(
 @router.post("/manual-booking", response_model=BookingActionMessageResponse)
 async def api_admin_manual_booking(
     payload: AdminManualBookingRequest,
-    admin_user: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
-    bot: Optional[Bot] = Depends(get_bot),
+    admin_user: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    bot: Annotated[Bot | None, Depends(get_bot)],
 ) -> dict:
     clean_phone = payload.client_phone
     norm_phone = normalize_phone(clean_phone)
@@ -244,14 +248,14 @@ async def api_admin_manual_booking(
             "message": "Клиент успешно записан",
         }
     except EntityNotFoundError as nf_err:
-        raise HTTPException(status_code=404, detail=str(nf_err))
+        raise HTTPException(status_code=404, detail=str(nf_err)) from nf_err
     except BookingConflictError as conflict_err:
-        raise HTTPException(status_code=409, detail=str(conflict_err))
+        raise HTTPException(status_code=409, detail=str(conflict_err)) from conflict_err
     except ValueError as val_err:
-        raise HTTPException(status_code=400, detail=str(val_err))
-    except Exception:
+        raise HTTPException(status_code=400, detail=str(val_err)) from val_err
+    except Exception as exc:
         logger.exception("Manual booking creation failed")
-        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера при создании записи.")
+        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера при создании записи.") from exc
 
     if bot:
         async def _deliver_manual() -> None:

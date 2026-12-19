@@ -1,12 +1,15 @@
+from __future__ import annotations
+
 import hashlib
 import json
 from datetime import datetime
-from typing import List, Optional
+from typing import Annotated
 
 from aiogram import Bot
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.auth import get_current_user
 from api.dependencies import get_bot
 from api.schemas import (
     BookingActionMessageResponse,
@@ -40,7 +43,6 @@ from core.database import get_db
 from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import ACTIVE_BOOKING_STATUSES, Booking, User, get_booking_duration_minutes
-from core.security import get_current_user
 from core.slot_service import get_available_slots
 from notifiers.booking_notifier import (
     notify_booking_cancelled,
@@ -65,8 +67,8 @@ async def get_salon_info() -> dict:
 
 @router.get("/me", response_model=CurrentUserResponse)
 async def get_me(
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
 ) -> dict:
     master = await get_master_by_telegram_id(db, current_user.telegram_id)
     return {
@@ -80,8 +82,8 @@ async def get_me(
     }
 
 
-@router.get("/services", response_model=List[ClientServiceItem])
-async def list_services(db: AsyncSession = Depends(get_db)) -> list[dict]:
+@router.get("/services", response_model=list[ClientServiceItem])
+async def list_services(db: Annotated[AsyncSession, Depends(get_db)]) -> list[dict]:
     services = await get_all_services(db, include_inactive=False, order_by_price=True)
     return [
         {
@@ -96,8 +98,8 @@ async def list_services(db: AsyncSession = Depends(get_db)) -> list[dict]:
     ]
 
 
-@router.get("/masters", response_model=List[ClientMasterItem])
-async def list_masters(db: AsyncSession = Depends(get_db)) -> list[dict]:
+@router.get("/masters", response_model=list[ClientMasterItem])
+async def list_masters(db: Annotated[AsyncSession, Depends(get_db)]) -> list[dict]:
     masters = await get_all_masters(db, include_inactive=False)
     return [
         {
@@ -110,24 +112,24 @@ async def list_masters(db: AsyncSession = Depends(get_db)) -> list[dict]:
     ]
 
 
-@router.get("/slots", response_model=List[SlotItemResponse])
+@router.get("/slots", response_model=list[SlotItemResponse])
 async def list_available_slots(
     request: Request,
-    master_id: int = Query(...),
-    service_id: int = Query(...),
-    date_str: str = Query(..., alias="date"),
-    include_unavailable: bool = Query(False),
-    reassign_booking_id: Optional[int] = Query(default=None, gt=0),
-    x_telegram_init_data: Optional[str] = Header(default=None, alias="X-Telegram-Init-Data"),
-    x_dev_user_id: Optional[str] = Header(default=None, alias="X-Dev-User-Id"),
-    db: AsyncSession = Depends(get_db),
+    master_id: Annotated[int, Query()],
+    service_id: Annotated[int, Query()],
+    date_str: Annotated[str, Query(alias="date")],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    include_unavailable: Annotated[bool, Query()] = False,
+    reassign_booking_id: Annotated[int | None, Query(gt=0)] = None,
+    x_telegram_init_data: Annotated[str | None, Header(alias="X-Telegram-Init-Data")] = None,
+    x_dev_user_id: Annotated[str | None, Header(alias="X-Dev-User-Id")] = None,
 ) -> list[dict]:
     try:
         target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Неверный формат даты, ожидается ГГГГ-ММ-ДД")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail="Неверный формат даты, ожидается ГГГГ-ММ-ДД") from e
 
-    exclude_booking_id: Optional[int] = None
+    exclude_booking_id: int | None = None
     exclude_master_ids_for_slot = None
     if reassign_booking_id is not None:
         current_user = await get_current_user(
@@ -171,7 +173,7 @@ async def _rollback_post_commit_work(db: AsyncSession, booking_id: int) -> None:
             logger.exception("Post-commit rollback failed for booking #%s", booking_id)
 
 
-async def _load_post_commit_booking(db: AsyncSession, booking_id: int) -> Optional[Booking]:
+async def _load_post_commit_booking(db: AsyncSession, booking_id: int) -> Booking | None:
     try:
         return await get_booking_with_relations(db, booking_id)
     except Exception:
@@ -180,7 +182,7 @@ async def _load_post_commit_booking(db: AsyncSession, booking_id: int) -> Option
         return None
 
 
-def _booking_master_info(booking: Optional[Booking], booking_id: int) -> Optional[dict[str, object]]:
+def _booking_master_info(booking: Booking | None, booking_id: int) -> dict[str, object] | None:
     if booking is None:
         return None
     try:
@@ -200,9 +202,9 @@ async def _deliver_booking_created_best_effort(
     *,
     booking_id: int,
     client_telegram_id: int,
-    outbox_id: Optional[int],
+    outbox_id: int | None,
     sync_cards: bool = False,
-    exclude_ids: Optional[List[int]] = None,
+    exclude_ids: list[int] | None = None,
     dedup_sent: bool = False,
 ) -> None:
     try:
@@ -224,10 +226,10 @@ async def _deliver_booking_created_best_effort(
 @router.post("/bookings", response_model=BookingCreateResponse)
 async def api_create_booking(
     payload: BookingCreateRequest,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    bot: Optional[Bot] = Depends(get_bot),
-    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key", max_length=128),
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    bot: Annotated[Bot | None, Depends(get_bot)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", max_length=128)] = None,
 ) -> dict:
     clean_idem_key = idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
     idem_hash = None
@@ -289,23 +291,23 @@ async def api_create_booking(
             )
         return response
     except EntityNotFoundError as nf_err:
-        raise HTTPException(status_code=404, detail=str(nf_err))
+        raise HTTPException(status_code=404, detail=str(nf_err)) from nf_err
     except BookingConflictError as conflict_err:
-        raise HTTPException(status_code=409, detail=str(conflict_err))
+        raise HTTPException(status_code=409, detail=str(conflict_err)) from conflict_err
     except ValueError as val_err:
-        raise HTTPException(status_code=400, detail=str(val_err))
-    except Exception:
+        raise HTTPException(status_code=400, detail=str(val_err)) from val_err
+    except Exception as exc:
         logger.exception("Failed to create booking")
-        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера. Пожалуйста, попробуйте позже.")
+        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера. Пожалуйста, попробуйте позже.") from exc
 
 
 @router.post("/bookings/{booking_id}/reassign", response_model=BookingCreateResponse)
 async def api_reassign_booking(
     booking_id: int,
     payload: BookingCreateRequest,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    bot: Optional[Bot] = Depends(get_bot),
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    bot: Annotated[Bot | None, Depends(get_bot)],
 ) -> dict:
     try:
         result = await client_reassign_booking_from_request(
@@ -351,22 +353,22 @@ async def api_reassign_booking(
             )
         return response
     except DomainPermissionError as perm_err:
-        raise HTTPException(status_code=403, detail=str(perm_err))
+        raise HTTPException(status_code=403, detail=str(perm_err)) from perm_err
     except EntityNotFoundError as nf_err:
-        raise HTTPException(status_code=404, detail=str(nf_err))
+        raise HTTPException(status_code=404, detail=str(nf_err)) from nf_err
     except BookingConflictError as conflict_err:
-        raise HTTPException(status_code=409, detail=str(conflict_err))
+        raise HTTPException(status_code=409, detail=str(conflict_err)) from conflict_err
     except ValueError as val_err:
-        raise HTTPException(status_code=400, detail=str(val_err))
-    except Exception:
+        raise HTTPException(status_code=400, detail=str(val_err)) from val_err
+    except Exception as exc:
         logger.exception(f"Failed to reassign booking #{booking_id}")
-        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера. Пожалуйста, попробуйте позже.")
+        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера. Пожалуйста, попробуйте позже.") from exc
 
 
-@router.get("/bookings", response_model=List[ClientBookingItem])
+@router.get("/bookings", response_model=list[ClientBookingItem])
 async def list_my_bookings(
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
 ) -> list[dict]:
     bookings = await list_client_bookings(db, current_user.id)
     now_salon = get_salon_now()
@@ -397,9 +399,9 @@ async def list_my_bookings(
 @router.post("/bookings/{booking_id}/cancel", response_model=BookingActionMessageResponse)
 async def api_cancel_booking(
     booking_id: int,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    bot: Optional[Bot] = Depends(get_bot),
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    bot: Annotated[Bot | None, Depends(get_bot)],
 ) -> dict:
     try:
         actor_role = "admin" if settings.is_admin(current_user.telegram_id) else "client"
@@ -436,8 +438,8 @@ async def api_cancel_booking(
                 await _rollback_post_commit_work(db, booking_id_val)
         return response
     except PermissionError as e:
-        raise HTTPException(status_code=403, detail=str(e))
+        raise HTTPException(status_code=403, detail=str(e)) from e
     except EntityNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail=str(e)) from e
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
