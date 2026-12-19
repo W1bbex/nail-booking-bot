@@ -1,14 +1,15 @@
+from __future__ import annotations
+
 import asyncio
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Optional
 
 from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
-from core.booking_service import list_bookings_for_date
+from core.booking_queries import list_bookings_for_date
 from core.config import get_salon_now, settings
 from core.database import get_session
 from core.exceptions import DomainError
@@ -238,7 +239,7 @@ async def cb_admin_master_bind_decision(call: CallbackQuery) -> None:
             await call.answer("Не удалось подтвердить привязку. Попробуйте позже.", show_alert=True)
 
 
-def _read_backup_size_kb(path: Optional[Path]) -> Optional[float]:
+def _read_backup_size_kb(path: Path | None) -> float | None:
     if path is None or not path.exists():
         return None
     return path.stat().st_size / 1024

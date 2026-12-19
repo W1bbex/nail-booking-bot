@@ -1,12 +1,13 @@
 """Core booking lifecycle operations: queries, creation, cancellation, confirmation, completion."""
-from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Dict, List, Optional
 
-from sqlalchemy import desc, select
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Any
+
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from core.booking_deadlines import (
     calculate_assignment_deadline,
@@ -17,6 +18,8 @@ from core.booking_deadlines import (
 )
 from core.booking_guards import (
     add_outbox_event,
+    build_booking_entity,
+    enqueue_booking_creation_records,
     ensure_client_has_no_overlap,
     ensure_master_interval_free,
     ensure_service_offer_matches,
@@ -33,7 +36,6 @@ from core.booking_guards import (
 from core.config import get_salon_now, settings
 from core.db_transactions import (
     booking_record_write,
-    close_readonly_sqlite_transaction,
     date_lock_key,
     serializable_write,
 )
@@ -42,14 +44,9 @@ from core.logger import setup_logger
 from core.models import (
     ACTIVE_BOOKING_STATUSES,
     Booking,
-    IdempotencyRecord,
-    Master,
     NotificationOutbox,
-    User,
     build_booking_version_token,
-    to_money,
 )
-from core.security import canonical_phone_digits, deterministic_virtual_telegram_id, normalize_phone
 from core.slot_service import resolve_booking_interval_end
 from core.sqlite_errors import sqlite_error_name, translate_booking_integrity_error
 
@@ -74,19 +71,14 @@ __all__ = [
     "create_booking_from_request",
     "get_booking_with_relations",
     "get_client_cancel_block_reason",
-    "list_bookings",
-    "list_bookings_for_date",
-    "list_client_bookings",
-    "list_client_bookings_by_telegram_id",
     "rebase_active_deadlines_for_timezone",
-    "resolve_manual_client_telegram_id",
 ]
 
 
 @dataclass(frozen=True, slots=True)
 class BookingMutationResult:
     booking: Booking
-    outbox_id: Optional[int] = None
+    outbox_id: int | None = None
     changed: bool = True
     idempotent_replay: bool = False
 
@@ -95,8 +87,8 @@ class BookingMutationResult:
 class MasterActionResult:
     ok: bool
     message: str
-    booking: Optional[Booking] = None
-    outbox_id: Optional[int] = None
+    booking: Booking | None = None
+    outbox_id: int | None = None
     changed: bool = False
     stale_card: bool = False
 
@@ -110,123 +102,19 @@ class BookingRequest:
     service_id: int
     booking_date: date
     start_time: time
-    comment: Optional[str] = None
-    expected_price: Optional[float] = None
-    expected_duration_minutes: Optional[int] = None
+    comment: str | None = None
+    expected_price: float | None = None
+    expected_duration_minutes: int | None = None
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class BookingOptions:
     ignore_lead_time: bool = False
-    outbox_event_type: Optional[str] = "booking_created"
-    idempotency_key: Optional[str] = None
-    idempotency_hash: Optional[str] = None
+    outbox_event_type: str | None = "booking_created"
+    idempotency_key: str | None = None
+    idempotency_hash: str | None = None
     auto_confirm: bool = False
-    actor_admin_id: Optional[int] = None
-
-
-async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -> int:
-    """Finds an existing client by normalized phone or allocates a collision-free virtual ID."""
-    clean_phone = (phone or "").strip()
-    norm_phone = normalize_phone(clean_phone)
-    target_digits = canonical_phone_digits(clean_phone)
-
-    phone_candidates = {p for p in (norm_phone, clean_phone) if p}
-    if len(target_digits) == 11 and target_digits.startswith("7"):
-        phone_candidates.add("8" + target_digits[1:])
-        phone_candidates.add(target_digits)
-
-    try:
-        if phone_candidates:
-            matching_clients = (
-                await session.execute(
-                    select(User)
-                    .where(User.telegram_id < 0, User.phone.in_(phone_candidates))
-                    .order_by(User.id.asc())
-                )
-            ).scalars().all()
-            for existing_client in matching_clients:
-                if not target_digits or canonical_phone_digits(existing_client.phone or "") == target_digits:
-                    return existing_client.telegram_id
-
-        if target_digits:
-            users_with_phone = (
-                await session.execute(
-                    select(User)
-                    .where(User.telegram_id < 0, User.phone.is_not(None))
-                    .order_by(User.id.asc())
-                )
-            ).scalars().all()
-            for existing_user in users_with_phone:
-                if canonical_phone_digits(existing_user.phone or "") == target_digits:
-                    return existing_user.telegram_id
-
-        seed_phone = norm_phone or clean_phone
-        for attempt in range(1000):
-            salt = "" if attempt == 0 else str(attempt)
-            candidate_id = deterministic_virtual_telegram_id(seed_phone, salt=salt)
-            holder = (
-                await session.execute(select(User).where(User.telegram_id == candidate_id))
-            ).scalar_one_or_none()
-            if holder is None:
-                return candidate_id
-            if target_digits and canonical_phone_digits(holder.phone or "") == target_digits:
-                return holder.telegram_id
-
-        raise ValueError("Не удалось выделить уникальный виртуальный ID клиента")
-    finally:
-        await close_readonly_sqlite_transaction(session)
-
-
-async def list_bookings(
-    session: AsyncSession,
-    *,
-    status_filter: Optional[str] = None,
-    limit: int = 100,
-    offset: int = 0,
-) -> List[Booking]:
-    stmt = (
-        select(Booking)
-        .options(
-            selectinload(Booking.master),
-            selectinload(Booking.service),
-            selectinload(Booking.client_user),
-        )
-        .order_by(desc(Booking.booking_date), desc(Booking.start_time))
-    )
-    if status_filter:
-        stmt = stmt.where(Booking.status == status_filter)
-    res = await session.execute(stmt.limit(limit).offset(offset))
-    return list(res.scalars().all())
-
-
-async def list_bookings_for_date(session: AsyncSession, target_date: date) -> List[Booking]:
-    res = await session.execute(
-        select(Booking)
-        .options(selectinload(Booking.master), selectinload(Booking.service))
-        .where(Booking.booking_date == target_date)
-        .order_by(Booking.start_time)
-    )
-    return list(res.scalars().all())
-
-
-async def list_client_bookings(session: AsyncSession, client_user_id: int) -> List[Booking]:
-    res = await session.execute(
-        select(Booking)
-        .options(selectinload(Booking.service), selectinload(Booking.master))
-        .where(Booking.client_user_id == client_user_id)
-        .order_by(desc(Booking.booking_date), desc(Booking.start_time))
-    )
-    return list(res.scalars().all())
-
-
-async def list_client_bookings_by_telegram_id(session: AsyncSession, telegram_id: int) -> List[Booking]:
-    user = (
-        await session.execute(select(User).where(User.telegram_id == telegram_id))
-    ).scalar_one_or_none()
-    if user is None:
-        return []
-    return await list_client_bookings(session, user.id)
+    actor_admin_id: int | None = None
 
 
 async def create_booking(
@@ -238,15 +126,15 @@ async def create_booking(
     service_id: int,
     booking_date: date,
     start_time: time,
-    comment: Optional[str] = None,
+    comment: str | None = None,
     ignore_lead_time: bool = False,
-    outbox_event_type: Optional[str] = "booking_created",
-    idempotency_key: Optional[str] = None,
-    idempotency_hash: Optional[str] = None,
+    outbox_event_type: str | None = "booking_created",
+    idempotency_key: str | None = None,
+    idempotency_hash: str | None = None,
     auto_confirm: bool = False,
-    actor_admin_id: Optional[int] = None,
-    expected_price: Optional[float] = None,
-    expected_duration_minutes: Optional[int] = None,
+    actor_admin_id: int | None = None,
+    expected_price: float | None = None,
+    expected_duration_minutes: int | None = None,
 ) -> BookingMutationResult:
     """Compatibility entry point for callers using the original flat argument list."""
     return await create_booking_from_request(
@@ -272,86 +160,6 @@ async def create_booking(
             actor_admin_id=actor_admin_id,
         ),
     )
-
-
-def _build_booking_entity(
-    *,
-    user: User,
-    master: Master,
-    service: Any,
-    request: BookingRequest,
-    end_time: time,
-    is_any_master: bool,
-    auto_confirm: bool,
-    clean_name: str,
-    clean_phone: str,
-    clean_comment: Optional[str],
-    now_salon: datetime,
-    now_utc: datetime,
-) -> Booking:
-    """Build a new Booking ORM instance with assignment deadline and initial status."""
-    deadline, deadline_zone = (
-        calculate_assignment_deadline(request.booking_date, request.start_time, now_salon=now_salon)
-        if (not auto_confirm) and is_any_master
-        else (None, None)
-    )
-    return Booking(
-        client_user_id=user.id,
-        master_id=master.id,
-        service_id=service.id,
-        booking_date=request.booking_date,
-        start_time=request.start_time,
-        end_time=end_time,
-        price=to_money(service.price),
-        status="confirmed" if auto_confirm else "pending",
-        is_any_master=is_any_master,
-        assignment_deadline=deadline,
-        deadline_tz=deadline_zone,
-        client_name=clean_name,
-        client_phone=clean_phone,
-        comment=clean_comment,
-        created_at=now_utc,
-        confirmed_at=now_utc if auto_confirm else None,
-    )
-
-
-def _enqueue_booking_creation_records(
-    session: AsyncSession,
-    booking: Booking,
-    *,
-    request: BookingRequest,
-    options: BookingOptions,
-    master_id: int,
-    now_utc: datetime,
-    existing_idem: Optional[IdempotencyRecord],
-) -> Optional[NotificationOutbox]:
-    """Add outbox notification and idempotency record after flushing the new booking."""
-    outbox_entry: Optional[NotificationOutbox] = None
-    if options.outbox_event_type:
-        outbox_payload: Dict[str, Any] = {"client_telegram_id": request.client_telegram_id}
-        if options.actor_admin_id is not None:
-            outbox_payload["actor_admin_id"] = options.actor_admin_id
-        if options.auto_confirm:
-            outbox_payload["master_id"] = master_id
-            outbox_payload["confirmed_at"] = format_utc_iso(now_utc)
-        outbox_entry = add_outbox_event(session, options.outbox_event_type, booking.id, outbox_payload)
-
-    if options.idempotency_key:
-        if existing_idem is not None:
-            existing_idem.booking_id = booking.id
-            existing_idem.request_hash = options.idempotency_hash or ""
-        else:
-            session.add(
-                IdempotencyRecord(
-                    scope="create_booking",
-                    actor_telegram_id=request.client_telegram_id,
-                    idempotency_key=options.idempotency_key,
-                    request_hash=options.idempotency_hash or "",
-                    booking_id=booking.id,
-                    response_json="{}",
-                )
-            )
-    return outbox_entry
 
 
 async def create_booking_from_request(
@@ -407,12 +215,13 @@ async def create_booking_from_request(
             session, user, client_telegram_id, clean_name, clean_phone
         )
 
-        now_utc = datetime.now(timezone.utc)
-        booking = _build_booking_entity(
+        now_utc = datetime.now(UTC)
+        booking = build_booking_entity(
             user=user,
             master=master,
             service=service,
-            request=request,
+            booking_date=request.booking_date,
+            start_time=request.start_time,
             end_time=end_time,
             is_any_master=is_any_master,
             auto_confirm=options.auto_confirm,
@@ -424,14 +233,18 @@ async def create_booking_from_request(
         )
         master_name = master.full_name
         session.add(booking)
-        outbox_entry: Optional[NotificationOutbox] = None
+        outbox_entry: NotificationOutbox | None = None
         try:
             await session.flush()
-            outbox_entry = _enqueue_booking_creation_records(
+            outbox_entry = enqueue_booking_creation_records(
                 session,
                 booking,
-                request=request,
-                options=options,
+                client_telegram_id=request.client_telegram_id,
+                outbox_event_type=options.outbox_event_type,
+                actor_admin_id=options.actor_admin_id,
+                auto_confirm=options.auto_confirm,
+                idempotency_key=options.idempotency_key,
+                idempotency_hash=options.idempotency_hash,
                 master_id=master.id,
                 now_utc=now_utc,
                 existing_idem=existing_idem,
@@ -464,8 +277,8 @@ async def create_booking_from_request(
 def get_client_cancel_block_reason(
     booking: Booking,
     *,
-    now_salon: Optional[datetime] = None,
-) -> Optional[str]:
+    now_salon: datetime | None = None,
+) -> str | None:
     """Return a Russian reason when a client cannot cancel the booking right now, else None."""
     if booking.status in ("cancelled_by_client", "cancelled_by_admin"):
         return "Запись уже была отменена ранее"
@@ -487,9 +300,9 @@ async def cancel_booking(
     booking_id: int,
     actor_telegram_id: int,
     is_admin_action: bool = False,
-    outbox_payload: Optional[Dict[str, Any]] = None,
+    outbox_payload: dict[str, Any] | None = None,
     enqueue_outbox: bool = True,
-    expected_version: Optional[str] = None,
+    expected_version: str | None = None,
 ) -> BookingMutationResult:
     async with booking_record_write(session, booking_id) as booking:
         if not booking:
@@ -519,7 +332,7 @@ async def cancel_booking(
 
             booking.status = "cancelled_by_client"
 
-        outbox_entry: Optional[NotificationOutbox] = None
+        outbox_entry: NotificationOutbox | None = None
         if enqueue_outbox:
             actor_role = "admin" if is_admin_actor else "client"
             event_payload = (
@@ -572,7 +385,7 @@ async def confirm_booking(
         booking.assignment_deadline = None
         booking.client_reassign_deadline = None
         booking.deadline_tz = None
-        outbox_entry: Optional[NotificationOutbox] = None
+        outbox_entry: NotificationOutbox | None = None
         if enqueue_outbox:
             outbox_entry = add_outbox_event(
                 session,
@@ -614,7 +427,7 @@ async def complete_booking(
             raise ValueError("Нельзя завершить визит раньше времени его начала")
 
         booking.status = "completed"
-        outbox_entry: Optional[NotificationOutbox] = None
+        outbox_entry: NotificationOutbox | None = None
         if enqueue_outbox:
             outbox_entry = add_outbox_event(session, "booking_completed", booking.id, {"sync_cards": True})
         await session.commit()

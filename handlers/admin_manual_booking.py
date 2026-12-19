@@ -3,9 +3,11 @@ Admin manual booking FSM router.
 Handles multi-step wizard for administrators recording manual client bookings
 (master selection, service selection, date picker, slot grid, and client contact input).
 """
+
+from __future__ import annotations
+
 import re
-from datetime import date, time, timedelta
-from typing import Optional
+from datetime import date, time
 
 from aiogram import F, Router
 from aiogram.filters import Command, StateFilter
@@ -14,12 +16,12 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.booking_queries import resolve_manual_client_telegram_id
 from core.booking_service import (
     BookingOptions,
     BookingRequest,
     create_booking_from_request,
     get_booking_with_relations,
-    resolve_manual_client_telegram_id,
 )
 from core.catalog_service import (
     get_all_masters,
@@ -33,11 +35,20 @@ from core.exceptions import BookingConflictError
 from core.logger import setup_logger
 from core.security import normalize_phone
 from core.slot_service import get_available_slots
+from handlers.admin_manual_booking_steps import (
+    build_manual_dates_keyboard,
+    build_manual_masters_keyboard,
+    build_manual_services_keyboard,
+    build_manual_slots_keyboard,
+    extract_manual_booking_state,
+    is_mismatched_prompt_reply,
+    parse_manual_client_contact,
+)
 from handlers.telegram_utils import parse_callback_int, safe_edit_text
 from notifiers.booking_notifier import notify_manual_booking_created
 from ui.dashboards import admin_booking_card
-from ui.formatters import escape, format_date, format_money, format_short_weekday_date
-from ui.keyboards import admin_booking_keyboard, admin_main_keyboard, build_pagination_row
+from ui.formatters import escape, format_date, format_money
+from ui.keyboards import admin_booking_keyboard, admin_main_keyboard
 
 logger = setup_logger("handlers.admin_manual_booking")
 admin_manual_booking_router = Router(name="admin_manual_booking")
@@ -71,20 +82,11 @@ async def handle_manual_book_start(event: Message | CallbackQuery, state: FSMCon
     async with get_session() as session:
         masters = await get_all_masters(session, include_inactive=False)
 
-    rows = [
-        [InlineKeyboardButton(text="✦ Любой свободный мастер", callback_data="admin_mb_m:0", style="primary")]
-    ]
-    for m in masters:
-        rows.append([
-            InlineKeyboardButton(text=f"{m.full_name} ({m.specialization})", callback_data=f"admin_mb_m:{m.id}", style="primary")
-        ])
-    rows.append([InlineKeyboardButton(text="Панель администратора", callback_data="admin:menu", style="primary")])
-
     text = (
         "<b>РУЧНАЯ ЗАПИСЬ КЛИЕНТА (Шаг 1 из 5)</b>\n\n"
         "Выберите мастера для визита:"
     )
-    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    kb = build_manual_masters_keyboard(masters)
     if isinstance(event, CallbackQuery):
         await safe_edit_text(event.message, text, reply_markup=kb)
     else:
@@ -108,22 +110,11 @@ async def cb_manual_book_master(call: CallbackQuery) -> None:
     async with get_session() as session:
         services = await get_all_services(session, include_inactive=False, order_by_price=True)
 
-    rows = []
-    for s in services:
-        rows.append([
-            InlineKeyboardButton(
-                text=f"{s.name} ({format_money(s.price)})",
-                callback_data=f"admin_mb_s:{master_id}:{s.id}",
-                style="primary",
-            )
-        ])
-    rows.append([InlineKeyboardButton(text="Назад", callback_data="admin:manual_book", style="primary")])
-
     text = (
         "<b>РУЧНАЯ ЗАПИСЬ КЛИЕНТА (Шаг 2 из 5)</b>\n\n"
         "Выберите услугу из каталога:"
     )
-    await safe_edit_text(call.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await safe_edit_text(call.message, text, reply_markup=build_manual_services_keyboard(master_id, services))
 
 
 @admin_manual_booking_router.callback_query(F.data.startswith("admin_mb_s:"))
@@ -143,33 +134,13 @@ async def cb_manual_book_service(call: CallbackQuery) -> None:
     await call.answer()
 
     today = get_salon_now().date()
-    horizon_days = max(0, int(settings.booking.get("horizon_days", 14)))
-    dates = [today + timedelta(days=offset) for offset in range(horizon_days + 1)]
-    page_size = 15
-    total_pages = max(1, (len(dates) + page_size - 1) // page_size)
-    cur_page = max(0, min(raw_page, total_pages - 1))
-    page_dates = dates[cur_page * page_size : (cur_page + 1) * page_size]
-
-    rows = [
-        [
-            InlineKeyboardButton(
-                text=format_short_weekday_date(d),
-                callback_data=f"admin_mb_d:{master_id}:{service_id}:{d.isoformat()}",
-                style="primary",
-            )
-            for d in page_dates[i : i + 3]
-        ]
-        for i in range(0, len(page_dates), 3)
-    ]
-    nav_row = build_pagination_row(f"admin_mb_s:{master_id}:{service_id}", cur_page, len(dates), page_size)
-    if nav_row:
-        rows.append(nav_row)
-    rows.append([InlineKeyboardButton(text="Назад", callback_data=f"admin_mb_m:{master_id}", style="primary")])
+    horizon_days = int(settings.booking.get("horizon_days", 14))
+    kb = build_manual_dates_keyboard(master_id, service_id, today, horizon_days, raw_page)
     text = (
         "<b>РУЧНАЯ ЗАПИСЬ КЛИЕНТА (Шаг 3 из 5)</b>\n\n"
         "Выберите дату визита:"
     )
-    await safe_edit_text(call.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await safe_edit_text(call.message, text, reply_markup=kb)
 
 
 @admin_manual_booking_router.callback_query(F.data.startswith("admin_mb_d:"))
@@ -213,28 +184,16 @@ async def cb_manual_book_date(call: CallbackQuery) -> None:
         await safe_edit_text(call.message, text, reply_markup=kb)
         return
 
-    # Build slot buttons grid (3 per row to prevent text clipping on mobile)
-    rows = []
-    chunk = []
-    for s in slots:
-        st = s["start_time"]
-        chunk.append(
-            InlineKeyboardButton(text=st, callback_data=f"admin_mb_t:{master_id}:{service_id}:{target_date.isoformat()}:{st.replace(':', '')}", style="primary")
-        )
-        if len(chunk) == 3:
-            rows.append(chunk)
-            chunk = []
-    if chunk:
-        rows.append(chunk)
-
-    rows.append([InlineKeyboardButton(text="Назад к датам", callback_data=f"admin_mb_s:{master_id}:{service_id}", style="primary")])
-
     text = (
         f"<b>РУЧНАЯ ЗАПИСЬ (Шаг 4 из 5: Выбор времени)</b>\n\n"
         f"Дата: <b>{format_date(target_date)}</b>\n"
         "Выберите удобное время визита:"
     )
-    await safe_edit_text(call.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await safe_edit_text(
+        call.message,
+        text,
+        reply_markup=build_manual_slots_keyboard(master_id, service_id, target_date, slots),
+    )
 
 
 @admin_manual_booking_router.callback_query(F.data.startswith("admin_mb_t:"))
@@ -300,51 +259,6 @@ async def cb_manual_book_time(call: CallbackQuery, state: FSMContext) -> None:
     )
 
 
-def _is_mismatched_prompt_reply(message: Message, prompt_msg_id: object) -> bool:
-    reply_msg = getattr(message, "reply_to_message", None)
-    reply_msg_id = getattr(reply_msg, "message_id", None)
-    return (
-        isinstance(prompt_msg_id, int)
-        and isinstance(reply_msg_id, int)
-        and reply_msg_id != prompt_msg_id
-    )
-
-
-def _parse_manual_client_contact(text: str) -> tuple[str, str]:
-    """Parse manual client name and phone number, tolerating spaces inside phone numbers."""
-    if re.fullmatch(r"[\d\s+\-()]+", text):
-        return "Клиент студии", text
-    match = re.match(r"^(.*?)\s+([+\d][\d\s\-()]{4,})$", text)
-    if match and match.group(1).strip():
-        return match.group(1).strip(), match.group(2).strip()
-    parts = text.split(maxsplit=1)
-    if len(parts) == 2:
-        return parts[0], parts[1]
-    return "Клиент студии", text
-
-
-def _extract_manual_booking_state(
-    data: dict,
-) -> Optional[tuple[int, int, date, time, Optional[float], Optional[int]]]:
-    master_id = data.get("master_id")
-    service_id = data.get("service_id")
-    raw_date = data.get("date")
-    raw_time = data.get("time")
-    if master_id is None or service_id is None or not raw_date or not raw_time:
-        return None
-    b_date = date.fromisoformat(str(raw_date))
-    st_p = [int(x) for x in str(raw_time).split(":")]
-    b_time = time(st_p[0], st_p[1])
-    return (
-        int(master_id),
-        int(service_id),
-        b_date,
-        b_time,
-        data.get("expected_price"),
-        data.get("expected_duration_minutes"),
-    )
-
-
 async def _reply_manual_booking_conflict(
     message: Message,
     session: AsyncSession,
@@ -387,8 +301,8 @@ async def _submit_manual_booking(
     service_id: int,
     b_date: date,
     b_time: time,
-    expected_price: Optional[float],
-    expected_duration_minutes: Optional[int],
+    expected_price: float | None,
+    expected_duration_minutes: int | None,
 ) -> None:
     async with get_session() as session:
         try:
@@ -474,13 +388,13 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
         return
 
     data = await state.get_data()
-    if _is_mismatched_prompt_reply(message, data.get("prompt_message_id")):
+    if is_mismatched_prompt_reply(message, data.get("prompt_message_id")):
         await message.answer(
             "Вы ответили на другой запрос. Отправьте данные в ответ на актуальный шаг ручной записи."
         )
         return
 
-    name, phone = _parse_manual_client_contact(message.text.strip())
+    name, phone = parse_manual_client_contact(message.text.strip())
     clean_phone = re.sub(r"[^\d+]", "", phone)
     if len(clean_phone) < 6:
         cancel_kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -493,7 +407,7 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
         )
         return
 
-    extracted = _extract_manual_booking_state(data)
+    extracted = extract_manual_booking_state(data)
     if extracted is None:
         await state.clear()
         await message.answer(

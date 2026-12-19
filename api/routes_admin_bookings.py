@@ -12,6 +12,7 @@ from api.schemas import (
     BookingActionMessageResponse,
     BookingStatusActionResponse,
 )
+from core.booking_queries import list_bookings, resolve_manual_client_telegram_id
 from core.booking_service import (
     BookingOptions,
     BookingRequest,
@@ -20,8 +21,6 @@ from core.booking_service import (
     confirm_booking,
     create_booking_from_request,
     get_booking_with_relations,
-    list_bookings,
-    resolve_manual_client_telegram_id,
 )
 from core.database import get_db
 from core.exceptions import BookingConflictError, DomainError, EntityNotFoundError

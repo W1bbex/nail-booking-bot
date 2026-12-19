@@ -367,7 +367,7 @@ async def test_any_master_walk_in_respects_ignore_lead_time(db_session: AsyncSes
 async def test_manual_booking_isolates_virtual_profiles_by_formatted_phone(db_session: AsyncSession):
     from sqlalchemy import select
 
-    from core.booking_service import resolve_manual_client_telegram_id
+    from core.booking_queries import resolve_manual_client_telegram_id
     from core.models import User
 
     target_date = get_salon_now().date() + timedelta(days=3)

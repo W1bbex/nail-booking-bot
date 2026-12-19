@@ -1,12 +1,17 @@
 """Shared validation guards, master/slot conflict checks, outbox, and idempotency helpers."""
+
+from __future__ import annotations
+
 import json
+from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from core.booking_deadlines import calculate_assignment_deadline, format_utc_iso
 from core.config import (
     get_salon_now,
     is_valid_salon_local_datetime,
@@ -47,7 +52,7 @@ def add_outbox_event(
     session: AsyncSession,
     event_type: str,
     booking_id: int,
-    payload: Optional[Dict[str, Any]] = None,
+    payload: dict[str, Any] | None = None,
 ) -> NotificationOutbox:
     entry = NotificationOutbox(
         event_type=event_type,
@@ -64,7 +69,7 @@ async def get_booking_with_relations(
     booking_id: int,
     *,
     refresh: bool = False,
-) -> Optional[Booking]:
+) -> Booking | None:
     stmt = (
         select(Booking)
         .options(
@@ -99,8 +104,8 @@ async def load_active_service(session: AsyncSession, service_id: int) -> Service
 def normalize_client_contact(
     client_name: str,
     client_phone: str,
-    comment: Optional[str],
-) -> Tuple[str, str, Optional[str]]:
+    comment: str | None,
+) -> tuple[str, str, str | None]:
     """Normalize client display name, phone number, and optional booking comment."""
     clean_name = client_name.strip() or "Гость"
     raw_phone = client_phone.strip()
@@ -112,9 +117,9 @@ def normalize_client_contact(
 async def find_idempotent_replay(
     session: AsyncSession,
     client_telegram_id: int,
-    idempotency_key: Optional[str],
-    idempotency_hash: Optional[str],
-) -> Tuple[Optional[IdempotencyRecord], Optional[Booking]]:
+    idempotency_key: str | None,
+    idempotency_hash: str | None,
+) -> tuple[IdempotencyRecord | None, Booking | None]:
     if not idempotency_key:
         return None, None
     existing_idem = (
@@ -145,7 +150,7 @@ def validate_booking_time_window(
     end_time: time,
     *,
     ignore_lead_time: bool,
-    now_salon: Optional[datetime] = None,
+    now_salon: datetime | None = None,
 ) -> None:
     start_hour = int(settings.booking.get("work_start_hour", 10))
     end_hour = int(settings.booking.get("work_end_hour", 21))
@@ -199,8 +204,8 @@ async def ensure_client_has_no_overlap(
     start_time: time,
     end_time: time,
     *,
-    exclude_booking_id: Optional[int] = None,
-) -> Optional[User]:
+    exclude_booking_id: int | None = None,
+) -> User | None:
     user = (
         await session.execute(select(User).where(User.telegram_id == client_telegram_id))
     ).scalar_one_or_none()
@@ -228,8 +233,8 @@ async def ensure_client_has_no_overlap(
 
 def ensure_service_offer_matches(
     service: Service,
-    expected_price: Optional[float] = None,
-    expected_duration_minutes: Optional[int] = None,
+    expected_price: float | None = None,
+    expected_duration_minutes: int | None = None,
 ) -> None:
     """Reject stale booking submissions when price or duration changed after client confirmation."""
     if expected_price is not None and to_money(expected_price) != to_money(service.price):
@@ -250,10 +255,10 @@ async def resolve_booking_master(
     start_time: time,
     *,
     ignore_lead_time: bool,
-    exclude_master_ids: Optional[Sequence[int]] = None,
-    exclude_booking_id: Optional[int] = None,
-    now_salon: Optional[datetime] = None,
-) -> Tuple[Master, bool]:
+    exclude_master_ids: Sequence[int] | None = None,
+    exclude_booking_id: int | None = None,
+    now_salon: datetime | None = None,
+) -> tuple[Master, bool]:
     is_any_master = not master_id
     excluded_set = set(exclude_master_ids or ())
     if not master_id:
@@ -297,7 +302,7 @@ async def ensure_master_interval_free(
     start_time: time,
     end_time: time,
     *,
-    exclude_booking_id: Optional[int] = None,
+    exclude_booking_id: int | None = None,
 ) -> None:
     conditions = [
         Booking.master_id == master.id,
@@ -335,7 +340,7 @@ async def ensure_master_interval_free(
 
 async def get_or_update_client_user(
     session: AsyncSession,
-    user: Optional[User],
+    user: User | None,
     client_telegram_id: int,
     clean_name: str,
     clean_phone: str,
@@ -373,7 +378,7 @@ async def find_master_slot_conflict(
     session: AsyncSession,
     master_id: int,
     booking: Booking,
-) -> Tuple[Optional[Booking], Optional[BlockedInterval]]:
+) -> tuple[Booking | None, BlockedInterval | None]:
     """Return any overlapping active booking or blocked interval for the master."""
     conflict = (
         await session.execute(
@@ -401,3 +406,88 @@ async def find_master_slot_conflict(
         )
     ).scalars().first()
     return None, blocked
+
+
+def build_booking_entity(
+    *,
+    user: User,
+    master: Master,
+    service: Any,
+    booking_date: date,
+    start_time: time,
+    end_time: time,
+    is_any_master: bool,
+    auto_confirm: bool,
+    clean_name: str,
+    clean_phone: str,
+    clean_comment: str | None,
+    now_salon: datetime,
+    now_utc: datetime,
+) -> Booking:
+    """Build a new Booking ORM instance with assignment deadline and initial status."""
+    deadline, deadline_zone = (
+        calculate_assignment_deadline(booking_date, start_time, now_salon=now_salon)
+        if (not auto_confirm) and is_any_master
+        else (None, None)
+    )
+    return Booking(
+        client_user_id=user.id,
+        master_id=master.id,
+        service_id=service.id,
+        booking_date=booking_date,
+        start_time=start_time,
+        end_time=end_time,
+        price=to_money(service.price),
+        status="confirmed" if auto_confirm else "pending",
+        is_any_master=is_any_master,
+        assignment_deadline=deadline,
+        deadline_tz=deadline_zone,
+        client_name=clean_name,
+        client_phone=clean_phone,
+        comment=clean_comment,
+        created_at=now_utc,
+        confirmed_at=now_utc if auto_confirm else None,
+    )
+
+
+def enqueue_booking_creation_records(
+    session: AsyncSession,
+    booking: Booking,
+    *,
+    client_telegram_id: int,
+    outbox_event_type: str | None,
+    actor_admin_id: int | None,
+    auto_confirm: bool,
+    idempotency_key: str | None,
+    idempotency_hash: str | None,
+    master_id: int,
+    now_utc: datetime,
+    existing_idem: IdempotencyRecord | None,
+) -> NotificationOutbox | None:
+    """Add outbox notification and idempotency record after flushing the new booking."""
+    outbox_entry: NotificationOutbox | None = None
+    if outbox_event_type:
+        outbox_payload: dict[str, Any] = {"client_telegram_id": client_telegram_id}
+        if actor_admin_id is not None:
+            outbox_payload["actor_admin_id"] = actor_admin_id
+        if auto_confirm:
+            outbox_payload["master_id"] = master_id
+            outbox_payload["confirmed_at"] = format_utc_iso(now_utc)
+        outbox_entry = add_outbox_event(session, outbox_event_type, booking.id, outbox_payload)
+
+    if idempotency_key:
+        if existing_idem is not None:
+            existing_idem.booking_id = booking.id
+            existing_idem.request_hash = idempotency_hash or ""
+        else:
+            session.add(
+                IdempotencyRecord(
+                    scope="create_booking",
+                    actor_telegram_id=client_telegram_id,
+                    idempotency_key=idempotency_key,
+                    request_hash=idempotency_hash or "",
+                    booking_id=booking.id,
+                    response_json="{}",
+                )
+            )
+    return outbox_entry

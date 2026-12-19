@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from typing import Any
 
 from aiogram import F, Router
@@ -6,11 +8,11 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from core.booking_assignment_service import client_accept_any_master
+from core.booking_queries import list_client_bookings_by_telegram_id
 from core.booking_service import (
     cancel_booking,
     get_booking_with_relations,
     get_client_cancel_block_reason,
-    list_client_bookings_by_telegram_id,
 )
 from core.catalog_service import get_all_services, get_master_by_telegram_id
 from core.config import settings

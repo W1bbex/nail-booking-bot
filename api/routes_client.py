@@ -21,6 +21,7 @@ from api.schemas import (
 )
 from core.booking_assignment_service import client_reassign_booking_from_request
 from core.booking_deadlines import is_deadline_expired, parse_declined_master_ids
+from core.booking_queries import list_client_bookings
 from core.booking_service import (
     BookingOptions,
     BookingRequest,
@@ -28,7 +29,6 @@ from core.booking_service import (
     create_booking_from_request,
     get_booking_with_relations,
     get_client_cancel_block_reason,
-    list_client_bookings,
 )
 from core.catalog_service import (
     get_all_masters,
