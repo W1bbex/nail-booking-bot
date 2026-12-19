@@ -116,8 +116,33 @@ async def test_outbox_updates_oldest_specific_entry_not_newest(db_session, monke
 
 @pytest.mark.asyncio
 async def test_outbox_atomic_lease_prevents_double_send_and_recovers_expired_processing(
-    db_session, monkeypatch
+    tmp_path, monkeypatch
 ):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from core.models import Base, Master, Service, User
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'race.db').as_posix()}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with sessions() as seed:
+            seed.add_all([
+                User(telegram_id=999000101, full_name="Race Client", phone="+70000000031"),
+                Master(id=1, full_name="Master", is_active=True, telegram_id=301),
+                Service(id=1, name="Gel", duration_minutes=60, price=1500, is_active=True),
+            ])
+            await seed.commit()
+        async with sessions() as db_session:
+            await _exercise_outbox_leases(db_session, sessions, monkeypatch)
+    finally:
+        await engine.dispose()
+
+
+async def _exercise_outbox_leases(db_session, sessions, monkeypatch):
+    import json
+
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
     masters[0].telegram_id = 301
@@ -139,18 +164,21 @@ async def test_outbox_atomic_lease_prevents_double_send_and_recovers_expired_pro
         return SimpleNamespace(message_id=1001)
 
     race_bot = SimpleNamespace(send_message=AsyncMock(side_effect=slow_send), edit_message_text=AsyncMock())
-    await asyncio.gather(
-        notify_booking_created(db_session, race_bot, b_race, client_telegram_id=999000101, outbox_id=outbox_id),
-        process_notification_outbox(db_session, race_bot, limit=10),
-    )
+    async with sessions() as worker:
+        await asyncio.gather(
+            notify_booking_created(db_session, race_bot, b_race, client_telegram_id=999000101, outbox_id=outbox_id),
+            process_notification_outbox(worker, race_bot, limit=10),
+        )
     sent_targets = [c.kwargs.get("chat_id") or c.args[0] for c in race_bot.send_message.await_args_list]
     assert sorted(sent_targets) == sorted([9001, 301, 999000101])
 
-    entry = (
-        await db_session.execute(select(NotificationOutbox).where(NotificationOutbox.id == outbox_id))
-    ).scalar_one()
-    assert entry.status == "sent"
-    assert entry.next_attempt_at is None
+    async with sessions() as verify:
+        entry = await verify.get(NotificationOutbox, outbox_id)
+        assert entry is not None and entry.status == "sent"
+        assert entry.next_attempt_at is None
+        assert set(json.loads(entry.payload_json)["handled_keys"]) >= {
+            "admin:9001", "client:999000101", "master_card:301",
+        }
 
     # 2. Active lease blocks immediate delivery; expired 'processing' lease recovers
     b_lease_res = await create_booking(
