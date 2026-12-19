@@ -1,5 +1,8 @@
 """Synchronization of tracked Telegram admin/master/claim cards for bookings."""
-from typing import Any, List, Optional, Set, Tuple
+
+from __future__ import annotations
+
+from typing import Any
 
 from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy import delete, select
@@ -63,7 +66,7 @@ async def _edit_with_tg_user_fallback(
 async def _load_declined_master_telegram_ids(
     session: AsyncSession,
     booking: Booking,
-) -> Set[int]:
+) -> set[int]:
     declined_ids = [
         int(x) for x in (booking.declined_master_ids or "").split(",") if x.strip().isdigit()
     ]
@@ -80,7 +83,7 @@ async def _sync_admin_card(
     tm: BookingMessage,
     booking: Booking,
     card_text: str,
-    current_admin_ids: Set[int],
+    current_admin_ids: set[int],
 ) -> bool:
     if tm.chat_id not in current_admin_ids:
         revoked_text = (
@@ -112,7 +115,7 @@ async def _sync_master_card(
     is_current_master_chat: bool,
 ) -> None:
     is_actionable = is_booking_declinable_now(booking)
-    card_kb: Optional[InlineKeyboardMarkup] = (
+    card_kb: InlineKeyboardMarkup | None = (
         master_assigned_keyboard(booking.id, build_booking_version_token(booking))
         if is_current_master_chat and is_actionable
         else None
@@ -147,7 +150,7 @@ async def _sync_master_claim_card(
         claim_summary=claim_summary,
     )
     text = clamp_telegram_html(text)
-    claim_kb: Optional[InlineKeyboardMarkup] = None
+    claim_kb: InlineKeyboardMarkup | None = None
     if kb_kind == "assigned":
         claim_kb = (
             master_assigned_keyboard(booking.id, build_booking_version_token(booking))
@@ -172,9 +175,9 @@ async def _sync_tracked_message(
     *,
     card_text: str,
     claim_summary: str,
-    current_admin_ids: Set[int],
-    declined_tg_ids: Set[int],
-) -> Tuple[bool, bool]:
+    current_admin_ids: set[int],
+    declined_tg_ids: set[int],
+) -> tuple[bool, bool]:
     is_current_master_chat = bool(
         booking.master is not None and booking.master.telegram_id == tm.chat_id
     )
@@ -205,11 +208,11 @@ def _handle_sync_edit_error(
     tm: BookingMessage,
     sync_key: str,
     *,
-    stale_msg_ids: List[int],
-    errors: List[str],
-    handled_keys: Optional[Set[str]],
-    permanent_errors: Optional[List[str]],
-    retry_delays: Optional[List[int]],
+    stale_msg_ids: list[int],
+    errors: list[str],
+    handled_keys: set[str] | None,
+    permanent_errors: list[str] | None,
+    retry_delays: list[int] | None,
 ) -> None:
     if is_harmless_edit_error(err):
         logger.debug(f"Harmless booking card sync skip for message {tm.message_id} in chat {tm.chat_id}: {err}")
@@ -237,7 +240,7 @@ def _handle_sync_edit_error(
 async def _prune_stale_booking_messages(
     session: AsyncSession,
     booking_id: int,
-    stale_msg_ids: List[int],
+    stale_msg_ids: list[int],
 ) -> None:
     if not stale_msg_ids:
         return
@@ -257,11 +260,11 @@ async def sync_booking_messages(
     bot: Any,
     booking_id: int,
     *,
-    skip_keys: Optional[Set[Any]] = None,
-    handled_keys: Optional[Set[str]] = None,
-    permanent_errors: Optional[List[str]] = None,
-    retry_delays: Optional[List[int]] = None,
-) -> List[str]:
+    skip_keys: set[Any] | None = None,
+    handled_keys: set[str] | None = None,
+    permanent_errors: list[str] | None = None,
+    retry_delays: list[int] | None = None,
+) -> list[str]:
     """Update all tracked Telegram admin/master/claim cards to match the current booking state."""
     if not bot:
         return []
@@ -292,8 +295,8 @@ async def sync_booking_messages(
     claim_summary = master_claim_summary(booking)
     declined_tg_ids = await _load_declined_master_telegram_ids(session, booking)
     current_admin_ids = set(settings.admin_telegram_ids)
-    stale_msg_ids: List[int] = []
-    errors: List[str] = []
+    stale_msg_ids: list[int] = []
+    errors: list[str] = []
     try:
         for tm in tracked_msgs:
             sync_key = f"sync:{tm.chat_id}:{tm.message_id}"

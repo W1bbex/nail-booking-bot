@@ -1,5 +1,7 @@
 """Compatibility facade re-exporting booking notification helpers and patchable hooks."""
 
+from __future__ import annotations
+
 from notifiers.assignment_notifiers import (
     dispatch_expired_booking_notifications,
     notify_booking_auto_assigned,

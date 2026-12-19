@@ -1,4 +1,7 @@
 """Admin handlers for booking cards, confirmation, reassignment, cancellation, and completion."""
+
+from __future__ import annotations
+
 import re
 import sys
 from typing import Any

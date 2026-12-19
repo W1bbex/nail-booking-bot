@@ -1,6 +1,10 @@
 """Low-level Telegram notification sending and BookingMessage tracking helpers."""
+
+from __future__ import annotations
+
 import logging
-from typing import Any, List, Optional, Sequence, Set
+from collections.abc import Sequence
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -98,7 +102,7 @@ async def record_booking_message(
     kind: str = "admin_card",
     *,
     commit: bool = False,
-) -> Optional[BookingMessage]:
+) -> BookingMessage | None:
     entry = BookingMessage(
         booking_id=booking_id,
         chat_id=chat_id,
@@ -122,10 +126,10 @@ async def record_booking_message(
 
 
 async def existing_card_chats(
-    session: Optional[AsyncSession],
-    booking_id: Optional[int],
-    kind: Optional[str | Sequence[str]],
-) -> Set[int]:
+    session: AsyncSession | None,
+    booking_id: int | None,
+    kind: str | Sequence[str] | None,
+) -> set[int]:
     if session is None or booking_id is None or not kind:
         return set()
     if isinstance(kind, str):
@@ -149,22 +153,22 @@ async def notify_admins(
     text: str,
     *,
     reply_markup: Any = None,
-    exclude_telegram_id: Optional[int] = None,
-    session: Optional[AsyncSession] = None,
-    booking_id: Optional[int] = None,
-    record_kind: Optional[str] = None,
+    exclude_telegram_id: int | None = None,
+    session: AsyncSession | None = None,
+    booking_id: int | None = None,
+    record_kind: str | None = None,
     positional: bool = False,
     log_level: int = logging.WARNING,
     dedup_sent: bool = False,
-    skip_keys: Optional[Set[Any]] = None,
-    handled_keys: Optional[Set[str]] = None,
-    permanent_errors: Optional[List[str]] = None,
-    retry_delays: Optional[List[int]] = None,
-) -> List[str]:
-    errors: List[str] = []
+    skip_keys: set[Any] | None = None,
+    handled_keys: set[str] | None = None,
+    permanent_errors: list[str] | None = None,
+    retry_delays: list[int] | None = None,
+) -> list[str]:
+    errors: list[str] = []
     sent_chats = await existing_card_chats(session, booking_id, record_kind) if dedup_sent else set()
-    effective_skip: Set[Any] = set(skip_keys or ())
-    pending_records: List[tuple[int, int, str]] = []
+    effective_skip: set[Any] = set(skip_keys or ())
+    pending_records: list[tuple[int, int, str]] = []
     try:
         for admin_id in settings.admin_telegram_ids:
             if exclude_telegram_id is not None and admin_id == exclude_telegram_id:
@@ -214,22 +218,22 @@ async def notify_client_message(
     booking: Booking,
     text: str,
     *,
-    client_telegram_id: Optional[int] = None,
+    client_telegram_id: int | None = None,
     reply_markup: Any = None,
     positional: bool = False,
     log_level: int = logging.WARNING,
-    skip_keys: Optional[Set[Any]] = None,
-    handled_keys: Optional[Set[str]] = None,
-    permanent_errors: Optional[List[str]] = None,
-    retry_delays: Optional[List[int]] = None,
-) -> List[str]:
+    skip_keys: set[Any] | None = None,
+    handled_keys: set[str] | None = None,
+    permanent_errors: list[str] | None = None,
+    retry_delays: list[int] | None = None,
+) -> list[str]:
     target_tg_id = client_telegram_id
     if target_tg_id is None and booking.client_user:
         target_tg_id = booking.client_user.telegram_id
     if not target_tg_id or target_tg_id <= 0:
         return []
     delivery_key = f"client:{target_tg_id}"
-    effective_skip: Set[Any] = set(skip_keys or ())
+    effective_skip: set[Any] = set(skip_keys or ())
     if is_delivery_handled(effective_skip, delivery_key, target_tg_id):
         return []
     try:
@@ -265,16 +269,16 @@ async def broadcast_to_free_masters(
     bot: Any,
     booking: Booking,
     *,
-    exclude_ids: Optional[List[int]] = None,
-    free_masters: Optional[List[Any]] = None,
+    exclude_ids: list[int] | None = None,
+    free_masters: list[Any] | None = None,
     log_level: int = logging.WARNING,
     dedup_sent: bool = False,
-    skip_keys: Optional[Set[Any]] = None,
-    handled_keys: Optional[Set[str]] = None,
-    permanent_errors: Optional[List[str]] = None,
-    retry_delays: Optional[List[int]] = None,
-) -> List[str]:
-    errors: List[str] = []
+    skip_keys: set[Any] | None = None,
+    handled_keys: set[str] | None = None,
+    permanent_errors: list[str] | None = None,
+    retry_delays: list[int] | None = None,
+) -> list[str]:
+    errors: list[str] = []
     masters = free_masters
     if masters is None:
         masters = await get_free_active_masters(
@@ -286,10 +290,10 @@ async def broadcast_to_free_masters(
             exclude_booking_id=booking.id,
         )
     sent_chats = await existing_card_chats(session, booking.id, "master_claim") if dedup_sent else set()
-    effective_skip: Set[Any] = set(skip_keys or ())
+    effective_skip: set[Any] = set(skip_keys or ())
     claim_text = master_order_broadcast_card(booking)
     claim_kb = master_claim_keyboard(booking.id)
-    pending_records: List[tuple[int, int]] = []
+    pending_records: list[tuple[int, int]] = []
     try:
         for fm in masters:
             if not fm.telegram_id:
@@ -341,16 +345,16 @@ async def notify_assigned_master(
     record_card: bool = True,
     dedup_sent: bool = False,
     dedup_kinds: Sequence[str] = ("master_card",),
-    skip_keys: Optional[Set[Any]] = None,
-    handled_keys: Optional[Set[str]] = None,
-    permanent_errors: Optional[List[str]] = None,
-    retry_delays: Optional[List[int]] = None,
+    skip_keys: set[Any] | None = None,
+    handled_keys: set[str] | None = None,
+    permanent_errors: list[str] | None = None,
+    retry_delays: list[int] | None = None,
     log_level: int = logging.WARNING,
-) -> List[str]:
+) -> list[str]:
     if not booking.master or not booking.master.telegram_id:
         return []
     delivery_key = f"master_card:{booking.master.telegram_id}"
-    effective_skip: Set[Any] = set(skip_keys or ())
+    effective_skip: set[Any] = set(skip_keys or ())
     if is_delivery_handled(effective_skip, delivery_key, booking.master.telegram_id):
         return []
     if dedup_sent:

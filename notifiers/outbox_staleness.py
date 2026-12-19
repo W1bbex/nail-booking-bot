@@ -1,8 +1,11 @@
 """Pure outbox payload parsing and booking notification staleness predicates."""
+
+from __future__ import annotations
+
 import json
 from dataclasses import dataclass
-from datetime import date, datetime, time, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from datetime import UTC, date, datetime, time
+from typing import Any
 
 _CONFIRMED_ASSIGNMENT_EVENTS = {
     "manual_booking_created",
@@ -12,7 +15,7 @@ _CONFIRMED_ASSIGNMENT_EVENTS = {
     "booking_reassigned",
 }
 
-_EXPECTED_STATUS_BY_EVENT: Dict[str, Set[str]] = {
+_EXPECTED_STATUS_BY_EVENT: dict[str, set[str]] = {
     "booking_created": {"pending"},
     "manual_booking_created": {"confirmed"},
     "booking_confirmed": {"confirmed"},
@@ -32,16 +35,16 @@ class BookingStalenessSnapshot:
     """Typed booking state snapshot used to detect superseded outbox notifications."""
 
     status: str
-    master_id: Optional[int] = None
-    confirmed_at: Optional[datetime] = None
-    booking_date: Optional[date] = None
-    start_time: Optional[time] = None
-    declined_master_ids: Optional[str] = None
-    client_reassign_deadline: Optional[datetime] = None
-    assignment_deadline: Optional[datetime] = None
+    master_id: int | None = None
+    confirmed_at: datetime | None = None
+    booking_date: date | None = None
+    start_time: time | None = None
+    declined_master_ids: str | None = None
+    client_reassign_deadline: datetime | None = None
+    assignment_deadline: datetime | None = None
 
     @classmethod
-    def from_booking(cls, booking: Any) -> "BookingStalenessSnapshot":
+    def from_booking(cls, booking: Any) -> BookingStalenessSnapshot:
         """Build a staleness snapshot from a Booking ORM instance."""
         return cls(
             status=booking.status,
@@ -55,7 +58,7 @@ class BookingStalenessSnapshot:
         )
 
 
-def parse_outbox_payload(raw_json: Optional[str]) -> Tuple[Dict[str, Any], bool]:
+def parse_outbox_payload(raw_json: str | None) -> tuple[dict[str, Any], bool]:
     """Safely parse outbox payload_json into a dict and report whether its top-level structure is valid."""
     if raw_json is None or not str(raw_json).strip():
         return {}, True
@@ -68,7 +71,7 @@ def parse_outbox_payload(raw_json: Optional[str]) -> Tuple[Dict[str, Any], bool]
     return parsed, True
 
 
-def extract_str_list(payload: Dict[str, Any], key: str) -> Tuple[List[str], bool]:
+def extract_str_list(payload: dict[str, Any], key: str) -> tuple[list[str], bool]:
     """Extract a list of strings from payload[key], returning (items, needed_repair)."""
     if key not in payload:
         return [], False
@@ -79,7 +82,7 @@ def extract_str_list(payload: Dict[str, Any], key: str) -> Tuple[List[str], bool
     return cleaned, len(cleaned) != len(raw)
 
 
-def extract_int_list(payload: Dict[str, Any], key: str) -> Optional[List[int]]:
+def extract_int_list(payload: dict[str, Any], key: str) -> list[int] | None:
     """Extract an optional list of ints from payload[key], returning None if missing or non-list."""
     raw = payload.get(key)
     if not isinstance(raw, list):
@@ -87,7 +90,7 @@ def extract_int_list(payload: Dict[str, Any], key: str) -> Optional[List[int]]:
     return [x for x in raw if isinstance(x, int) and not isinstance(x, bool)]
 
 
-def _normalize_utc_iso(value: Any) -> Optional[str]:
+def _normalize_utc_iso(value: Any) -> str | None:
     if isinstance(value, datetime):
         dt = value
     elif isinstance(value, str):
@@ -101,7 +104,7 @@ def _normalize_utc_iso(value: Any) -> Optional[str]:
     else:
         return None
     if dt.tzinfo is not None:
-        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        dt = dt.astimezone(UTC).replace(tzinfo=None)
     return dt.isoformat(timespec="microseconds")
 
 
@@ -115,7 +118,7 @@ def _declined_flow_status_mismatch(flow_status: str, booking_status: str) -> boo
     return False
 
 
-def _deadline_matches(expected_raw: Any, actual_dt: Optional[datetime]) -> bool:
+def _deadline_matches(expected_raw: Any, actual_dt: datetime | None) -> bool:
     expected_dl = _normalize_utc_iso(expected_raw)
     if expected_dl is not None and actual_dt is not None:
         return expected_dl == _normalize_utc_iso(actual_dt)
@@ -123,7 +126,7 @@ def _deadline_matches(expected_raw: Any, actual_dt: Optional[datetime]) -> bool:
 
 
 def _is_declined_event_stale(
-    payload: Dict[str, Any],
+    payload: dict[str, Any],
     snapshot: BookingStalenessSnapshot,
 ) -> bool:
     flow_status = str(payload.get("flow_status") or "")
@@ -163,7 +166,7 @@ def _is_declined_event_stale(
 
 
 def _is_confirmed_assignment_stale(
-    payload: Dict[str, Any],
+    payload: dict[str, Any],
     snapshot: BookingStalenessSnapshot,
 ) -> bool:
     expected_master_id = payload.get("master_id")
@@ -183,7 +186,7 @@ def _is_confirmed_assignment_stale(
 
 def is_booking_event_stale(
     event_type: str,
-    payload: Dict[str, Any],
+    payload: dict[str, Any],
     snapshot: BookingStalenessSnapshot,
 ) -> bool:
     """Return True when a queued transitional notification has been superseded by newer booking state."""
@@ -203,16 +206,16 @@ def is_booking_event_stale(
 
 def is_outbox_event_stale(
     event_type: str,
-    payload: Dict[str, Any],
+    payload: dict[str, Any],
     booking_status: str,
     *,
-    booking_master_id: Optional[int] = None,
-    booking_confirmed_at: Optional[datetime] = None,
-    booking_date: Optional[date] = None,
-    booking_start_time: Optional[time] = None,
-    booking_declined_master_ids: Optional[str] = None,
-    booking_client_reassign_deadline: Optional[datetime] = None,
-    booking_assignment_deadline: Optional[datetime] = None,
+    booking_master_id: int | None = None,
+    booking_confirmed_at: datetime | None = None,
+    booking_date: date | None = None,
+    booking_start_time: time | None = None,
+    booking_declined_master_ids: str | None = None,
+    booking_client_reassign_deadline: datetime | None = None,
+    booking_assignment_deadline: datetime | None = None,
 ) -> bool:
     """Return True when a queued transitional notification has been superseded by a newer status or assignment."""
     snapshot = BookingStalenessSnapshot(

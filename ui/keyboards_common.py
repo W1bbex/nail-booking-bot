@@ -1,4 +1,4 @@
-from typing import List
+from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -8,13 +8,13 @@ def build_pagination_row(
     page: int,
     total_items: int,
     page_size: int,
-) -> List[InlineKeyboardButton]:
+) -> list[InlineKeyboardButton]:
     """Build standard previous/current/next inline pagination buttons when items span >1 page."""
     total_pages = max(1, (total_items + page_size - 1) // page_size)
     if total_pages <= 1:
         return []
     cur_page = max(0, min(page, total_pages - 1))
-    nav_row: List[InlineKeyboardButton] = []
+    nav_row: list[InlineKeyboardButton] = []
     if cur_page > 0:
         nav_row.append(
             InlineKeyboardButton(

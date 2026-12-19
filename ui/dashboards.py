@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from datetime import date
-from typing import Any, List, Optional
+from typing import Any
 
 from core.config import settings
 from core.models import ACTIVE_BOOKING_STATUSES, Booking, Service, get_booking_duration_minutes
@@ -40,7 +42,7 @@ def start_dashboard(is_admin: bool = False) -> str:
     return "\n".join(lines)
 
 
-def my_bookings_dashboard(bookings: List[Booking]) -> str:
+def my_bookings_dashboard(bookings: list[Booking]) -> str:
     lines = [
         f"<b>{tg_icon('user')} МОИ ЗАПИСИ</b>",
         "",
@@ -76,7 +78,7 @@ def my_bookings_dashboard(bookings: List[Booking]) -> str:
     return "\n".join(lines)
 
 
-def services_dashboard(services: List[Service]) -> str:
+def services_dashboard(services: list[Service]) -> str:
     lines = [
         f"<b>{tg_icon('clock')} ПРАЙС-ЛИСТ И КАТАЛОГ УСЛУГ</b>",
         "<i>Все материалы стерильны, одноразовые расходники для каждого клиента</i>",
@@ -175,7 +177,7 @@ def contact_dashboard() -> str:
     return "\n".join(lines)
 
 
-def admin_schedule_dashboard(bookings: List[Booking], target_date: date, blocks: Optional[List[Any]] = None) -> str:
+def admin_schedule_dashboard(bookings: list[Booking], target_date: date, blocks: list[Any] | None = None) -> str:
     active_count = sum(1 for b in bookings if b.status in ACTIVE_BOOKING_STATUSES)
     total_rev = sum(
         get_booking_price(b)

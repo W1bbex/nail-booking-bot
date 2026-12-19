@@ -1,13 +1,14 @@
+from __future__ import annotations
+
 import sqlite3
 from datetime import time
-from typing import Optional
 
 from sqlalchemy.exc import IntegrityError
 
 from core.exceptions import BookingConflictError
 
 
-def sqlite_error_name(exc: IntegrityError) -> Optional[str]:
+def sqlite_error_name(exc: IntegrityError) -> str | None:
     """Return the SQLite extended error name from an IntegrityError when present."""
     return getattr(getattr(exc, "orig", None), "sqlite_errorname", None)
 
@@ -49,11 +50,11 @@ def is_active_slot_integrity_error(exc: IntegrityError) -> bool:
 def translate_booking_integrity_error(
     exc: IntegrityError,
     *,
-    start_time: Optional[time] = None,
-    end_time: Optional[time] = None,
-    master_name: Optional[str] = None,
-    slot_conflict_message: Optional[str] = None,
-) -> Optional[BookingConflictError]:
+    start_time: time | None = None,
+    end_time: time | None = None,
+    master_name: str | None = None,
+    slot_conflict_message: str | None = None,
+) -> BookingConflictError | None:
     """Translate known booking SQLite constraint failures into domain BookingConflictError."""
     if is_client_overlap_integrity_error(exc):
         if start_time is not None and end_time is not None:

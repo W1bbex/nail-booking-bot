@@ -1,5 +1,7 @@
 """Compatibility facade re-exporting admin schedule-block and service-catalog handlers."""
 
+from __future__ import annotations
+
 from core.database import get_session
 from handlers.admin_blocks import (
     admin_blocks_router,

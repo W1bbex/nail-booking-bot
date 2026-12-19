@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import re
 import sys
 from datetime import date, datetime, time, timedelta

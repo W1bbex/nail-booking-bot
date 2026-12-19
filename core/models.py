@@ -1,9 +1,11 @@
+from __future__ import annotations
+
 import hashlib
 import math
 import uuid
-from datetime import date, datetime, time, timezone
+from datetime import UTC, date, datetime, time
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import Any, List, Optional
+from typing import Any
 
 from sqlalchemy import (
     DDL,
@@ -44,7 +46,7 @@ def to_money(value: Decimal | float | int | str | None) -> Decimal:
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def build_booking_version_token(booking: Any) -> str:
@@ -96,12 +98,12 @@ class User(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True)
     full_name: Mapped[str] = mapped_column(String(160), default="")
-    phone: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
     role: Mapped[str] = mapped_column(String(32), default="client")  # client, admin, master
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
-    bookings: Mapped[List["Booking"]] = relationship("Booking", back_populates="client_user")
+    bookings: Mapped[list[Booking]] = relationship("Booking", back_populates="client_user")
 
 
 class Master(Base):
@@ -117,19 +119,19 @@ class Master(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     full_name: Mapped[str] = mapped_column(String(120))
     specialization: Mapped[str] = mapped_column(String(200), default="")
     experience_years: Mapped[int] = mapped_column(Integer, default=3)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    telegram_username: Mapped[Optional[str]] = mapped_column(String(80), nullable=True, default=None)
-    telegram_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True, index=True, default=None)
-    bind_token_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True, default=None)
-    bind_token_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
-    archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    telegram_username: Mapped[str | None] = mapped_column(String(80), nullable=True, default=None)
+    telegram_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True, default=None)
+    bind_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True, default=None)
+    bind_token_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
 
-    bookings: Mapped[List["Booking"]] = relationship("Booking", back_populates="master")
-    blocked_intervals: Mapped[List["BlockedInterval"]] = relationship("BlockedInterval", back_populates="master")
+    bookings: Mapped[list[Booking]] = relationship("Booking", back_populates="master")
+    blocked_intervals: Mapped[list[BlockedInterval]] = relationship("BlockedInterval", back_populates="master")
 
 
 class Service(Base):
@@ -138,13 +140,13 @@ class Service(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     category: Mapped[str] = mapped_column(String(80), default="Маникюр")
     name: Mapped[str] = mapped_column(String(160))
-    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     duration_minutes: Mapped[int] = mapped_column(Integer, default=60)
     price: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
 
-    bookings: Mapped[List["Booking"]] = relationship("Booking", back_populates="service")
+    bookings: Mapped[list[Booking]] = relationship("Booking", back_populates="service")
 
 
 class Booking(Base):
@@ -166,21 +168,21 @@ class Booking(Base):
     )  # pending, confirmed, cancelled_by_client, cancelled_by_admin, completed, awaiting_client_choice
 
     is_any_master: Mapped[bool] = mapped_column(Boolean, default=False)
-    declined_master_ids: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
-    assignment_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
-    client_reassign_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
-    deadline_tz: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
+    declined_master_ids: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    assignment_deadline: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    client_reassign_deadline: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    deadline_tz: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
 
     client_name: Mapped[str] = mapped_column(String(160), default="")
     client_phone: Mapped[str] = mapped_column(String(40), default="")
-    comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
-    confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
-    client_user: Mapped["User"] = relationship("User", back_populates="bookings")
-    master: Mapped["Master"] = relationship("Master", back_populates="bookings")
-    service: Mapped["Service"] = relationship("Service", back_populates="bookings")
+    client_user: Mapped[User] = relationship("User", back_populates="bookings")
+    master: Mapped[Master] = relationship("Master", back_populates="bookings")
+    service: Mapped[Service] = relationship("Service", back_populates="bookings")
 
     __table_args__ = (
         Index(
@@ -203,14 +205,14 @@ class BlockedInterval(Base):
     booking_date: Mapped[date] = mapped_column(Date, index=True)
     start_time: Mapped[time] = mapped_column(Time)
     end_time: Mapped[time] = mapped_column(Time)
-    reason: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
-    mutation_token: Mapped[Optional[str]] = mapped_column(
+    reason: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    mutation_token: Mapped[str | None] = mapped_column(
         String(32),
         nullable=True,
         default=lambda: uuid.uuid4().hex[:12],
     )
 
-    master: Mapped["Master"] = relationship("Master", back_populates="blocked_intervals")
+    master: Mapped[Master] = relationship("Master", back_populates="blocked_intervals")
 
 
 class BookingMessage(Base):
@@ -232,7 +234,7 @@ class IdempotencyRecord(Base):
     actor_telegram_id: Mapped[int] = mapped_column(BigInteger, index=True)
     idempotency_key: Mapped[str] = mapped_column(String(128))
     request_hash: Mapped[str] = mapped_column(String(64))
-    booking_id: Mapped[Optional[int]] = mapped_column(
+    booking_id: Mapped[int | None] = mapped_column(
         ForeignKey("bookings.id", ondelete="SET NULL"), nullable=True, index=True
     )
     response_json: Mapped[str] = mapped_column(Text)
@@ -259,12 +261,12 @@ class NotificationOutbox(Base):
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
     status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
-    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True, index=True
     )
-    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
-    sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 SQLITE_BOOKING_OVERLAP_TRIGGERS = (

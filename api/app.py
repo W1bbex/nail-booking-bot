@@ -1,6 +1,10 @@
+from __future__ import annotations
+
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,7 +32,7 @@ db_ready_event = asyncio.Event()
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     init_config()
     logger.info("FastAPI application starting up...")
     await init_db()
@@ -121,7 +125,7 @@ def _resolve_telegram_health(request: Request) -> tuple[str, bool]:
 
 
 @app.get("/api/live", response_model=HealthCheckResponse)
-async def liveness_check(request: Request, db: AsyncSession = Depends(get_db)) -> JSONResponse:
+async def liveness_check(request: Request, db: Annotated[AsyncSession, Depends(get_db)]) -> JSONResponse:
     telegram_status, _ = _resolve_telegram_health(request)
     try:
         await db.execute(text("SELECT 1"))
@@ -150,7 +154,7 @@ async def liveness_check(request: Request, db: AsyncSession = Depends(get_db)) -
 
 
 @app.get("/api/health", response_model=HealthCheckResponse)
-async def health_check(request: Request, db: AsyncSession = Depends(get_db)) -> JSONResponse:
+async def health_check(request: Request, db: Annotated[AsyncSession, Depends(get_db)]) -> JSONResponse:
     telegram_status, telegram_ready = _resolve_telegram_health(request)
     try:
         await db.execute(text("SELECT 1"))

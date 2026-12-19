@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 # Telegram Bot custom emoji icons & typographic badges
 # 1. Custom adaptive Telegram emoji IDs for inline buttons and headers
 # 2. Clean typography and box-drawing markers for high contrast and readability

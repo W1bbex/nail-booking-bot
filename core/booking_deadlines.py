@@ -1,6 +1,8 @@
 """Timezone-aware deadline calculation, comparison, and rebase utilities."""
-from datetime import date, datetime, time, timedelta, timezone
-from typing import List, Optional, Tuple
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, time, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,17 +24,17 @@ def current_salon_tz_name() -> str:
 
 def normalize_utc_datetime(value: datetime) -> datetime:
     if value.tzinfo is not None:
-        return value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value.astimezone(UTC).replace(tzinfo=None)
     return value
 
 
-def next_confirmed_at(previous: Optional[datetime]) -> datetime:
-    now_utc = datetime.now(timezone.utc)
+def next_confirmed_at(previous: datetime | None) -> datetime:
+    now_utc = datetime.now(UTC)
     if previous is not None:
         prev_naive = normalize_utc_datetime(previous)
         now_naive = normalize_utc_datetime(now_utc)
         if now_naive <= prev_naive:
-            return (prev_naive + timedelta(microseconds=1)).replace(tzinfo=timezone.utc)
+            return (prev_naive + timedelta(microseconds=1)).replace(tzinfo=UTC)
     return now_utc
 
 
@@ -40,14 +42,14 @@ def format_utc_iso(value: datetime) -> str:
     return normalize_utc_datetime(value).isoformat(timespec="microseconds")
 
 
-def parse_declined_master_ids(raw: Optional[str]) -> List[int]:
+def parse_declined_master_ids(raw: str | None) -> list[int]:
     return [int(x) for x in (raw or "").split(",") if x.strip().isdigit()]
 
 
 def is_deadline_expired(
-    deadline: Optional[datetime],
-    deadline_tz: Optional[str],
-    now_salon: Optional[datetime] = None,
+    deadline: datetime | None,
+    deadline_tz: str | None,
+    now_salon: datetime | None = None,
 ) -> bool:
     """Compare a stored naive salon-local deadline against current time, handling timezone shifts."""
     if deadline is None:
@@ -59,16 +61,16 @@ def is_deadline_expired(
     anchored = deadline
     if anchored.tzinfo is None:
         anchored = anchored.replace(tzinfo=get_salon_timezone(deadline_tz or cur_tz))
-    return anchored.astimezone(timezone.utc) <= cur_now.astimezone(timezone.utc)
+    return anchored.astimezone(UTC) <= cur_now.astimezone(UTC)
 
 
 def store_elapsed_deadline(
-    now_salon: datetime, minutes: int, *, latest: Optional[datetime] = None
-) -> Tuple[datetime, str]:
+    now_salon: datetime, minutes: int, *, latest: datetime | None = None
+) -> tuple[datetime, str]:
     tz_name = current_salon_tz_name()
     tz = get_salon_timezone(tz_name)
     now = now_salon if now_salon.tzinfo is not None else now_salon.replace(tzinfo=tz)
-    instant = now.astimezone(timezone.utc) + timedelta(minutes=minutes)
+    instant = now.astimezone(UTC) + timedelta(minutes=minutes)
     if latest is not None:
         instant = min(instant, latest)
     local = instant.astimezone(tz)
@@ -80,10 +82,10 @@ def store_elapsed_deadline(
 
 def calculate_assignment_deadline(
     booking_date: date,
-    start_time: Optional[time] = None,
+    start_time: time | None = None,
     *,
-    now_salon: Optional[datetime] = None,
-) -> Tuple[datetime, str]:
+    now_salon: datetime | None = None,
+) -> tuple[datetime, str]:
     now_m = now_salon or get_salon_now()
     if booking_date == now_m.date():
         timeout_mins = int(settings.salon.get("timeout_today_minutes", 10))

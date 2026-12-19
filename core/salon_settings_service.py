@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -5,7 +7,7 @@ import re
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any
 
 import core.config as core_config
 from core.config import get_salon_timezone, settings
@@ -25,8 +27,8 @@ class SalonSettingsConflictError(ValueError):
 
 
 def compute_salon_settings_version(
-    salon_data: Dict[str, Any],
-    booking_rules: Dict[str, Any],
+    salon_data: dict[str, Any],
+    booking_rules: dict[str, Any],
 ) -> str:
     """Compute a stable version token for the current salon and booking settings."""
     canonical = json.dumps(
@@ -40,9 +42,9 @@ def compute_salon_settings_version(
 
 
 def _extract_target_booking_hours(
-    payload: Dict[str, Any],
-    current_booking: Dict[str, Any],
-) -> Optional[tuple[int, int]]:
+    payload: dict[str, Any],
+    current_booking: dict[str, Any],
+) -> tuple[int, int] | None:
     raw_start = payload.pop("work_start_hour", None)
     raw_end = payload.pop("work_end_hour", None)
     if raw_start is None and raw_end is None:
@@ -67,8 +69,8 @@ def _extract_target_booking_hours(
 
 
 def _prepare_salon_settings_update(
-    salon_data: Dict[str, Any],
-) -> tuple[Dict[str, Any], Optional[tuple[int, int]]]:
+    salon_data: dict[str, Any],
+) -> tuple[dict[str, Any], tuple[int, int] | None]:
     """Validate version, timezone, and working hours under _settings_lock."""
     payload = dict(salon_data)
     expected_version = payload.pop("expected_version", None)
@@ -88,13 +90,13 @@ def _prepare_salon_settings_update(
 
 def _write_salon_config_file(
     target_path: Path,
-    new_salon: Dict[str, Any],
-    new_booking: Optional[Dict[str, Any]],
+    new_salon: dict[str, Any],
+    new_booking: dict[str, Any] | None,
 ) -> None:
     """Atomically write updated salon and optional booking settings into config.json."""
-    raw_config: Dict[str, Any] = {}
+    raw_config: dict[str, Any] = {}
     if target_path.is_file():
-        with open(target_path, "r", encoding="utf-8") as f:
+        with open(target_path, encoding="utf-8") as f:
             loaded = json.load(f)
             if isinstance(loaded, dict):
                 raw_config = loaded
@@ -121,7 +123,7 @@ def _write_salon_config_file(
         raise
 
 
-def validate_salon_settings_update(salon_data: Dict[str, Any]) -> Dict[str, Any]:
+def validate_salon_settings_update(salon_data: dict[str, Any]) -> dict[str, Any]:
     """Validate and preview studio settings changes without persisting or mutating runtime state."""
     with _settings_lock:
         new_salon, _ = _prepare_salon_settings_update(salon_data)
@@ -129,9 +131,9 @@ def validate_salon_settings_update(salon_data: Dict[str, Any]) -> Dict[str, Any]
 
 
 def update_salon_settings(
-    salon_data: Dict[str, Any],
-    config_path: Optional[Path] = None,
-) -> Dict[str, Any]:
+    salon_data: dict[str, Any],
+    config_path: Path | None = None,
+) -> dict[str, Any]:
     """Validate, atomically persist, and apply studio settings to runtime config."""
     target_path = config_path or core_config.CONFIG_PATH
     if config_path is None and core_config.is_local_preview_enabled() and target_path.name != "preview_config.json":
@@ -139,7 +141,7 @@ def update_salon_settings(
 
     with _settings_lock:
         new_salon, target_hours = _prepare_salon_settings_update(salon_data)
-        new_booking: Optional[Dict[str, Any]] = None
+        new_booking: dict[str, Any] | None = None
         if target_hours is not None:
             new_booking = dict(settings.booking)
             new_booking["work_start_hour"] = target_hours[0]

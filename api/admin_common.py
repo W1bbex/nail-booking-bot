@@ -1,5 +1,7 @@
 """Shared error mapping helper for admin API routers."""
 
+from __future__ import annotations
+
 from fastapi import HTTPException
 
 from core.exceptions import BookingConflictError

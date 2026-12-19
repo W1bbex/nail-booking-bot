@@ -1,6 +1,8 @@
 """Master booking actions: claim and decline workflows."""
+
+from __future__ import annotations
+
 from datetime import datetime
-from typing import Optional
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -34,8 +36,8 @@ logger = setup_logger("master_actions_service")
 def get_master_decline_block_reason(
     booking: Booking,
     *,
-    now_salon: Optional[datetime] = None,
-) -> Optional[str]:
+    now_salon: datetime | None = None,
+) -> str | None:
     """Return a Russian reason when a master can no longer decline a booking, else None."""
     if booking.status not in ("pending", "confirmed"):
         return f"Нельзя отклонить заказ в статусе '{booking.status}'"
@@ -53,7 +55,7 @@ def get_master_decline_block_reason(
 def is_booking_declinable_now(
     booking: Booking,
     *,
-    now_salon: Optional[datetime] = None,
+    now_salon: datetime | None = None,
 ) -> bool:
     """Return True when the booking may still be declined by a master."""
     return get_master_decline_block_reason(booking, now_salon=now_salon) is None
@@ -61,10 +63,10 @@ def is_booking_declinable_now(
 
 async def _validate_master_claim(
     session: AsyncSession,
-    booking: Optional[Booking],
-    master: Optional[Master],
+    booking: Booking | None,
+    master: Master | None,
     now_salon: datetime,
-) -> Optional[MasterActionResult]:
+) -> MasterActionResult | None:
     if not master:
         return MasterActionResult(ok=False, message="Вы не зарегистрированы как мастер студии")
     if not booking:
@@ -144,7 +146,7 @@ async def claim_booking_by_master(
     master_telegram_id: int,
     *,
     enqueue_outbox: bool = True,
-    now_salon: Optional[datetime] = None,
+    now_salon: datetime | None = None,
 ) -> MasterActionResult:
     async with booking_record_write(session, booking_id) as booking:
         master = (
@@ -170,7 +172,7 @@ async def claim_booking_by_master(
         booking.assignment_deadline = None
         booking.client_reassign_deadline = None
         booking.deadline_tz = None
-        outbox_entry: Optional[NotificationOutbox] = None
+        outbox_entry: NotificationOutbox | None = None
         if enqueue_outbox:
             outbox_entry = add_outbox_event(
                 session,
@@ -360,8 +362,8 @@ async def decline_booking_by_master(
     master_telegram_id: int,
     *,
     enqueue_outbox: bool = True,
-    expected_version: Optional[str] = None,
-    now_salon: Optional[datetime] = None,
+    expected_version: str | None = None,
+    now_salon: datetime | None = None,
 ) -> MasterActionResult:
     async with booking_record_write(session, booking_id) as booking:
         master = (

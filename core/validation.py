@@ -1,5 +1,7 @@
 """Strict date, HH:MM time, and phone validators shared across API boundaries."""
 
+from __future__ import annotations
+
 import re
 from datetime import date, datetime, time
 from typing import Any

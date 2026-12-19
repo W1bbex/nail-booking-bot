@@ -1,5 +1,7 @@
 """Compatibility facade re-exporting Telegram inline keyboard builders."""
 
+from __future__ import annotations
+
 from ui.keyboards_admin import (
     admin_booking_keyboard,
     admin_cancel_confirmation_keyboard,

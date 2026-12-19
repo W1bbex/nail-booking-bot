@@ -1,7 +1,9 @@
+from __future__ import annotations
+
 import asyncio
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncGenerator
 
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import (

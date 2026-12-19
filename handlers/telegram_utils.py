@@ -1,4 +1,6 @@
-from typing import Any, Optional, Set
+from __future__ import annotations
+
+from typing import Any
 
 from aiogram.exceptions import TelegramBadRequest
 
@@ -14,7 +16,7 @@ _HARMLESS_EDIT_MARKERS = (
 )
 
 
-def parse_callback_int(raw: str) -> Optional[int]:
+def parse_callback_int(raw: str) -> int | None:
     """Parse a non-negative ASCII integer from a callback_data segment."""
     cleaned = raw.strip()
     if cleaned.isascii() and cleaned.isdigit():
@@ -34,7 +36,7 @@ def is_private_chat_event(event: Any) -> bool:
     return True
 
 
-def message_sync_skip_keys(message: Any) -> Optional[Set[Any]]:
+def message_sync_skip_keys(message: Any) -> set[Any] | None:
     """Build sync_booking_messages skip_keys for an already-updated callback message."""
     chat = getattr(message, "chat", None)
     chat_id = getattr(chat, "id", None)
@@ -49,7 +51,7 @@ async def safe_edit_text(
     text: str,
     *,
     reply_markup: Any = None,
-    parse_mode: Optional[str] = "HTML",
+    parse_mode: str | None = "HTML",
 ) -> bool:
     """Edit message text, ignoring harmless Telegram edit errors and logging unexpected ones."""
     if message is None:

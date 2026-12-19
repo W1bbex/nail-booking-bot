@@ -1,6 +1,9 @@
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,12 +58,12 @@ class OutboxDispatchContext:
     booking: Booking
     entry_id: int
     lease_until: datetime
-    payload: Dict[str, Any]
-    skip_keys: Set[Any]
-    exclude_ids: Optional[List[int]]
+    payload: dict[str, Any]
+    skip_keys: set[Any]
+    exclude_ids: list[int] | None
 
     @property
-    def common_kwargs(self) -> Dict[str, Any]:
+    def common_kwargs(self) -> dict[str, Any]:
         return {
             "outbox_id": self.entry_id,
             "skip_keys": self.skip_keys,
@@ -213,7 +216,7 @@ async def _handle_booking_expired_cancelled(ctx: OutboxDispatchContext) -> None:
     )
 
 
-_EVENT_HANDLERS: Dict[str, EventHandler] = {
+_EVENT_HANDLERS: dict[str, EventHandler] = {
     "booking_created": _handle_booking_created,
     "manual_booking_created": _handle_manual_booking_created,
     "booking_confirmed": _handle_booking_confirmed,
@@ -229,7 +232,7 @@ _EVENT_HANDLERS: Dict[str, EventHandler] = {
 }
 
 
-async def _load_outbox_entry(session: AsyncSession, entry_id: int) -> Optional[NotificationOutbox]:
+async def _load_outbox_entry(session: AsyncSession, entry_id: int) -> NotificationOutbox | None:
     return (
         await session.execute(
             select(NotificationOutbox)
@@ -239,7 +242,7 @@ async def _load_outbox_entry(session: AsyncSession, entry_id: int) -> Optional[N
     ).scalar_one_or_none()
 
 
-async def _load_booking_for_outbox(session: AsyncSession, booking_id: int) -> Optional[Booking]:
+async def _load_booking_for_outbox(session: AsyncSession, booking_id: int) -> Booking | None:
     return (
         await session.execute(
             select(Booking)
@@ -328,7 +331,7 @@ async def _process_outbox_entry(
 async def _release_failed_outbox_entry(
     session: AsyncSession,
     entry_id: int,
-    lease_until: Optional[datetime],
+    lease_until: datetime | None,
     err: Exception,
 ) -> None:
     try:

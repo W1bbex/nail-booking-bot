@@ -1,8 +1,12 @@
 """Transactional outbox persistence, lease claiming, and delivery outcome sync."""
+
+from __future__ import annotations
+
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.engine import CursorResult
@@ -37,16 +41,16 @@ class OutboxDeliveryOutcome:
     """Structured delivery outcome recorded into a NotificationOutbox entry."""
 
     errors: Sequence[str]
-    handled_keys: Optional[Set[str]] = None
-    permanent_errors: Optional[Sequence[str]] = None
-    retry_after: Optional[int] = None
-    expected_lease: Optional[datetime] = None
+    handled_keys: set[str] | None = None
+    permanent_errors: Sequence[str] | None = None
+    retry_after: int | None = None
+    expected_lease: datetime | None = None
     max_attempts: int = 10
 
 
 def _utc_now_naive() -> datetime:
     """Return current UTC time as a naive datetime matching SQLite DateTime columns."""
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _due_outbox_clause(now: datetime) -> Any:
@@ -79,7 +83,7 @@ async def claim_outbox_with_lease(
     outbox_id: int,
     *,
     lease_seconds: int = OUTBOX_LEASE_SECONDS,
-) -> Optional[datetime]:
+) -> datetime | None:
     """Atomically claim a due/expired NotificationOutbox row and return its lease deadline."""
     now = _utc_now_naive()
     lease_until = now + timedelta(seconds=lease_seconds)
@@ -114,9 +118,9 @@ async def claim_outbox_entry(
 
 async def claim_outbox_lease_if_needed(
     session: AsyncSession,
-    outbox_id: Optional[int],
+    outbox_id: int | None,
     already_claimed: bool,
-) -> Tuple[bool, Optional[datetime]]:
+) -> tuple[bool, datetime | None]:
     if outbox_id is not None and not already_claimed:
         lease_until = await claim_outbox_with_lease(session, outbox_id)
         return lease_until is not None, lease_until
@@ -125,7 +129,7 @@ async def claim_outbox_lease_if_needed(
 
 async def claim_outbox_if_needed(
     session: AsyncSession,
-    outbox_id: Optional[int],
+    outbox_id: int | None,
     already_claimed: bool,
 ) -> bool:
     claimed, _lease = await claim_outbox_lease_if_needed(session, outbox_id, already_claimed)
@@ -136,7 +140,7 @@ async def fetch_due_outbox_entries(
     session: AsyncSession,
     *,
     limit: int = 20,
-) -> List[NotificationOutbox]:
+) -> list[NotificationOutbox]:
     """Select due pending or expired-lease NotificationOutbox entries ordered by ID."""
     now = _utc_now_naive()
     rows = (
@@ -156,11 +160,11 @@ async def mark_outbox_terminal(
     outbox_id: int,
     *,
     status: str,
-    last_error: Optional[str] = None,
-    expected_lease: Optional[datetime] = None,
+    last_error: str | None = None,
+    expected_lease: datetime | None = None,
 ) -> bool:
     """Atomically transition a NotificationOutbox entry to a terminal status such as skipped or failed."""
-    conditions: List[Any] = [NotificationOutbox.id == outbox_id]
+    conditions: list[Any] = [NotificationOutbox.id == outbox_id]
     if expected_lease is not None:
         exp_lease = expected_lease.replace(tzinfo=None)
         conditions.extend(
@@ -192,7 +196,7 @@ async def enqueue_notification(
     session: AsyncSession,
     event_type: str,
     booking_id: int,
-    payload: Optional[Dict[str, Any]] = None,
+    payload: dict[str, Any] | None = None,
 ) -> NotificationOutbox:
     """Persist a pending notification event in the transactional outbox."""
     entry = NotificationOutbox(
@@ -208,10 +212,10 @@ async def enqueue_notification(
 
 async def _load_outbox_row_for_sync(
     session: AsyncSession,
-    booking_id: Optional[int],
+    booking_id: int | None,
     event_type: str,
-    outbox_id: Optional[int],
-) -> Optional[NotificationOutbox]:
+    outbox_id: int | None,
+) -> NotificationOutbox | None:
     if outbox_id is not None:
         return (
             await session.execute(
@@ -234,7 +238,7 @@ async def _load_outbox_row_for_sync(
     ).scalars().first()
 
 
-def _lease_matches(row: NotificationOutbox, exp_lease: Optional[datetime]) -> bool:
+def _lease_matches(row: NotificationOutbox, exp_lease: datetime | None) -> bool:
     if exp_lease is None:
         return True
     cur_lease = row.next_attempt_at.replace(tzinfo=None) if row.next_attempt_at is not None else None
@@ -242,10 +246,10 @@ def _lease_matches(row: NotificationOutbox, exp_lease: Optional[datetime]) -> bo
 
 
 def _merge_delivery_payload(
-    raw_json: Optional[str],
-    handled_keys: Optional[Set[str]],
-    permanent_errors: Optional[Sequence[str]],
-) -> Tuple[Dict[str, Any], bool, List[str]]:
+    raw_json: str | None,
+    handled_keys: set[str] | None,
+    permanent_errors: Sequence[str] | None,
+) -> tuple[dict[str, Any], bool, list[str]]:
     payload, valid_payload = parse_outbox_payload(raw_json)
     payload_changed = not valid_payload
 
@@ -278,15 +282,15 @@ def _merge_delivery_payload(
 def _build_sync_update_values(
     row: NotificationOutbox,
     outcome: OutboxDeliveryOutcome,
-    stored_perm: List[str],
-    payload: Dict[str, Any],
+    stored_perm: list[str],
+    payload: dict[str, Any],
     payload_changed: bool,
     now: datetime,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     errors = outcome.errors
     permanent_errors = outcome.permanent_errors
     all_errors = list(errors) + stored_perm
-    update_values: Dict[str, Any] = {}
+    update_values: dict[str, Any] = {}
     if payload_changed:
         update_values["payload_json"] = json.dumps(payload, ensure_ascii=False)
 
@@ -328,11 +332,11 @@ def _build_sync_update_values(
 
 async def sync_outbox_delivery_outcome(
     session: AsyncSession,
-    booking_id: Optional[int],
+    booking_id: int | None,
     event_type: str,
     outcome: OutboxDeliveryOutcome,
     *,
-    outbox_id: Optional[int] = None,
+    outbox_id: int | None = None,
 ) -> bool:
     """Update outbox delivery status, handled_keys deduplication state, and retry backoff atomically."""
     if not booking_id and outbox_id is None:
@@ -360,7 +364,7 @@ async def sync_outbox_delivery_outcome(
     )
 
     target_id = row.id
-    where_clauses: List[Any] = [NotificationOutbox.id == target_id]
+    where_clauses: list[Any] = [NotificationOutbox.id == target_id]
     if exp_lease is not None:
         where_clauses.extend(
             [
@@ -385,15 +389,15 @@ async def sync_outbox_delivery_outcome(
 
 async def sync_outbox_delivery(
     session: AsyncSession,
-    booking_id: Optional[int],
+    booking_id: int | None,
     event_type: str,
-    errors: List[str],
+    errors: list[str],
     *,
-    outbox_id: Optional[int] = None,
-    handled_keys: Optional[Set[str]] = None,
-    permanent_errors: Optional[List[str]] = None,
-    retry_after: Optional[int] = None,
-    expected_lease: Optional[datetime] = None,
+    outbox_id: int | None = None,
+    handled_keys: set[str] | None = None,
+    permanent_errors: list[str] | None = None,
+    retry_after: int | None = None,
+    expected_lease: datetime | None = None,
     max_attempts: int = 10,
 ) -> bool:
     """Update outbox delivery status, handled_keys deduplication state, and retry backoff atomically."""

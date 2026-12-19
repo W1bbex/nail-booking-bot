@@ -1,14 +1,19 @@
 """Keyed async locking and SQLite BEGIN IMMEDIATE transaction helpers."""
+
+from __future__ import annotations
+
 import asyncio
 import random
 import sqlite3
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date
-from typing import AsyncGenerator, Optional, Sequence
+from typing import Any
 from weakref import WeakKeyDictionary, WeakSet, WeakValueDictionary
 
 from sqlalchemy import Engine, event, select
+from sqlalchemy.engine import Connection, ExecutionContext
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import selectinload
@@ -41,7 +46,7 @@ def configure_sqlite_engine(
     _CONFIGURED_ENGINES.add(sync_engine)
 
     @event.listens_for(sync_engine, "connect")
-    def _on_sqlite_connect(dbapi_connection, _connection_record) -> None:
+    def _on_sqlite_connect(dbapi_connection: Any, _connection_record: Any) -> None:
         if enable_immediate:
             dbapi_connection.isolation_level = None
         cursor = dbapi_connection.cursor()
@@ -55,7 +60,7 @@ def configure_sqlite_engine(
     if enable_immediate:
 
         @event.listens_for(sync_engine, "begin")
-        def _on_sqlite_begin(conn) -> None:
+        def _on_sqlite_begin(conn: Connection) -> None:
             mode = conn.get_execution_options().get("sqlite_begin_mode")
             effective_mode = "IMMEDIATE" if mode == "IMMEDIATE" else "DEFERRED"
             stmt = "BEGIN IMMEDIATE" if effective_mode == "IMMEDIATE" else "BEGIN"
@@ -65,7 +70,12 @@ def configure_sqlite_engine(
 
         @event.listens_for(sync_engine, "before_cursor_execute")
         def _on_sqlite_before_execute(
-            conn, _cursor, statement, _parameters, _context, _executemany
+            conn: Connection,
+            _cursor: Any,
+            statement: str,
+            _parameters: Any,
+            _context: ExecutionContext | None,
+            _executemany: bool,
         ) -> None:
             if not conn.in_transaction():
                 return
@@ -99,7 +109,7 @@ class _LoopTransactionState:
 class _ExclusiveLockProxy:
     """Compatibility wrapper exposing asyncio.Lock-like methods over the exclusive RW gate."""
 
-    def __init__(self, manager: "KeyedAsyncLockManager") -> None:
+    def __init__(self, manager: KeyedAsyncLockManager) -> None:
         self._manager = manager
 
     def locked(self) -> bool:
@@ -112,7 +122,7 @@ class _ExclusiveLockProxy:
     def release(self) -> None:
         self._manager.release_exclusive()
 
-    async def __aenter__(self) -> "_ExclusiveLockProxy":
+    async def __aenter__(self) -> _ExclusiveLockProxy:
         await self._manager.acquire_exclusive()
         return self
 
@@ -331,7 +341,7 @@ async def serializable_write(
             raise
 
 
-async def _peek_booking_date(session: AsyncSession, booking_id: int) -> Optional[date]:
+async def _peek_booking_date(session: AsyncSession, booking_id: int) -> date | None:
     stmt = select(Booking.booking_date).where(Booking.id == booking_id)
     bind = session.bind
     if not session.in_transaction() and isinstance(bind, AsyncEngine):
@@ -346,7 +356,7 @@ async def booking_record_write(
     booking_id: int,
     *,
     extra_dates: Sequence[date] = (),
-) -> AsyncGenerator[Optional[Booking], None]:
+) -> AsyncGenerator[Booking | None, None]:
     """Lock the booking's date(s), start an IMMEDIATE transaction, and load fresh ORM relations."""
     if _is_static_pool_sqlite(session):
         async with serializable_write(session, exclusive=True):

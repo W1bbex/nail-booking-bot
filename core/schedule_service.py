@@ -1,7 +1,9 @@
+from __future__ import annotations
+
 import hashlib
 import sqlite3
 from datetime import date, datetime, time
-from typing import Any, List, Optional, Tuple
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -27,8 +29,8 @@ logger = setup_logger("schedule_service")
 async def get_masters_sorted_by_daily_load(
     session: AsyncSession,
     target_date: date,
-    exclude_booking_id: Optional[int] = None,
-) -> List[Master]:
+    exclude_booking_id: int | None = None,
+) -> list[Master]:
     masters_res = await session.execute(
         select(Master)
         .where(Master.is_active.is_(True), Master.archived_at.is_(None))
@@ -56,9 +58,9 @@ async def get_free_active_masters(
     booking_date: date,
     start_time: time,
     end_time: time,
-    exclude_ids: Optional[List[int]] = None,
-    exclude_booking_id: Optional[int] = None,
-) -> List[Master]:
+    exclude_ids: list[int] | None = None,
+    exclude_booking_id: int | None = None,
+) -> list[Master]:
     exclude_set = set(exclude_ids or [])
     all_sorted = await get_masters_sorted_by_daily_load(
         session, booking_date, exclude_booking_id=exclude_booking_id
@@ -102,7 +104,7 @@ async def get_free_active_masters(
 async def get_day_schedule(
     session: AsyncSession,
     target_date: date,
-) -> Tuple[List[Booking], List[BlockedInterval]]:
+) -> tuple[list[Booking], list[BlockedInterval]]:
     """Fetch all bookings and blocked intervals for a single salon date."""
     res_bookings = await session.execute(
         select(Booking)
@@ -132,9 +134,9 @@ async def block_time_interval(
     block_date: date,
     start_time: time,
     end_time: time,
-    reason: Optional[str] = "Технический перерыв",
-    admin_telegram_id: Optional[int] = None,
-    now_override: Optional[datetime] = None,
+    reason: str | None = "Технический перерыв",
+    admin_telegram_id: int | None = None,
+    now_override: datetime | None = None,
 ) -> BlockedInterval:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Блокировка времени доступна только администраторам")
@@ -214,10 +216,10 @@ async def block_all_masters_time_interval(
     block_date: date,
     start_time: time,
     end_time: time,
-    reason: Optional[str] = "Технический перерыв",
-    admin_telegram_id: Optional[int] = None,
-    now_override: Optional[datetime] = None,
-) -> List[BlockedInterval]:
+    reason: str | None = "Технический перерыв",
+    admin_telegram_id: int | None = None,
+    now_override: datetime | None = None,
+) -> list[BlockedInterval]:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Блокировка времени доступна только администраторам")
 
@@ -311,7 +313,7 @@ def build_block_fingerprint(interval: Any) -> str:
 async def get_blocked_interval_by_id(
     session: AsyncSession,
     interval_id: int,
-) -> Optional[BlockedInterval]:
+) -> BlockedInterval | None:
     res = await session.execute(
         select(BlockedInterval)
         .options(selectinload(BlockedInterval.master))
@@ -323,10 +325,10 @@ async def get_blocked_interval_by_id(
 async def unblock_time_interval(
     session: AsyncSession,
     interval_id: int,
-    admin_telegram_id: Optional[int] = None,
+    admin_telegram_id: int | None = None,
     *,
-    expected_date: Optional[date] = None,
-    expected_token: Optional[str] = None,
+    expected_date: date | None = None,
+    expected_token: str | None = None,
 ) -> BlockedInterval:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Разблокировка времени доступна только администраторам")
@@ -370,10 +372,10 @@ async def unblock_time_interval(
 
 async def get_blocked_intervals(
     session: AsyncSession,
-    target_date: Optional[date] = None,
-    master_id: Optional[int] = None,
-    min_date: Optional[date] = None,
-) -> List[BlockedInterval]:
+    target_date: date | None = None,
+    master_id: int | None = None,
+    min_date: date | None = None,
+) -> list[BlockedInterval]:
     stmt = (
         select(BlockedInterval)
         .options(selectinload(BlockedInterval.master))

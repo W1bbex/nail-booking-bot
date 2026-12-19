@@ -1,6 +1,9 @@
+from __future__ import annotations
+
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,13 +35,13 @@ async def notify_client_accepted_any_master(
     bot: Any,
     booking: Booking,
     *,
-    exclude_ids: Optional[List[int]] = None,
+    exclude_ids: list[int] | None = None,
     sync_cards: bool = True,
     dedup_sent: bool = False,
-    outbox_id: Optional[int] = None,
-    skip_keys: Optional[Set[Any]] = None,
+    outbox_id: int | None = None,
+    skip_keys: set[Any] | None = None,
     _already_claimed: bool = False,
-    _claimed_lease: Optional[datetime] = None,
+    _claimed_lease: datetime | None = None,
 ) -> None:
     """Sync cards and broadcast open booking to remaining free masters."""
 
@@ -73,10 +76,10 @@ async def notify_master_claimed(
     claimer_telegram_id: int = 0,
     sync_cards: bool = True,
     dedup_sent: bool = False,
-    outbox_id: Optional[int] = None,
-    skip_keys: Optional[Set[Any]] = None,
+    outbox_id: int | None = None,
+    skip_keys: set[Any] | None = None,
     _already_claimed: bool = False,
-    _claimed_lease: Optional[datetime] = None,
+    _claimed_lease: datetime | None = None,
 ) -> None:
     """Notify client and peer admins when a master claims a broadcast booking."""
 
@@ -118,10 +121,10 @@ async def notify_master_declined(
     master_name: str,
     sync_cards: bool = True,
     dedup_sent: bool = False,
-    outbox_id: Optional[int] = None,
-    skip_keys: Optional[Set[Any]] = None,
+    outbox_id: int | None = None,
+    skip_keys: set[Any] | None = None,
     _already_claimed: bool = False,
-    _claimed_lease: Optional[datetime] = None,
+    _claimed_lease: datetime | None = None,
 ) -> None:
     """Dispatch notifications for declined_specific, declined_any, and all_declined flows."""
 
@@ -174,14 +177,14 @@ async def notify_booking_awaiting_broadcast(
     bot: Any,
     booking: Booking,
     *,
-    free_masters: Optional[List[Any]] = None,
-    exclude_ids: Optional[List[int]] = None,
+    free_masters: list[Any] | None = None,
+    exclude_ids: list[int] | None = None,
     sync_cards: bool = True,
     dedup_sent: bool = False,
-    outbox_id: Optional[int] = None,
-    skip_keys: Optional[Set[Any]] = None,
+    outbox_id: int | None = None,
+    skip_keys: set[Any] | None = None,
     _already_claimed: bool = False,
-    _claimed_lease: Optional[datetime] = None,
+    _claimed_lease: datetime | None = None,
 ) -> None:
     """Sync cards and broadcast an expired awaiting_client_choice booking to free masters."""
 
@@ -217,14 +220,14 @@ async def notify_booking_auto_assigned(
     booking: Booking,
     *,
     best_master: Any = None,
-    client_telegram_id: Optional[int] = None,
-    master_name: Optional[str] = None,
+    client_telegram_id: int | None = None,
+    master_name: str | None = None,
     sync_cards: bool = True,
     dedup_sent: bool = False,
-    outbox_id: Optional[int] = None,
-    skip_keys: Optional[Set[Any]] = None,
+    outbox_id: int | None = None,
+    skip_keys: set[Any] | None = None,
     _already_claimed: bool = False,
-    _claimed_lease: Optional[datetime] = None,
+    _claimed_lease: datetime | None = None,
 ) -> None:
     """Notify auto-assigned master, client, and admins upon assignment timeout."""
 
@@ -279,10 +282,10 @@ async def notify_booking_expired_cancelled(
     *,
     sync_cards: bool = True,
     dedup_sent: bool = False,
-    outbox_id: Optional[int] = None,
-    skip_keys: Optional[Set[Any]] = None,
+    outbox_id: int | None = None,
+    skip_keys: set[Any] | None = None,
     _already_claimed: bool = False,
-    _claimed_lease: Optional[datetime] = None,
+    _claimed_lease: datetime | None = None,
 ) -> None:
     """Notify client and admins when an expired booking is cancelled."""
 
@@ -318,7 +321,7 @@ async def notify_booking_expired_cancelled(
 
 
 _ExpiredDispatcher = Callable[
-    [AsyncSession, Any, Booking, Dict[str, Any], Optional[int]],
+    [AsyncSession, Any, Booking, dict[str, Any], int | None],
     Awaitable[None],
 ]
 
@@ -327,8 +330,8 @@ async def _dispatch_expired_awaiting(
     session: AsyncSession,
     bot: Any,
     booking: Booking,
-    payload: Dict[str, Any],
-    outbox_id: Optional[int],
+    payload: dict[str, Any],
+    outbox_id: int | None,
 ) -> None:
     await notify_booking_awaiting_broadcast(
         session,
@@ -344,8 +347,8 @@ async def _dispatch_expired_auto_assigned(
     session: AsyncSession,
     bot: Any,
     booking: Booking,
-    payload: Dict[str, Any],
-    outbox_id: Optional[int],
+    payload: dict[str, Any],
+    outbox_id: int | None,
 ) -> None:
     await notify_booking_auto_assigned(
         session,
@@ -362,8 +365,8 @@ async def _dispatch_expired_cancelled(
     session: AsyncSession,
     bot: Any,
     booking: Booking,
-    _payload: Dict[str, Any],
-    outbox_id: Optional[int],
+    _payload: dict[str, Any],
+    outbox_id: int | None,
 ) -> None:
     await notify_booking_expired_cancelled(
         session,
@@ -373,7 +376,7 @@ async def _dispatch_expired_cancelled(
     )
 
 
-_EXPIRED_DISPATCHERS: Dict[str, _ExpiredDispatcher] = {
+_EXPIRED_DISPATCHERS: dict[str, _ExpiredDispatcher] = {
     "booking_awaiting_broadcast": _dispatch_expired_awaiting,
     "booking_auto_assigned": _dispatch_expired_auto_assigned,
     "booking_expired_cancelled": _dispatch_expired_cancelled,
@@ -383,7 +386,7 @@ _EXPIRED_DISPATCHERS: Dict[str, _ExpiredDispatcher] = {
 async def dispatch_expired_booking_notifications(
     session: AsyncSession,
     bot: Any,
-    notifications_to_send: List[Tuple[str, Dict[str, Any]]],
+    notifications_to_send: list[tuple[str, dict[str, Any]]],
 ) -> None:
     """Dispatch notifications scheduled by expired booking watchdog sweeps."""
     if not bot or not notifications_to_send:

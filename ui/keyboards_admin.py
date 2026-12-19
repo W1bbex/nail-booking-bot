@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from datetime import date, timedelta
-from typing import Any, Optional
+from typing import Any
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
@@ -31,7 +33,7 @@ def admin_cancel_confirmation_keyboard(booking_id: int, back_target: str = "toda
 
 def admin_unblock_confirmation_keyboard(
     block_id: int,
-    token: Optional[str] = None,
+    token: str | None = None,
 ) -> InlineKeyboardMarkup:
     confirm_cb = f"admin_unblock:{block_id}:{token}:confirm" if token else f"admin_unblock:{block_id}:confirm"
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -156,7 +158,7 @@ def admin_booking_keyboard(
     booking_id: int,
     status: str,
     back_target: str = "today",
-    client_telegram_id: Optional[int] = None,
+    client_telegram_id: int | None = None,
 ) -> InlineKeyboardMarkup:
     rows = []
     if status == "pending":
@@ -240,7 +242,7 @@ def admin_reassign_keyboard(booking_id: int, masters: list, back_target: str = "
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def admin_notification_keyboard(booking_id: int, client_telegram_id: Optional[int] = None) -> InlineKeyboardMarkup:
+def admin_notification_keyboard(booking_id: int, client_telegram_id: int | None = None) -> InlineKeyboardMarkup:
     rows = [
         [
             InlineKeyboardButton(

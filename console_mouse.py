@@ -1,4 +1,7 @@
 """Mouse and keyboard input for a Windows console menu."""
+
+from __future__ import annotations
+
 import ctypes
 import sys
 from ctypes import wintypes
@@ -57,7 +60,7 @@ class ConsoleInput:
     output: Any
     mode: wintypes.DWORD
 
-    def __enter__(self):
+    def __enter__(self) -> ConsoleInput:
         if sys.platform != "win32":
             raise OSError("Windows console input is supported on win32 only")
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -75,14 +78,14 @@ class ConsoleInput:
         self.enable_mouse()
         return self
 
-    def enable_mouse(self):
+    def enable_mouse(self) -> None:
         if sys.platform != "win32":
             raise OSError("Windows console input is supported on win32 only")
         mode = (self.mode.value | 0x0080 | 0x0010) & ~(0x0040 | 0x0200)
         if not self.kernel.SetConsoleMode(self.input, mode):
             raise OSError(ctypes.get_last_error(), "Cannot enable console mouse input")
 
-    def __exit__(self, *_args):
+    def __exit__(self, *_args: object) -> None:
         if sys.platform == "win32":
             self.kernel.SetConsoleMode(self.input, self.mode.value)
 

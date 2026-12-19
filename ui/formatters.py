@@ -1,15 +1,16 @@
+from __future__ import annotations
+
 import html
 import re
 from datetime import date, time
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import Optional
 
 from ui.icons import STATUS_BADGES
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
-def clip_text(text: Optional[str], max_len: int) -> str:
+def clip_text(text: str | None, max_len: int) -> str:
     """Slice plain text cleanly before HTML escaping."""
     if not text or max_len <= 0:
         return ""
@@ -37,7 +38,7 @@ def clamp_telegram_html(text: str, limit: int = 4096) -> str:
     return html.escape(plain[:1], quote=False)[:limit]
 
 
-def escape(text: Optional[str]) -> str:
+def escape(text: str | None) -> str:
     if not text:
         return ""
     return html.escape(str(text), quote=False)

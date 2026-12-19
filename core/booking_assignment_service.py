@@ -1,6 +1,8 @@
 """Compatibility facade re-exporting master action and booking reassignment services."""
+
+from __future__ import annotations
+
 from datetime import date, datetime, time
-from typing import Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,8 +50,8 @@ __all__ = [
 def get_master_decline_block_reason(
     booking: Booking,
     *,
-    now_salon: Optional[datetime] = None,
-) -> Optional[str]:
+    now_salon: datetime | None = None,
+) -> str | None:
     return _get_master_decline_block_reason(
         booking, now_salon=now_salon if now_salon is not None else get_salon_now()
     )
@@ -58,7 +60,7 @@ def get_master_decline_block_reason(
 def is_booking_declinable_now(
     booking: Booking,
     *,
-    now_salon: Optional[datetime] = None,
+    now_salon: datetime | None = None,
 ) -> bool:
     return _is_booking_declinable_now(
         booking, now_salon=now_salon if now_salon is not None else get_salon_now()
@@ -71,7 +73,7 @@ async def claim_booking_by_master(
     master_telegram_id: int,
     *,
     enqueue_outbox: bool = True,
-    now_salon: Optional[datetime] = None,
+    now_salon: datetime | None = None,
 ) -> MasterActionResult:
     return await _claim_booking_by_master(
         session,
@@ -88,8 +90,8 @@ async def decline_booking_by_master(
     master_telegram_id: int,
     *,
     enqueue_outbox: bool = True,
-    expected_version: Optional[str] = None,
-    now_salon: Optional[datetime] = None,
+    expected_version: str | None = None,
+    now_salon: datetime | None = None,
 ) -> MasterActionResult:
     return await _decline_booking_by_master(
         session,
@@ -107,7 +109,7 @@ async def client_accept_any_master(
     client_telegram_id: int,
     *,
     enqueue_outbox: bool = True,
-    now_salon: Optional[datetime] = None,
+    now_salon: datetime | None = None,
 ) -> MasterActionResult:
     return await _client_accept_any_master(
         session,
@@ -125,7 +127,7 @@ async def admin_reassign_booking(
     admin_telegram_id: int,
     *,
     enqueue_outbox: bool = True,
-    now_salon: Optional[datetime] = None,
+    now_salon: datetime | None = None,
 ) -> BookingMutationResult:
     return await _admin_reassign_booking(
         session,
@@ -143,7 +145,7 @@ async def client_reassign_booking_from_request(
     request: BookingRequest,
     *,
     enqueue_outbox: bool = True,
-    now_salon: Optional[datetime] = None,
+    now_salon: datetime | None = None,
 ) -> BookingMutationResult:
     return await _client_reassign_booking_from_request(
         session,
@@ -165,11 +167,11 @@ async def client_reassign_booking(
     start_time: time,
     client_name: str,
     client_phone: str,
-    comment: Optional[str] = None,
+    comment: str | None = None,
     enqueue_outbox: bool = True,
-    expected_price: Optional[float] = None,
-    expected_duration_minutes: Optional[int] = None,
-    now_salon: Optional[datetime] = None,
+    expected_price: float | None = None,
+    expected_duration_minutes: int | None = None,
+    now_salon: datetime | None = None,
 ) -> BookingMutationResult:
     return await _client_reassign_booking(
         session,

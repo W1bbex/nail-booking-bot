@@ -1,5 +1,6 @@
+from __future__ import annotations
+
 import html
-from typing import Optional, Tuple
 
 from core.models import Booking, get_booking_duration_minutes
 from ui.dashboards import admin_booking_card, get_booking_price
@@ -18,7 +19,7 @@ def master_claim_summary(booking: Booking) -> str:
     )
 
 
-def format_booking_summary_fields(booking: Booking) -> Tuple[str, str, str, str, str]:
+def format_booking_summary_fields(booking: Booking) -> tuple[str, str, str, str, str]:
     """Escape master, client, phone, date, and time fields for HTML messages."""
     master_name = html.escape(clip_text(booking.master.full_name, 80)) if booking.master else "Мастер"
     raw_name = (
@@ -118,7 +119,7 @@ def render_master_claim_sync_text(
     *,
     is_assigned_chat: bool,
     claim_summary: str,
-) -> Tuple[str, Optional[str]]:
+) -> tuple[str, str | None]:
     """Return rendered HTML text and keyboard kind ('assigned', 'claim', or None) for a master claim card."""
     if booking.status == "confirmed":
         if is_assigned_chat:

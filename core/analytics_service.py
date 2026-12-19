@@ -3,8 +3,12 @@ Analytics and financial statistics calculation service.
 Pure domain logic: calculating daily/period revenue, occupancy, average check,
 and booking status breakdown.
 """
+
+from __future__ import annotations
+
+from collections.abc import Sequence
 from decimal import Decimal
-from typing import Any, Dict, Sequence
+from typing import Any
 
 from core.models import Booking, to_money
 
@@ -14,7 +18,7 @@ def _booking_price_decimal(booking: Booking) -> Decimal:
     return to_money(raw)
 
 
-def calculate_schedule_stats(bookings: Sequence[Booking]) -> Dict[str, Any]:
+def calculate_schedule_stats(bookings: Sequence[Booking]) -> dict[str, Any]:
     """
     Computes revenue and status breakdown for a list of bookings.
     Uses snapshotted booking price when available, falling back to service catalog price.

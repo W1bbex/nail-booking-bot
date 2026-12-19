@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from datetime import datetime
-from typing import Any, List, Optional, Set
+from typing import Any
 
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,14 +22,14 @@ async def notify_booking_created(
     bot: Any,
     booking: Booking,
     *,
-    client_telegram_id: Optional[int] = None,
+    client_telegram_id: int | None = None,
     sync_cards: bool = False,
-    exclude_ids: Optional[List[int]] = None,
+    exclude_ids: list[int] | None = None,
     dedup_sent: bool = False,
-    outbox_id: Optional[int] = None,
-    skip_keys: Optional[Set[Any]] = None,
+    outbox_id: int | None = None,
+    skip_keys: set[Any] | None = None,
     _already_claimed: bool = False,
-    _claimed_lease: Optional[datetime] = None,
+    _claimed_lease: datetime | None = None,
 ) -> None:
     """Notify admins, target/free masters, and client about a newly created booking."""
 
@@ -82,10 +84,10 @@ async def notify_booking_confirmed(
     booking: Booking,
     *,
     sync_cards: bool = True,
-    outbox_id: Optional[int] = None,
-    skip_keys: Optional[Set[Any]] = None,
+    outbox_id: int | None = None,
+    skip_keys: set[Any] | None = None,
     _already_claimed: bool = False,
-    _claimed_lease: Optional[datetime] = None,
+    _claimed_lease: datetime | None = None,
 ) -> None:
     """Sync tracked cards (if requested) and notify client about booking confirmation."""
 
@@ -127,10 +129,10 @@ async def notify_booking_cancelled(
     alert_admins: bool = False,
     alert_client: bool = True,
     sync_cards: bool = True,
-    outbox_id: Optional[int] = None,
-    skip_keys: Optional[Set[Any]] = None,
+    outbox_id: int | None = None,
+    skip_keys: set[Any] | None = None,
     _already_claimed: bool = False,
-    _claimed_lease: Optional[datetime] = None,
+    _claimed_lease: datetime | None = None,
 ) -> None:
     """Sync tracked cards and alert admins/client about booking cancellation."""
 
@@ -163,12 +165,12 @@ async def notify_manual_booking_created(
     bot: Any,
     booking: Booking,
     *,
-    actor_admin_id: Optional[int] = None,
+    actor_admin_id: int | None = None,
     dedup_sent: bool = False,
-    outbox_id: Optional[int] = None,
-    skip_keys: Optional[Set[Any]] = None,
+    outbox_id: int | None = None,
+    skip_keys: set[Any] | None = None,
     _already_claimed: bool = False,
-    _claimed_lease: Optional[datetime] = None,
+    _claimed_lease: datetime | None = None,
 ) -> None:
     """Notify peer admins and assigned master about an admin-created confirmed booking."""
 
@@ -204,10 +206,10 @@ async def notify_booking_reassigned(
     *,
     sync_cards: bool = True,
     dedup_sent: bool = False,
-    outbox_id: Optional[int] = None,
-    skip_keys: Optional[Set[Any]] = None,
+    outbox_id: int | None = None,
+    skip_keys: set[Any] | None = None,
     _already_claimed: bool = False,
-    _claimed_lease: Optional[datetime] = None,
+    _claimed_lease: datetime | None = None,
 ) -> None:
     """Notify newly assigned master, client, and sync existing booking cards."""
 
@@ -241,10 +243,10 @@ async def notify_booking_completed(
     booking: Booking,
     *,
     sync_cards: bool = True,
-    outbox_id: Optional[int] = None,
-    skip_keys: Optional[Set[Any]] = None,
+    outbox_id: int | None = None,
+    skip_keys: set[Any] | None = None,
     _already_claimed: bool = False,
-    _claimed_lease: Optional[datetime] = None,
+    _claimed_lease: datetime | None = None,
 ) -> None:
     """Sync tracked booking cards when a booking is marked as completed."""
 

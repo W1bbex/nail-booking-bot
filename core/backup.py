@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import os
 import sqlite3
@@ -5,7 +7,7 @@ import tempfile
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from core.config import DATA_DIR, DB_PATH
 from core.logger import setup_logger
@@ -16,7 +18,7 @@ DEFAULT_MAX_BACKUPS = 7
 BACKUP_DIR = DATA_DIR / "backups"
 
 
-def cleanup_old_backups(backup_dir: Path | str, max_backups: int = DEFAULT_MAX_BACKUPS) -> List[Path]:
+def cleanup_old_backups(backup_dir: Path | str, max_backups: int = DEFAULT_MAX_BACKUPS) -> list[Path]:
     """
     Scans backup_dir for studio_*.db files and removes the oldest ones
     if the total count exceeds max_backups. Prevents unbounded storage growth ("матрёшка").
@@ -26,7 +28,7 @@ def cleanup_old_backups(backup_dir: Path | str, max_backups: int = DEFAULT_MAX_B
         return []
 
     # Only match single-level flat backup files with resilient stat()
-    backup_entries: List[tuple[Path, float]] = []
+    backup_entries: list[tuple[Path, float]] = []
     for p in backup_path.glob("studio_*.db"):
         try:
             if not p.is_file():
@@ -38,7 +40,7 @@ def cleanup_old_backups(backup_dir: Path | str, max_backups: int = DEFAULT_MAX_B
     backup_entries.sort(key=lambda item: item[1], reverse=True)
     backups = [item[0] for item in backup_entries]
 
-    removed: List[Path] = []
+    removed: list[Path] = []
     if len(backups) > max_backups:
         for old in backups[max_backups:]:
             try:
@@ -52,10 +54,10 @@ def cleanup_old_backups(backup_dir: Path | str, max_backups: int = DEFAULT_MAX_B
 
 
 def backup_sqlite_database(
-    db_path: Optional[Path | str] = None,
-    backup_dir: Optional[Path | str] = None,
+    db_path: Path | str | None = None,
+    backup_dir: Path | str | None = None,
     max_backups: int = DEFAULT_MAX_BACKUPS,
-) -> Optional[Path]:
+) -> Path | None:
     """
     Creates a consistent SQLite online snapshot using sqlite3.Connection.backup()
     without blocking WAL writers or risking page corruption.
@@ -68,7 +70,7 @@ def backup_sqlite_database(
         logger.debug(f"Source database does not exist or is empty: {src_file}")
         return None
 
-    tmp_path: Optional[Path] = None
+    tmp_path: Path | None = None
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -113,7 +115,7 @@ def backup_sqlite_database(
     return dest_file
 
 
-def get_backup_stats(backup_dir: Optional[Path | str] = None) -> Dict[str, Any]:
+def get_backup_stats(backup_dir: Path | str | None = None) -> dict[str, Any]:
     """
     Returns summary info about stored backups.
     """
@@ -121,7 +123,7 @@ def get_backup_stats(backup_dir: Optional[Path | str] = None) -> Dict[str, Any]:
     if not dest_dir.exists():
         return {"count": 0, "total_kb": 0.0, "latest": None, "backups": []}
 
-    stat_entries: List[tuple[Path, float, int]] = []
+    stat_entries: list[tuple[Path, float, int]] = []
     for p in dest_dir.glob("studio_*.db"):
         try:
             if not p.is_file():
@@ -164,7 +166,7 @@ async def database_backup_loop(
     # Initial safety backup on startup (delayed 5s to allow DB init to complete)
     try:
         await asyncio.wait_for(stop_event.wait(), timeout=5.0)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         pass
 
     if not stop_event.is_set():
@@ -177,7 +179,7 @@ async def database_backup_loop(
     while not stop_event.is_set():
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             if not stop_event.is_set():
                 try:
                     await asyncio.to_thread(backup_sqlite_database, max_backups=max_backups)

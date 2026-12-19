@@ -1,4 +1,7 @@
 """Validate a bot and identify its owner during interactive setup."""
+
+from __future__ import annotations
+
 import json
 import sys
 import time

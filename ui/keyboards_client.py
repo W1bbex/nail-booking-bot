@@ -1,4 +1,4 @@
-from typing import Optional
+from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
@@ -7,7 +7,7 @@ from core.models import build_booking_version_token
 from ui.icons import ICONS
 
 
-def client_main_keyboard(is_admin: bool = False, webapp_url: Optional[str] = None) -> InlineKeyboardMarkup:
+def client_main_keyboard(is_admin: bool = False, webapp_url: str | None = None) -> InlineKeyboardMarkup:
     url = webapp_url or settings.public_url
     miniapp_url = f"{url.rstrip('/')}/miniapp/"
 
@@ -89,7 +89,7 @@ def client_my_bookings_keyboard(bookings: list) -> InlineKeyboardMarkup:
 
 def client_cancel_confirmation_keyboard(
     booking_id: int,
-    version_token: Optional[str] = None,
+    version_token: str | None = None,
 ) -> InlineKeyboardMarkup:
     confirm_cb = (
         f"client_cancel:{booking_id}:{version_token}:confirm"
@@ -102,7 +102,7 @@ def client_cancel_confirmation_keyboard(
     ])
 
 
-def client_reassign_choice_keyboard(booking_id: int, webapp_url: Optional[str] = None) -> InlineKeyboardMarkup:
+def client_reassign_choice_keyboard(booking_id: int, webapp_url: str | None = None) -> InlineKeyboardMarkup:
     url = webapp_url or settings.public_url
     miniapp_url = f"{url.rstrip('/')}/miniapp/?reassign_booking_id={booking_id}"
     return InlineKeyboardMarkup(
@@ -144,7 +144,7 @@ def master_claim_keyboard(booking_id: int) -> InlineKeyboardMarkup:
 
 def master_assigned_keyboard(
     booking_id: int,
-    version_token: Optional[str] = None,
+    version_token: str | None = None,
 ) -> InlineKeyboardMarkup:
     decline_cb = (
         f"master_decline:{booking_id}:{version_token}"
@@ -166,7 +166,7 @@ def master_assigned_keyboard(
 
 def master_decline_confirmation_keyboard(
     booking_id: int,
-    version_token: Optional[str] = None,
+    version_token: str | None = None,
 ) -> InlineKeyboardMarkup:
     confirm_cb = (
         f"master_decline:{booking_id}:{version_token}:confirm"

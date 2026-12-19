@@ -7,13 +7,15 @@ Channels supported without silent username auto-bind:
 3. Two-step confirmation flow when an unbound master with matching @username runs /start
    without an invite token (admins approve or decline via inline buttons).
 """
+
+from __future__ import annotations
+
 import hashlib
 import hmac
 import secrets
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -38,19 +40,19 @@ class MasterBindInvite:
     master_name: str
     token: str
     expires_at: datetime
-    deep_link: Optional[str] = None
+    deep_link: str | None = None
 
 
 def _utc_now_naive() -> datetime:
     """Return current UTC timestamp as naive datetime matching SQLite DateTime columns."""
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _hash_bind_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
 
 
-def _normalize_username(username: Optional[str]) -> Optional[str]:
+def _normalize_username(username: str | None) -> str | None:
     if not username:
         return None
     cleaned = username.strip().lstrip("@").lower()
@@ -65,7 +67,7 @@ def _validate_positive_telegram_id(telegram_id: int) -> int:
 
 def _ensure_user_master_role(
     session: AsyncSession,
-    existing_user: Optional[User],
+    existing_user: User | None,
     master: Master,
     telegram_id: int,
 ) -> None:
@@ -180,10 +182,10 @@ async def commit_master_telegram_binding(
 async def create_master_bind_invite(
     session: AsyncSession,
     master_id: int,
-    admin_telegram_id: Optional[int] = None,
+    admin_telegram_id: int | None = None,
     *,
     ttl_hours: int = DEFAULT_BIND_INVITE_TTL_HOURS,
-    bot_username: Optional[str] = None,
+    bot_username: str | None = None,
 ) -> MasterBindInvite:
     """Create a single-use SHA-256-hashed invite link for binding a master account."""
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
@@ -267,8 +269,8 @@ async def bind_master_by_invite_token(
 async def bind_master_by_admin_telegram_id(
     session: AsyncSession,
     master_id: int,
-    telegram_id: Optional[int],
-    admin_telegram_id: Optional[int] = None,
+    telegram_id: int | None,
+    admin_telegram_id: int | None = None,
 ) -> Master:
     """Explicitly bind (or unbind when telegram_id=None) a master by numeric Telegram ID."""
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
@@ -302,8 +304,8 @@ async def bind_master_by_admin_telegram_id(
 async def find_pending_username_bind_candidate(
     session: AsyncSession,
     telegram_id: int,
-    username: Optional[str],
-) -> Optional[Master]:
+    username: str | None,
+) -> Master | None:
     """Read-only lookup for an unbound master matching @username (never auto-binds)."""
     if telegram_id <= 0:
         return None

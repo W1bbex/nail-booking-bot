@@ -1,8 +1,11 @@
+from __future__ import annotations
+
 import logging
 import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, TypeVar, cast
+from typing import Any, TypeVar, cast
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -43,17 +46,17 @@ def resolve_notifier_hook(name: str, default: _T) -> _T:
     return default
 
 
-def parse_declined_ids(booking: Booking, exclude_ids: Optional[List[int]] = None) -> List[int]:
+def parse_declined_ids(booking: Booking, exclude_ids: list[int] | None = None) -> list[int]:
     """Return explicit exclude_ids or integer master IDs parsed from booking.declined_master_ids."""
     if exclude_ids is not None:
         return list(exclude_ids)
     return [int(x) for x in (booking.declined_master_ids or "").split(",") if x.strip().isdigit()]
 
 
-def init_delivery_tracking(skip_keys: Optional[Set[Any]]) -> Tuple[Set[Any], Set[str]]:
+def init_delivery_tracking(skip_keys: set[Any] | None) -> tuple[set[Any], set[str]]:
     """Initialize skip_keys and string handled_keys sets for idempotent notification delivery."""
-    effective_skip: Set[Any] = set(skip_keys or ())
-    handled_keys: Set[str] = {k for k in effective_skip if isinstance(k, str)}
+    effective_skip: set[Any] = set(skip_keys or ())
+    handled_keys: set[str] = {k for k in effective_skip if isinstance(k, str)}
     return effective_skip, handled_keys
 
 
@@ -64,16 +67,16 @@ class DeliveryContext:
     session: AsyncSession
     bot: Any
     booking: Booking
-    skip_keys: Set[Any]
-    handled_keys: Set[str]
-    stale_guard: Optional[Callable[[], Awaitable[bool]]] = None
+    skip_keys: set[Any]
+    handled_keys: set[str]
+    stale_guard: Callable[[], Awaitable[bool]] | None = None
     aborted_stale: bool = False
-    errors: List[str] = field(default_factory=list)
-    permanent_errors: List[str] = field(default_factory=list)
-    retry_delays: List[int] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    permanent_errors: list[str] = field(default_factory=list)
+    retry_delays: list[int] = field(default_factory=list)
 
     @property
-    def tracking_kwargs(self) -> Dict[str, Any]:
+    def tracking_kwargs(self) -> dict[str, Any]:
         return {
             "skip_keys": self.skip_keys,
             "handled_keys": self.handled_keys,
@@ -156,7 +159,7 @@ class DeliveryContext:
         )
 
 
-def _outbox_lease_matches(entry: NotificationOutbox, effective_lease: Optional[datetime]) -> bool:
+def _outbox_lease_matches(entry: NotificationOutbox, effective_lease: datetime | None) -> bool:
     if effective_lease is None:
         return True
     exp_lease = effective_lease.replace(tzinfo=None)
@@ -168,10 +171,10 @@ async def _load_active_outbox_state(
     session: AsyncSession,
     booking_id: int,
     outbox_id: int,
-    effective_lease: Optional[datetime],
-    effective_skip: Set[Any],
-    handled_keys: Set[str],
-) -> Optional[Booking]:
+    effective_lease: datetime | None,
+    effective_skip: set[Any],
+    handled_keys: set[str],
+) -> Booking | None:
     entry = (
         await session.execute(
             select(NotificationOutbox)
@@ -219,14 +222,14 @@ async def _load_active_outbox_state(
 async def run_outbox_notification(
     session: AsyncSession,
     bot: Any,
-    booking: Optional[Booking],
+    booking: Booking | None,
     event_type: str,
     deliver: Callable[[DeliveryContext], Awaitable[None]],
     *,
-    outbox_id: Optional[int],
-    skip_keys: Optional[Set[Any]],
+    outbox_id: int | None,
+    skip_keys: set[Any] | None,
     already_claimed: bool,
-    claimed_lease: Optional[datetime] = None,
+    claimed_lease: datetime | None = None,
     error_label: str,
     error_level: int = logging.WARNING,
 ) -> None:
