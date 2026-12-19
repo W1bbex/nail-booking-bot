@@ -1,11 +1,13 @@
+from __future__ import annotations
+
 import json
 import logging
 import os
 import sys
 import tempfile
-from datetime import date, datetime, time, timezone
+from datetime import UTC, date, datetime, time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -17,6 +19,21 @@ BASE_DIR = Path(os.environ.get("NAIL_BASE_DIR") or Path(__file__).resolve().pare
 ENV_PATH = BASE_DIR / ".env"
 DATA_DIR = BASE_DIR / "data"
 PREVIEW_ADMIN_TELEGRAM_ID = 999000999
+
+
+def get_env_value(key: str, default: str = "") -> str:
+    """Read an environment variable through the centralized config module."""
+    return os.getenv(key, default)
+
+
+def has_env_var(key: str) -> bool:
+    """Return True when an environment variable is set (even if empty)."""
+    return key in os.environ
+
+
+def copy_process_env() -> dict[str, str]:
+    """Return a mutable copy of the current process environment for child processes."""
+    return os.environ.copy()
 
 
 def is_local_preview_enabled() -> bool:
@@ -33,22 +50,21 @@ def is_configured_bot_token(token: str | None) -> bool:
     )
 
 
-_env_loaded = False
+_ENV_STATE: dict[str, bool] = {"loaded": False}
 
 
 def ensure_env_loaded(*, force: bool = False) -> None:
     """Load environment variables from .env once without shell-style interpolation."""
-    global _env_loaded
-    if _env_loaded and not force:
+    if _ENV_STATE["loaded"] and not force:
         return
     load_dotenv(dotenv_path=ENV_PATH, interpolate=False)
-    _env_loaded = True
+    _ENV_STATE["loaded"] = True
 
 
 ensure_env_loaded()
 
 DB_PATH = DATA_DIR / ("preview.db" if is_local_preview_enabled() else "studio.db")
-BUNDLED_CONFIG_PATH = BASE_DIR / "config.json"
+BUNDLED_CONFIG_PATH = BASE_DIR / "config.example.json"
 
 
 def resolve_config_path(base_dir: Path = BASE_DIR, override: str | None = None) -> Path:
@@ -59,7 +75,13 @@ def resolve_config_path(base_dir: Path = BASE_DIR, override: str | None = None) 
         persisted = base_dir / "data" / "config.json"
         if persisted.is_file():
             return persisted
-        return base_dir / "config.json"
+        local_cfg = base_dir / "config.json"
+        if local_cfg.is_file():
+            return local_cfg
+        template_cfg = base_dir / "config.example.json"
+        if template_cfg.is_file():
+            return template_cfg
+        return local_cfg
     candidate = Path(raw)
     return candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
 
@@ -121,28 +143,28 @@ def get_salon_now() -> datetime:
 def is_valid_salon_local_datetime(
     target_date: date,
     local_time: time,
-    tz_name: Optional[str] = None,
+    tz_name: str | None = None,
 ) -> bool:
     """Return False when a local wall-clock time falls inside a DST spring-forward gap."""
     effective_tz = tz_name or str(settings.salon.get("timezone") or "Europe/Moscow")
     tz = get_salon_timezone(effective_tz)
     naive = datetime.combine(target_date, local_time)
     aware = naive.replace(tzinfo=tz, fold=0)
-    roundtrip = aware.astimezone(timezone.utc).astimezone(tz).replace(tzinfo=None)
+    roundtrip = aware.astimezone(UTC).astimezone(tz).replace(tzinfo=None)
     return roundtrip == naive
 
 
 def salon_local_to_utc(
     target_date: date,
     local_time: time,
-    tz_name: Optional[str] = None,
+    tz_name: str | None = None,
     *,
     fold: int = 0,
 ) -> datetime:
     """Convert a salon-local date/time into an aware UTC datetime."""
     effective_tz = tz_name or str(settings.salon.get("timezone") or "Europe/Moscow")
     tz = get_salon_timezone(effective_tz)
-    return datetime.combine(target_date, local_time).replace(tzinfo=tz, fold=fold).astimezone(timezone.utc)
+    return datetime.combine(target_date, local_time).replace(tzinfo=tz, fold=fold).astimezone(UTC)
 
 
 def convert_salon_naive_datetime(
@@ -173,7 +195,7 @@ def _resolve_config_target_path(
     return target_path
 
 
-def _validate_booking_hours(booking: Dict[str, Any]) -> None:
+def _validate_booking_hours(booking: dict[str, Any]) -> None:
     raw_start = booking.get("work_start_hour", 10)
     raw_end = booking.get("work_end_hour", 21)
     if type(raw_start) is not int or type(raw_end) is not int:
@@ -184,10 +206,10 @@ def _validate_booking_hours(booking: Dict[str, Any]) -> None:
         )
 
 
-def _parse_admin_ids(raw_admin_ids: Any) -> List[int]:
+def _parse_admin_ids(raw_admin_ids: Any) -> list[int]:
     if not isinstance(raw_admin_ids, list):
         return []
-    parsed_admins: List[int] = []
+    parsed_admins: list[int] = []
     for item in raw_admin_ids:
         try:
             parsed_admins.append(int(item))
@@ -196,7 +218,7 @@ def _parse_admin_ids(raw_admin_ids: Any) -> List[int]:
     return parsed_admins
 
 
-def _resolve_server_binding(server: Dict[str, Any], *, is_preview: bool) -> tuple[str, int, str]:
+def _resolve_server_binding(server: dict[str, Any], *, is_preview: bool) -> tuple[str, int, str]:
     raw_host = server.get("host")
     host = raw_host.strip() if isinstance(raw_host, str) and raw_host.strip() else "127.0.0.1"
     try:
@@ -241,13 +263,13 @@ def _resolve_server_binding(server: Dict[str, Any], *, is_preview: bool) -> tupl
 
 
 def _build_allowed_origins(
-    server: Dict[str, Any],
+    server: dict[str, Any],
     *,
     host: str,
     port: int,
     public_url: str,
     dev_mode: bool,
-) -> List[str]:
+) -> list[str]:
     parsed_pub = urlparse(public_url)
     origins_set = {"https://web.telegram.org"}
     if parsed_pub.scheme and parsed_pub.netloc:
@@ -270,12 +292,12 @@ class Settings:
         if not lazy:
             self.load(config_path=config_path)
 
-    def ensure_loaded(self) -> "Settings":
+    def ensure_loaded(self) -> Settings:
         if not self._loaded:
             init_config(config_path=self._explicit_config_path)
         return self
 
-    def reload(self, config_path: Path | None = None) -> "Settings":
+    def reload(self, config_path: Path | None = None) -> Settings:
         return init_config(config_path=config_path)
 
     def reset(self) -> None:
@@ -293,7 +315,7 @@ class Settings:
                 return self.__dict__[name]
         raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
-    def load(self, config_path: Path | None = None) -> "Settings":
+    def load(self, config_path: Path | None = None) -> Settings:
         from core.logger import setup_logger
 
         setup_logger("config")
@@ -307,26 +329,26 @@ class Settings:
             sys.exit(1)
 
         try:
-            with open(target_path, "r", encoding="utf-8") as f:
+            with open(target_path, encoding="utf-8") as f:
                 raw_config: Any = json.load(f)
             if not isinstance(raw_config, dict):
                 raise ValueError("Корневой элемент конфигурации должен быть JSON-объектом")
 
             raw_salon = raw_config.get("salon")
-            self.salon: Dict[str, Any] = raw_salon if isinstance(raw_salon, dict) else {}
+            self.salon: dict[str, Any] = raw_salon if isinstance(raw_salon, dict) else {}
             get_salon_timezone(self.salon.get("timezone") or "Europe/Moscow")
 
             raw_server = raw_config.get("server")
-            self.server: Dict[str, Any] = raw_server if isinstance(raw_server, dict) else {}
+            self.server: dict[str, Any] = raw_server if isinstance(raw_server, dict) else {}
             raw_booking = raw_config.get("booking")
-            self.booking: Dict[str, Any] = raw_booking if isinstance(raw_booking, dict) else {}
+            self.booking: dict[str, Any] = raw_booking if isinstance(raw_booking, dict) else {}
             _validate_booking_hours(self.booking)
 
-            self.admin_telegram_ids: List[int] = _parse_admin_ids(raw_config.get("admin_telegram_ids", []))
+            self.admin_telegram_ids: list[int] = _parse_admin_ids(raw_config.get("admin_telegram_ids", []))
             raw_masters = raw_config.get("initial_masters")
-            self.initial_masters: List[Dict[str, Any]] = raw_masters if isinstance(raw_masters, list) else []
+            self.initial_masters: list[dict[str, Any]] = raw_masters if isinstance(raw_masters, list) else []
             raw_services = raw_config.get("initial_services")
-            self.initial_services: List[Dict[str, Any]] = raw_services if isinstance(raw_services, list) else []
+            self.initial_services: list[dict[str, Any]] = raw_services if isinstance(raw_services, list) else []
 
             is_preview = is_local_preview_enabled()
             self.dev_mode: bool = is_preview
@@ -335,7 +357,7 @@ class Settings:
             )
             if is_preview and PREVIEW_ADMIN_TELEGRAM_ID not in self.admin_telegram_ids:
                 self.admin_telegram_ids = [*self.admin_telegram_ids, PREVIEW_ADMIN_TELEGRAM_ID]
-            self.allowed_origins: List[str] = _build_allowed_origins(
+            self.allowed_origins: list[str] = _build_allowed_origins(
                 self.server,
                 host=self.host,
                 port=self.port,
@@ -365,13 +387,13 @@ def init_config(config_path: Path | None = None) -> Settings:
     """Explicitly prepare runtime directories, environment variables, and configuration."""
     ensure_env_loaded()
     ensure_runtime_dirs()
-    global DB_PATH, CONFIG_PATH
-    if is_local_preview_enabled():
-        DB_PATH = DATA_DIR / "preview.db"
-        if config_path is None:
-            CONFIG_PATH = DATA_DIR / "preview_config.json"
     target_path = config_path or resolve_config_path(BASE_DIR)
-    seed_path = (BASE_DIR / "data" / "config.json") if (BASE_DIR / "data" / "config.json").is_file() else BUNDLED_CONFIG_PATH
+    if (BASE_DIR / "data" / "config.json").is_file():
+        seed_path = BASE_DIR / "data" / "config.json"
+    elif (BASE_DIR / "config.json").is_file():
+        seed_path = BASE_DIR / "config.json"
+    else:
+        seed_path = BUNDLED_CONFIG_PATH
     persisted_path = ensure_persisted_config(target_path, seed_path)
     return settings.load(config_path=persisted_path)
 

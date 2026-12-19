@@ -1,4 +1,7 @@
 """Interactive local configuration for Nail Atelier."""
+
+from __future__ import annotations
+
 import getpass
 import json
 import os
@@ -83,30 +86,50 @@ def token_display(token: str, width: int) -> tuple[str, bool]:
     return text, looks_typical
 
 
+def _render_token_line(token: str, colored: bool, previous_width: int) -> int:
+    columns = shutil.get_terminal_size((80, 25)).columns
+    plain_line, looks_typical = token_display(token, columns)
+    padding = " " * max(0, min(previous_width, columns - 1) - len(plain_line))
+    rendered = f"\033[{'32' if looks_typical else '31'}m{plain_line}\033[0m" if colored else plain_line
+    print(f"\r{rendered}{padding}", end="", flush=True)
+    return len(plain_line)
+
+
+def _apply_token_key(key: str, chars: list[str], msvcrt: Any) -> bool:
+    if key == "\x03":
+        raise KeyboardInterrupt
+    if key == "\b":
+        if chars:
+            chars.pop()
+            return True
+        return False
+    if key == "\x16":
+        pasted = clipboard_text()
+        if pasted is None:
+            print("\n  Не удалось прочитать буфер обмена. Попробуйте вставить ещё раз.")
+        else:
+            chars.extend(ch for ch in pasted if not ch.isspace())
+        return True
+    if key in ("\x00", "\xe0"):
+        msvcrt.getwch()
+        return False
+    if key.isprintable() and not key.isspace():
+        chars.append(key)
+        return True
+    return False
+
+
 def read_token() -> str | None:
     if sys.platform != "win32" or not sys.stdin.isatty():
         return getpass.getpass("\n  Вставьте токен: ").strip()
 
     import msvcrt
 
+    from launcher import enable_color
     print()
     chars: list[str] = []
-    from launcher import enable_color
     colored = enable_color()
-    previous_width = 0
-
-    def refresh() -> None:
-        nonlocal previous_width
-        columns = shutil.get_terminal_size((80, 25)).columns
-        line, looks_typical = token_display("".join(chars), columns)
-        padding = " " * max(0, min(previous_width, columns - 1) - len(line))
-        if colored:
-            code = "32" if looks_typical else "31"
-            line = f"\033[{code}m{line}\033[0m"
-        print(f"\r{line}{padding}", end="", flush=True)
-        previous_width = len(token_display("".join(chars), columns)[0])
-
-    refresh()
+    prev_width = _render_token_line("", colored, 0)
     while True:
         key = msvcrt.getwch()
         if key == "\x1b":
@@ -115,26 +138,8 @@ def read_token() -> str | None:
         if key in ("\r", "\n"):
             print()
             return "".join(chars).strip()
-        if key == "\x03":
-            raise KeyboardInterrupt
-        if key == "\b":
-            if chars:
-                chars.pop()
-                refresh()
-        elif key == "\x16":
-            pasted = clipboard_text()
-            if pasted is None:
-                print("\n  Не удалось прочитать буфер обмена. Попробуйте вставить ещё раз.")
-                refresh()
-            else:
-                pasted = "".join(ch for ch in pasted if not ch.isspace())
-                chars.extend(pasted)
-                refresh()
-        elif key in ("\x00", "\xe0"):
-            msvcrt.getwch()
-        elif key.isprintable() and not key.isspace():
-            chars.append(key)
-            refresh()
+        if _apply_token_key(key, chars, msvcrt):
+            prev_width = _render_token_line("".join(chars), colored, prev_width)
 
 
 def parse_server_port(raw_port: object, default: int = 8080) -> int:
@@ -197,8 +202,10 @@ def _atomic_write_text(target: Path, content: str) -> None:
 
 def _resolve_live_config_path(root: Path, env_path: Path) -> Path:
     """Resolve the active non-preview config path, never modifying tracked root config.json."""
+    from core.config import get_env_value
+
     env_map = dotenv_values(env_path) if env_path.is_file() else {}
-    raw_override = (os.getenv("NAIL_CONFIG_PATH") or str(env_map.get("NAIL_CONFIG_PATH") or "")).strip()
+    raw_override = (get_env_value("NAIL_CONFIG_PATH") or str(env_map.get("NAIL_CONFIG_PATH") or "")).strip()
     if raw_override:
         candidate = Path(raw_override)
         resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()

@@ -1,4 +1,7 @@
 """Interactive launcher for the local Windows installation."""
+
+from __future__ import annotations
+
 import json
 import os
 import shutil
@@ -11,7 +14,11 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
+
+from core.config import copy_process_env, get_env_value, has_env_var
 
 ROOT = Path(__file__).resolve().parent
 
@@ -22,7 +29,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 
 def enable_color() -> bool:
-    if not sys.stdout.isatty() or os.environ.get("NO_COLOR") is not None:
+    if not sys.stdout.isatty() or has_env_var("NO_COLOR"):
         return False
     if sys.platform != "win32":
         return True
@@ -85,50 +92,80 @@ def choose_action() -> str:
         return input("  Ваш выбор: ").strip()
 
 
-def read_menu_events(console, menu_hit, selected=0, armed=None, left_down=False) -> str:
+def _handle_menu_key(
+    key: Any,
+    selected: int,
+) -> tuple[str | None, int, int | None, bool]:
+    if key.virtual_key in (0x26, 0x28):
+        next_sel = (selected + (-1 if key.virtual_key == 0x26 else 1)) % len(MENU_ITEMS)
+        return None, next_sel, None, True
+    if key.virtual_key == 0x0D:
+        return MENU_ITEMS[selected][0], selected, None, False
+    if key.virtual_key == 0x1B:
+        return "0", selected, None, False
+    if key.char.unicode in {item[0] for item in MENU_ITEMS}:
+        return key.char.unicode, selected, None, False
+    return None, selected, None, False
+
+
+def _handle_menu_mouse(
+    mouse: Any,
+    menu_hit: Callable[[int, int, int, int, int], int | None],
+    origin_x: int,
+    origin_y: int,
+    selected: int,
+    armed: int | None,
+    left_down: bool,
+) -> tuple[str | None, int, int | None, bool, bool]:
+    if mouse.flags == 4:
+        delta = (mouse.buttons >> 16) & 0xFFFF
+        delta = delta - 0x10000 if delta & 0x8000 else delta
+        if delta:
+            next_sel = max(0, min(len(MENU_ITEMS) - 1, selected + (-1 if delta > 0 else 1)))
+            return None, next_sel, None, left_down, True
+    pressed = bool(mouse.buttons & 1)
+    if pressed and not left_down and mouse.flags in (0, 2):
+        index = menu_hit(mouse.position.x, mouse.position.y, origin_x, origin_y, len(MENU_ITEMS))
+        if index is None:
+            return None, selected, None, pressed, False
+        if armed == index:
+            return MENU_ITEMS[index][0], selected, index, pressed, False
+        if selected != index:
+            return None, index, index, True, True
+        return None, selected, index, pressed, False
+    return None, selected, armed, pressed, False
+
+
+def read_menu_events(
+    console: Any,
+    menu_hit: Callable[[int, int, int, int, int], int | None],
+    selected: int = 0,
+    armed: int | None = None,
+    left_down: bool = False,
+) -> str:
+    while True:
+        os.system("cls")
+        console.enable_mouse()
+        origin_x, origin_y = console.cursor()
+        show_menu(selected, interactive=True)
+        sys.stdout.flush()
         while True:
-            os.system("cls")
-            console.enable_mouse()
-            origin_x, origin_y = console.cursor()
-            show_menu(selected, interactive=True)
-            sys.stdout.flush()
-            while True:
-                event = console.read()
-                if event.event_type == 1 and event.event.key.down:
-                    key = event.event.key
-                    if key.virtual_key in (0x26, 0x28):
-                        selected = (selected + (-1 if key.virtual_key == 0x26 else 1)) % len(MENU_ITEMS)
-                        armed = None
-                        break
-                    if key.virtual_key == 0x0D:
-                        return MENU_ITEMS[selected][0]
-                    if key.virtual_key == 0x1B:
-                        return "0"
-                    if key.char.unicode in {item[0] for item in MENU_ITEMS}:
-                        return key.char.unicode
-                elif event.event_type == 2:
-                    mouse = event.event.mouse
-                    if mouse.flags == 4:
-                        delta = (mouse.buttons >> 16) & 0xFFFF
-                        delta = delta - 0x10000 if delta & 0x8000 else delta
-                        if delta:
-                            selected = max(0, min(len(MENU_ITEMS) - 1, selected + (-1 if delta > 0 else 1)))
-                            armed = None
-                            break
-                    pressed = bool(mouse.buttons & 1)
-                    if pressed and not left_down and mouse.flags in (0, 2):
-                        index = menu_hit(mouse.position.x, mouse.position.y, origin_x, origin_y, len(MENU_ITEMS))
-                        if index is not None:
-                            if armed == index:
-                                return MENU_ITEMS[index][0]
-                            armed = index
-                            if selected != index:
-                                selected = index
-                                left_down = True
-                                break
-                        else:
-                            armed = None
-                    left_down = pressed
+            event = console.read()
+            if event.event_type == 1 and event.event.key.down:
+                chosen, selected, next_armed, redraw = _handle_menu_key(event.event.key, selected)
+                if chosen is not None:
+                    return chosen
+                if redraw:
+                    armed = next_armed
+                    break
+            elif event.event_type == 2:
+                chosen, selected, armed, left_down, redraw = _handle_menu_mouse(
+                    event.event.mouse, menu_hit, origin_x, origin_y, selected, armed, left_down
+                )
+                if chosen is not None:
+                    return chosen
+                if redraw:
+                    break
 
 
 def _stop_process(process: subprocess.Popen) -> None:
@@ -157,7 +194,7 @@ def _resolve_launcher_config_path(root: Path) -> Path:
 
     env_path = root / ".env"
     env_map = dotenv_values(env_path) if env_path.is_file() else {}
-    raw_override = (os.getenv("NAIL_CONFIG_PATH") or str(env_map.get("NAIL_CONFIG_PATH") or "")).strip()
+    raw_override = (get_env_value("NAIL_CONFIG_PATH") or str(env_map.get("NAIL_CONFIG_PATH") or "")).strip()
     if raw_override:
         candidate = Path(raw_override)
         resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
@@ -166,7 +203,42 @@ def _resolve_launcher_config_path(root: Path) -> Path:
     persisted = root / "data" / "config.json"
     if persisted.is_file():
         return persisted
-    return root / "config.json"
+    local_cfg = root / "config.json"
+    if local_cfg.is_file():
+        return local_cfg
+    template_cfg = root / "config.example.json"
+    if template_cfg.is_file():
+        return template_cfg
+    return local_cfg
+
+
+def _load_server_config_section(config_path: Path) -> dict[str, Any]:
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError("Корень config.json должен быть объектом")
+    server = config.get("server")
+    if server is None:
+        return {}
+    if not isinstance(server, dict):
+        raise ValueError("Поле server должно быть объектом")
+    return server
+
+
+def _wait_preview_health(process: subprocess.Popen, address: str) -> None:
+    for _ in range(60):
+        if process.poll() is not None:
+            print("\n  Процесс бота завершился до запуска. Проверьте сообщение об ошибке выше.")
+            return
+        try:
+            with urllib.request.urlopen(address + "/api/health", timeout=0.5) as response:
+                health = json.load(response)
+            if health.get("service") == "nail-booking-bot" and health.get("dev_mode") is True:
+                webbrowser.open(address + "/miniapp/")
+                return
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.25)
+    print("\n  Не удалось открыть пример. Проверьте сообщение об ошибке выше.")
 
 
 def preview() -> None:
@@ -176,17 +248,10 @@ def preview() -> None:
         panel("Файл конфигурации не найден", ("Сначала выполните настройку бота (пункт 2).",))
         return
     try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-        if not isinstance(config, dict):
-            raise ValueError("Корень config.json должен быть объектом")
-        server = config.get("server")
-        if server is None:
-            server = {}
-        elif not isinstance(server, dict):
-            raise ValueError("Поле server должно быть объектом")
+        server = _load_server_config_section(config_path)
         from setup_wizard import parse_server_port
 
-        env_port_raw = os.getenv("NAIL_SERVER_PORT", "").strip()
+        env_port_raw = get_env_value("NAIL_SERVER_PORT").strip()
         port = parse_server_port(env_port_raw) if env_port_raw else parse_server_port(server.get("port"))
     except (json.JSONDecodeError, ValueError, TypeError, OSError) as err:
         panel("Ошибка в config.json", (f"Не удалось прочитать параметры сервера: {err}",))
@@ -195,38 +260,19 @@ def preview() -> None:
     address = f"http://127.0.0.1:{port}"
     preview_dir = tempfile.mkdtemp(prefix="nail_preview_")
     shutil.copy2(config_path, Path(preview_dir) / "config.json")
-    env = os.environ.copy()
+    env = copy_process_env()
     env["NAIL_LOCAL_PREVIEW"] = "1"
     env["NAIL_BASE_DIR"] = preview_dir
     env["NAIL_SERVER_PORT"] = str(port)
     env.pop("NAIL_CONFIG_PATH", None)
     print("\n  Открываем пример. Подождите несколько секунд.\n"
           "  Чтобы закончить просмотр, вернитесь сюда и нажмите Enter.\n")
-    creationflags = 0
-    if sys.platform == "win32":
-        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     process = subprocess.Popen(
         [sys.executable, "-u", str(ROOT / "bot.py")], cwd=ROOT, env=env,
         creationflags=creationflags,
     )
-
-    def open_when_ready() -> None:
-        for _ in range(60):
-            if process.poll() is not None:
-                print("\n  Процесс бота завершился до запуска. Проверьте сообщение об ошибке выше.")
-                return
-            try:
-                with urllib.request.urlopen(address + "/api/health", timeout=0.5) as response:
-                    health = json.load(response)
-                if health.get("service") == "nail-booking-bot" and health.get("dev_mode") is True:
-                    webbrowser.open(address + "/miniapp/")
-                    return
-            except (OSError, ValueError):
-                pass
-            time.sleep(0.25)
-        print("\n  Не удалось открыть пример. Проверьте сообщение об ошибке выше.")
-
-    threading.Thread(target=open_when_ready, daemon=True).start()
+    threading.Thread(target=_wait_preview_health, args=(process, address), daemon=True).start()
     try:
         input()
     except (EOFError, KeyboardInterrupt):
@@ -243,12 +289,48 @@ def _has_configured_bot_token(root: Path) -> bool:
 
     env_path = root / ".env"
     env_map = dotenv_values(env_path) if env_path.is_file() else {}
-    token = str(env_map.get("BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
+    token = str(env_map.get("BOT_TOKEN") or get_env_value("BOT_TOKEN") or "").strip()
     return is_configured_bot_token(token)
 
 
+def _run_configured_bot() -> None:
+    from wizard_ui import panel
+
+    config_path = _resolve_launcher_config_path(ROOT)
+    if not config_path.is_file():
+        panel("Файл конфигурации не найден", ("Сначала выполните настройку бота (пункт 2).",))
+        return
+    try:
+        _load_server_config_section(config_path)
+    except (json.JSONDecodeError, ValueError, TypeError, OSError) as err:
+        panel("Ошибка в config.json", (f"Не удалось прочитать параметры: {err}",))
+        return
+
+    if not _has_configured_bot_token(ROOT):
+        panel("Бот пока не подключён", ("Выберите «Подключить своего бота» в главном меню.",))
+        return
+
+    print("  Бот запускается. Ctrl+C — остановить и вернуться.")
+    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+    run_env = copy_process_env()
+    run_env["NAIL_LOCAL_PREVIEW"] = "0"
+    run_env.pop("NAIL_BASE_DIR", None)
+    process = subprocess.Popen(
+        [sys.executable, "-u", str(ROOT / "bot.py")],
+        cwd=ROOT,
+        env=run_env,
+        creationflags=creationflags,
+    )
+    try:
+        process.wait()
+    except KeyboardInterrupt:
+        _stop_process(process)
+    finally:
+        _stop_process(process)
+
+
 def main() -> None:
-    from wizard_ui import clear, field, panel
+    from wizard_ui import clear, field
     while True:
         try:
             choice = choose_action()
@@ -262,47 +344,7 @@ def main() -> None:
                 if not configure(telegram_only=True):
                     continue
             elif choice == "3":
-                config_path = _resolve_launcher_config_path(ROOT)
-                if not config_path.is_file():
-                    panel("Файл конфигурации не найден", ("Сначала выполните настройку бота (пункт 2).",))
-                    field("Enter — вернуться в меню")
-                    continue
-                try:
-                    config = json.loads(config_path.read_text(encoding="utf-8"))
-                    if not isinstance(config, dict):
-                        raise ValueError("Корень config.json должен быть объектом")
-                    server = config.get("server")
-                    if server is None:
-                        server = {}
-                    elif not isinstance(server, dict):
-                        raise ValueError("Поле server должно быть объектом")
-                except (json.JSONDecodeError, ValueError, TypeError, OSError) as err:
-                    panel("Ошибка в config.json", (f"Не удалось прочитать параметры: {err}",))
-                    field("Enter — вернуться в меню")
-                    continue
-
-                if not _has_configured_bot_token(ROOT):
-                    panel("Бот пока не подключён", ("Выберите «Подключить своего бота» в главном меню.",))
-                else:
-                    print("  Бот запускается. Ctrl+C — остановить и вернуться.")
-                    creationflags = 0
-                    if sys.platform == "win32":
-                        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
-                    run_env = os.environ.copy()
-                    run_env["NAIL_LOCAL_PREVIEW"] = "0"
-                    run_env.pop("NAIL_BASE_DIR", None)
-                    process = subprocess.Popen(
-                        [sys.executable, "-u", str(ROOT / "bot.py")],
-                        cwd=ROOT,
-                        env=run_env,
-                        creationflags=creationflags,
-                    )
-                    try:
-                        process.wait()
-                    except KeyboardInterrupt:
-                        _stop_process(process)
-                    finally:
-                        _stop_process(process)
+                _run_configured_bot()
             field("Enter — вернуться в меню")
         except EOFError:
             return

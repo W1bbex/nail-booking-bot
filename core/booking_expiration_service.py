@@ -1,5 +1,7 @@
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any, Protocol
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -59,8 +61,8 @@ async def _evaluate_expired_booking_candidates(
 def _build_expiration_notification(
     has_bot: bool,
     event_type: str,
-    payload: Dict[str, Any],
-) -> Optional[Tuple[str, Dict[str, Any]]]:
+    payload: dict[str, Any],
+) -> tuple[str, dict[str, Any]] | None:
     return (event_type, payload) if has_bot else None
 
 
@@ -70,7 +72,7 @@ async def _process_expired_awaiting_booking(
     *,
     now_m: datetime,
     has_bot: bool,
-) -> Tuple[bool, Optional[Tuple[str, Dict[str, Any]]]]:
+) -> tuple[bool, tuple[str, dict[str, Any]] | None]:
     booking_id = booking.id
     try:
         visit_started, cur_declined, other_free, fresh_now = await _evaluate_expired_booking_candidates(
@@ -132,7 +134,7 @@ async def _process_expired_pending_booking(
     now_m: datetime,
     auto_assign_enabled: bool,
     has_bot: bool,
-) -> Tuple[bool, Optional[Tuple[str, Dict[str, Any]]]]:
+) -> tuple[bool, tuple[str, dict[str, Any]] | None]:
     booking_id = booking.id
     try:
         visit_started, cur_declined, other_free, _fresh_now = await _evaluate_expired_booking_candidates(
@@ -213,10 +215,10 @@ def _wall_candidate_ceiling(now: datetime, salon_zone: str) -> datetime:
 
 
 def _deadline_candidates(
-    column: InstrumentedAttribute[Optional[datetime]], now: datetime, salon_zone: str, ceiling: datetime
+    column: InstrumentedAttribute[datetime | None], now: datetime, salon_zone: str, ceiling: datetime
 ) -> ColumnElement[bool]:
     local_now = now if now.tzinfo is not None else now.replace(tzinfo=get_salon_timezone(salon_zone))
-    utc_now = local_now.astimezone(timezone.utc).replace(tzinfo=None)
+    utc_now = local_now.astimezone(UTC).replace(tzinfo=None)
     return and_(
         column.is_not(None),
         or_(
@@ -227,9 +229,24 @@ def _deadline_candidates(
     )
 
 
-async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
+class ExpiredNotificationDispatcher(Protocol):
+    async def __call__(
+        self,
+        session: AsyncSession,
+        bot: Any,
+        notifications: list[tuple[str, dict[str, Any]]],
+        /,
+    ) -> Any: ...
+
+
+async def process_expired_bookings(
+    session: AsyncSession,
+    bot: Any,
+    *,
+    notification_dispatcher: ExpiredNotificationDispatcher | None = None,
+) -> int:
     processed_count = 0
-    notifications_to_send: List[Tuple[str, Dict[str, Any]]] = []
+    notifications_to_send: list[tuple[str, dict[str, Any]]] = []
     has_bot = bool(bot)
 
     async with serializable_write(session, exclusive=True):
@@ -312,8 +329,11 @@ async def process_expired_bookings(session: AsyncSession, bot: Any) -> int:
                 notifications_to_send.append(notif)
 
     # Network I/O is performed completely outside booking_lock to prevent blocking concurrent bookings
-    if bot and notifications_to_send:
-        from notifiers.booking_notifier import dispatch_expired_booking_notifications
-        await dispatch_expired_booking_notifications(session, bot, notifications_to_send)
+    if bot and notifications_to_send and notification_dispatcher is not None:
+        await notification_dispatcher(session, bot, notifications_to_send)
+    elif bot and notifications_to_send:
+        logger.warning(
+            "Expired booking notifications skipped inline because no notification_dispatcher was provided"
+        )
 
     return processed_count

@@ -1,6 +1,8 @@
 """Booking reassignment workflows for clients and administrators."""
+
+from __future__ import annotations
+
 from datetime import date, datetime, time
-from typing import Optional
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -44,7 +46,7 @@ async def client_accept_any_master(
     client_telegram_id: int,
     *,
     enqueue_outbox: bool = True,
-    now_salon: Optional[datetime] = None,
+    now_salon: datetime | None = None,
 ) -> MasterActionResult:
     async with booking_record_write(session, booking_id) as booking:
         if not booking:
@@ -130,6 +132,16 @@ async def client_accept_any_master(
         )
 
 
+def _validate_admin_reassign_window(booking: Booking, current: datetime) -> None:
+    if booking.status not in ("pending", "confirmed", "awaiting_client_choice"):
+        raise ValueError(f"Невозможно переназначить запись в статусе '{booking.status}'")
+    if booking.status in ("pending", "awaiting_client_choice"):
+        if datetime.combine(booking.booking_date, booking.start_time) <= current:
+            raise ValueError("Нельзя подтвердить и переназначить просроченную заявку после времени её начала")
+    elif datetime.combine(booking.booking_date, booking.end_time) <= current:
+        raise ValueError("Нельзя переназначить визит после времени его окончания")
+
+
 async def admin_reassign_booking(
     session: AsyncSession,
     booking_id: int,
@@ -137,7 +149,7 @@ async def admin_reassign_booking(
     admin_telegram_id: int,
     *,
     enqueue_outbox: bool = True,
-    now_salon: Optional[datetime] = None,
+    now_salon: datetime | None = None,
 ) -> BookingMutationResult:
     if not settings.is_admin(admin_telegram_id):
         raise DomainPermissionError("Действие разрешено только администраторам")
@@ -145,16 +157,7 @@ async def admin_reassign_booking(
     async with booking_record_write(session, booking_id) as booking:
         if not booking:
             raise EntityNotFoundError("Запись не найдена")
-
-        if booking.status not in ("pending", "confirmed", "awaiting_client_choice"):
-            raise ValueError(f"Невозможно переназначить запись в статусе '{booking.status}'")
-
-        current = now_salon or get_salon_now()
-        if booking.status in ("pending", "awaiting_client_choice"):
-            if datetime.combine(booking.booking_date, booking.start_time) <= current:
-                raise ValueError("Нельзя подтвердить и переназначить просроченную заявку после времени её начала")
-        elif datetime.combine(booking.booking_date, booking.end_time) <= current:
-            raise ValueError("Нельзя переназначить визит после времени его окончания")
+        _validate_admin_reassign_window(booking, now_salon or get_salon_now())
 
         master = (
             await session.execute(
@@ -188,7 +191,7 @@ async def admin_reassign_booking(
         booking.assignment_deadline = None
         booking.deadline_tz = None
 
-        outbox_entry: Optional[NotificationOutbox] = None
+        outbox_entry: NotificationOutbox | None = None
         try:
             if enqueue_outbox:
                 outbox_entry = add_outbox_event(
@@ -222,7 +225,7 @@ async def admin_reassign_booking(
 
 
 def _validate_reassign_preconditions(
-    booking: Optional[Booking],
+    booking: Booking | None,
     client_telegram_id: int,
     now_salon: datetime,
 ) -> Booking:
@@ -251,7 +254,7 @@ def _apply_client_reassign_fields(
     declined_ids: list[int],
     clean_name: str,
     clean_phone: str,
-    clean_comment: Optional[str],
+    clean_comment: str | None,
     now_salon: datetime,
 ) -> None:
     """Mutate booking fields in place for a client reassignment request."""
@@ -304,7 +307,7 @@ async def client_reassign_booking_from_request(
     request: BookingRequest,
     *,
     enqueue_outbox: bool = True,
-    now_salon: Optional[datetime] = None,
+    now_salon: datetime | None = None,
 ) -> BookingMutationResult:
     """Atomically replace a booking in awaiting_client_choice with a new master/time selection."""
     booking_date, start_time = request.booking_date, request.start_time
@@ -369,7 +372,7 @@ async def client_reassign_booking_from_request(
             now_salon=current,
         )
 
-        outbox_entry: Optional[NotificationOutbox] = None
+        outbox_entry: NotificationOutbox | None = None
         try:
             if enqueue_outbox:
                 outbox_entry = _enqueue_client_reassign_outbox(
@@ -407,11 +410,11 @@ async def client_reassign_booking(
     start_time: time,
     client_name: str,
     client_phone: str,
-    comment: Optional[str] = None,
+    comment: str | None = None,
     enqueue_outbox: bool = True,
-    expected_price: Optional[float] = None,
-    expected_duration_minutes: Optional[int] = None,
-    now_salon: Optional[datetime] = None,
+    expected_price: float | None = None,
+    expected_duration_minutes: int | None = None,
+    now_salon: datetime | None = None,
 ) -> BookingMutationResult:
     """Compatibility entry point for callers passing flat reassign arguments."""
     return await client_reassign_booking_from_request(

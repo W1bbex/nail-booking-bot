@@ -1,6 +1,7 @@
-from datetime import datetime, timezone
+from __future__ import annotations
+
+from datetime import UTC, datetime
 from decimal import Decimal
-from typing import List, Optional
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +22,7 @@ from core.models import (
 logger = setup_logger("catalog_service")
 
 
-async def get_all_masters(session: AsyncSession, include_inactive: bool = True) -> List[Master]:
+async def get_all_masters(session: AsyncSession, include_inactive: bool = True) -> list[Master]:
     stmt = select(Master).where(Master.archived_at.is_(None)).order_by(Master.id)
     if not include_inactive:
         stmt = stmt.where(Master.is_active.is_(True))
@@ -29,17 +30,17 @@ async def get_all_masters(session: AsyncSession, include_inactive: bool = True) 
     return list(res.scalars().all())
 
 
-async def get_master_by_id(session: AsyncSession, master_id: int) -> Optional[Master]:
+async def get_master_by_id(session: AsyncSession, master_id: int) -> Master | None:
     res = await session.execute(select(Master).where(Master.id == master_id))
     return res.scalar_one_or_none()
 
 
-async def get_service_by_id(session: AsyncSession, service_id: int) -> Optional[Service]:
+async def get_service_by_id(session: AsyncSession, service_id: int) -> Service | None:
     res = await session.execute(select(Service).where(Service.id == service_id))
     return res.scalar_one_or_none()
 
 
-async def get_master_by_telegram_id(session: AsyncSession, telegram_id: int) -> Optional[Master]:
+async def get_master_by_telegram_id(session: AsyncSession, telegram_id: int) -> Master | None:
     res = await session.execute(
         select(Master)
         .where(
@@ -57,9 +58,9 @@ async def create_master(
     specialization: str,
     experience_years: int = 3,
     is_active: bool = True,
-    telegram_username: Optional[str] = None,
-    telegram_id: Optional[int] = None,
-    admin_telegram_id: Optional[int] = None,
+    telegram_username: str | None = None,
+    telegram_id: int | None = None,
+    admin_telegram_id: int | None = None,
 ) -> Master:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
@@ -115,16 +116,40 @@ async def _ensure_master_can_be_deactivated(session: AsyncSession, master: Maste
         )
 
 
+def _apply_master_text_fields(
+    master: Master,
+    *,
+    full_name: str | None,
+    specialization: str | None,
+    experience_years: int | None,
+    telegram_username: str | None,
+) -> None:
+    if full_name is not None:
+        clean_name = full_name.strip()
+        if not clean_name:
+            raise ValueError("Имя мастера не может быть пустым")
+        master.full_name = clean_name
+    if specialization is not None:
+        master.specialization = specialization.strip()
+    if experience_years is not None:
+        if experience_years < 0:
+            raise ValueError("Стаж мастера не может быть отрицательным")
+        master.experience_years = int(experience_years)
+    if telegram_username is not None:
+        clean_tg = telegram_username.strip().lstrip("@")
+        master.telegram_username = clean_tg if clean_tg else None
+
+
 async def update_master(
     session: AsyncSession,
     master_id: int,
-    full_name: Optional[str] = None,
-    specialization: Optional[str] = None,
-    experience_years: Optional[int] = None,
-    is_active: Optional[bool] = None,
-    telegram_username: Optional[str] = None,
-    telegram_id: Optional[int] = None,
-    admin_telegram_id: Optional[int] = None,
+    full_name: str | None = None,
+    specialization: str | None = None,
+    experience_years: int | None = None,
+    is_active: bool | None = None,
+    telegram_username: str | None = None,
+    telegram_id: int | None = None,
+    admin_telegram_id: int | None = None,
     *,
     clear_telegram_id: bool = False,
 ) -> Master:
@@ -137,25 +162,18 @@ async def update_master(
         if not master:
             raise EntityNotFoundError("Мастер не найден")
 
-        if full_name is not None:
-            clean_name = full_name.strip()
-            if not clean_name:
-                raise ValueError("Имя мастера не может быть пустым")
-            master.full_name = clean_name
-        if specialization is not None:
-            master.specialization = specialization.strip()
-        if experience_years is not None:
-            if experience_years < 0:
-                raise ValueError("Стаж мастера не может быть отрицательным")
-            master.experience_years = int(experience_years)
+        _apply_master_text_fields(
+            master,
+            full_name=full_name,
+            specialization=specialization,
+            experience_years=experience_years,
+            telegram_username=telegram_username,
+        )
         if is_active is not None:
             target_active = bool(is_active)
             if not target_active and master.is_active:
                 await _ensure_master_can_be_deactivated(session, master)
             master.is_active = target_active
-        if telegram_username is not None:
-            clean_tg = telegram_username.strip().lstrip("@")
-            master.telegram_username = clean_tg if clean_tg else None
         if clear_telegram_id:
             master.telegram_id = None
             master.bind_token_hash = None
@@ -179,9 +197,9 @@ async def update_master(
 async def toggle_master_active(
     session: AsyncSession,
     master_id: int,
-    admin_telegram_id: Optional[int] = None,
+    admin_telegram_id: int | None = None,
     *,
-    target_active: Optional[bool] = None,
+    target_active: bool | None = None,
 ) -> Master:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
@@ -205,7 +223,7 @@ async def toggle_master_active(
 async def delete_master(
     session: AsyncSession,
     master_id: int,
-    admin_telegram_id: Optional[int] = None,
+    admin_telegram_id: int | None = None,
 ) -> Master:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Удаление мастера доступно только администраторам")
@@ -229,7 +247,7 @@ async def delete_master(
             )
 
         master.is_active = False
-        master.archived_at = datetime.now(timezone.utc)
+        master.archived_at = datetime.now(UTC)
         await session.commit()
         logger.info(f"Master #{master.id} '{master.full_name}' archived by admin {admin_telegram_id}")
         return master
@@ -240,7 +258,7 @@ async def get_all_services(
     include_inactive: bool = True,
     *,
     order_by_price: bool = False,
-) -> List[Service]:
+) -> list[Service]:
     order_col = Service.price if order_by_price else Service.name
     stmt = select(Service).where(Service.archived_at.is_(None)).order_by(Service.category, order_col)
     if not include_inactive:
@@ -253,11 +271,11 @@ async def create_service(
     session: AsyncSession,
     category: str,
     name: str,
-    description: Optional[str] = None,
+    description: str | None = None,
     duration_minutes: int = 60,
     price: float | Decimal = 0.0,
     is_active: bool = True,
-    admin_telegram_id: Optional[int] = None,
+    admin_telegram_id: int | None = None,
 ) -> Service:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Недостаточно прав администратора")
@@ -289,16 +307,55 @@ async def create_service(
     return service
 
 
+def _apply_service_field_updates(
+    service: Service,
+    *,
+    category: str | None,
+    name: str | None,
+    description: str | None,
+    duration_minutes: int | None,
+    price: float | Decimal | None,
+    is_active: bool | None,
+    clear_description: bool,
+) -> None:
+    if category is not None:
+        clean_cat = category.strip()
+        if not clean_cat:
+            raise ValueError("Категория не может быть пустой")
+        service.category = clean_cat
+    if name is not None:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Название услуги не может быть пустым")
+        service.name = clean_name
+    if clear_description:
+        service.description = None
+    elif description is not None:
+        clean_desc = description.strip()
+        service.description = clean_desc if clean_desc else None
+    if duration_minutes is not None:
+        if duration_minutes <= 0:
+            raise ValueError("Длительность услуги должна быть больше 0")
+        service.duration_minutes = int(duration_minutes)
+    if price is not None:
+        money_price = to_money(price)
+        if money_price < 0:
+            raise ValueError("Цена услуги не может быть отрицательной")
+        service.price = money_price
+    if is_active is not None:
+        service.is_active = bool(is_active)
+
+
 async def update_service(
     session: AsyncSession,
     service_id: int,
-    category: Optional[str] = None,
-    name: Optional[str] = None,
-    description: Optional[str] = None,
-    duration_minutes: Optional[int] = None,
-    price: Optional[float | Decimal] = None,
-    is_active: Optional[bool] = None,
-    admin_telegram_id: Optional[int] = None,
+    category: str | None = None,
+    name: str | None = None,
+    description: str | None = None,
+    duration_minutes: int | None = None,
+    price: float | Decimal | None = None,
+    is_active: bool | None = None,
+    admin_telegram_id: int | None = None,
     *,
     clear_description: bool = False,
 ) -> Service:
@@ -311,32 +368,16 @@ async def update_service(
         if not service:
             raise EntityNotFoundError("Услуга не найдена")
 
-        if category is not None:
-            clean_cat = category.strip()
-            if not clean_cat:
-                raise ValueError("Категория не может быть пустой")
-            service.category = clean_cat
-        if name is not None:
-            clean_name = name.strip()
-            if not clean_name:
-                raise ValueError("Название услуги не может быть пустым")
-            service.name = clean_name
-        if clear_description:
-            service.description = None
-        elif description is not None:
-            clean_desc = description.strip()
-            service.description = clean_desc if clean_desc else None
-        if duration_minutes is not None:
-            if duration_minutes <= 0:
-                raise ValueError("Длительность услуги должна быть больше 0")
-            service.duration_minutes = int(duration_minutes)
-        if price is not None:
-            money_price = to_money(price)
-            if money_price < 0:
-                raise ValueError("Цена услуги не может быть отрицательной")
-            service.price = money_price
-        if is_active is not None:
-            service.is_active = bool(is_active)
+        _apply_service_field_updates(
+            service,
+            category=category,
+            name=name,
+            description=description,
+            duration_minutes=duration_minutes,
+            price=price,
+            is_active=is_active,
+            clear_description=clear_description,
+        )
 
         await session.commit()
         logger.info(f"Service #{service.id} '{service.name}' updated")
@@ -346,7 +387,7 @@ async def update_service(
 async def delete_service(
     session: AsyncSession,
     service_id: int,
-    admin_telegram_id: Optional[int] = None,
+    admin_telegram_id: int | None = None,
 ) -> Service:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
         raise PermissionError("Удаление услуги доступно только администраторам")
@@ -370,7 +411,7 @@ async def delete_service(
             )
 
         service.is_active = False
-        service.archived_at = datetime.now(timezone.utc)
+        service.archived_at = datetime.now(UTC)
         await session.commit()
         logger.info(f"Service #{service.id} '{service.name}' archived by admin {admin_telegram_id}")
         return service
@@ -407,7 +448,7 @@ async def toggle_service_active(
     service_id: int,
     admin_telegram_id: int,
     *,
-    target_active: Optional[bool] = None,
+    target_active: bool | None = None,
 ) -> Service:
     if not settings.is_admin(admin_telegram_id):
         raise PermissionError("Действие разрешено только администраторам")

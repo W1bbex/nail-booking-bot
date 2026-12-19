@@ -1,22 +1,22 @@
-import logging
-import os
-from logging.handlers import RotatingFileHandler
-from pathlib import Path
+from __future__ import annotations
 
-BASE_DIR = Path(os.environ.get("NAIL_BASE_DIR") or Path(__file__).resolve().parent.parent).resolve()
+import logging
+from logging.handlers import RotatingFileHandler
+
+from core.config import BASE_DIR
+
 LOGS_DIR = BASE_DIR / "logs"
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOGS_DIR / "app.log"
 
-_configured = False
+_LOGGER_STATE: dict[str, bool] = {"configured": False}
 
 
 def setup_logger(name: str = "main") -> logging.Logger:
-    global _configured
     full_name = f"nail_studio.{name}" if not name.startswith("nail_studio") else name
     logger = logging.getLogger(full_name)
 
-    if not _configured:
+    if not _LOGGER_STATE["configured"]:
         root_logger = logging.getLogger()
         root_logger.setLevel(logging.INFO)
 
@@ -42,6 +42,6 @@ def setup_logger(name: str = "main") -> logging.Logger:
         file_handler.setFormatter(formatter)
         root_logger.addHandler(file_handler)
 
-        _configured = True
+        _LOGGER_STATE["configured"] = True
 
     return logger

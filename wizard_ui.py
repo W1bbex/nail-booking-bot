@@ -1,8 +1,12 @@
 """Small, consistent terminal controls for the setup wizard."""
+
+from __future__ import annotations
+
 import os
 import shutil
 import sys
 import textwrap
+from collections.abc import Sequence
 
 
 def clear() -> None:
@@ -10,7 +14,7 @@ def clear() -> None:
         os.system("cls")
 
 
-def panel(title: str, lines=()) -> None:
+def panel(title: str, lines: Sequence[object] = ()) -> None:
     from launcher import enable_color
     width = max(25, min(58, shutil.get_terminal_size((80, 25)).columns - 6))
     print("\n  ┌" + "─" * width + "┐")
@@ -58,14 +62,67 @@ def field(label: str, default: str = "") -> str:
         length = len(visible)
 
 
-def _fallback_choose(title: str, options: tuple, lines=()) -> str:
+def _fallback_choose(
+    title: str,
+    options: tuple[tuple[str, str], ...],
+    lines: Sequence[object] = (),
+) -> str:
     panel(title, lines)
     for key, label in options:
         print(f"  {key}. {label}")
     return field("Выбор", options[0][0])
 
 
-def choose(title: str, options: tuple, lines=()) -> str:
+def _handle_choose_key(
+    key: object,
+    options: tuple[tuple[str, str], ...],
+    selected: int,
+) -> tuple[str | None, int, bool]:
+    vk = getattr(key, "virtual_key", 0)
+    if vk == 0x1B:
+        raise KeyboardInterrupt
+    if vk == 13:
+        return options[selected][0], selected, False
+    if vk in (0x26, 0x28):
+        return None, (selected + (-1 if vk == 0x26 else 1)) % len(options), True
+    char_val = getattr(getattr(key, "char", None), "unicode", "")
+    if char_val in {opt_key for opt_key, _ in options}:
+        return str(char_val), selected, False
+    return None, selected, False
+
+
+def _handle_choose_mouse(
+    mouse: object,
+    origin_y: int,
+    options: tuple[tuple[str, str], ...],
+    selected: int,
+    armed: int | None,
+    left: bool,
+) -> tuple[str | None, int, int | None, bool, bool]:
+    flags = getattr(mouse, "flags", 0)
+    buttons = getattr(mouse, "buttons", 0)
+    if flags == 4:
+        raw_delta = (buttons >> 16) & 0xFFFF
+        if raw_delta != 0:
+            delta = -1 if raw_delta < 32768 else 1
+            return None, max(0, min(len(options) - 1, selected + delta)), None, left, True
+    pressed = bool(buttons & 1)
+    pos = getattr(mouse, "position", None)
+    if pressed and not left and flags in (0, 2) and pos is not None:
+        row = (pos.y - origin_y) // 2
+        if 0 <= row < len(options) and 2 <= pos.x <= 60:
+            if armed == row:
+                return options[row][0], selected, armed, pressed, False
+            return None, row, row, True, True
+        return None, selected, None, pressed, False
+    return None, selected, armed, pressed, False
+
+
+def choose(
+    title: str,
+    options: tuple[tuple[str, str], ...],
+    lines: Sequence[object] = (),
+) -> str:
     if os.name != "nt" or not sys.stdin.isatty() or not sys.stdout.isatty():
         return _fallback_choose(title, options, lines)
     from console_mouse import ConsoleInput
@@ -77,7 +134,7 @@ def choose(title: str, options: tuple, lines=()) -> str:
                 clear()
                 console.enable_mouse()
                 panel(title, lines)
-                x, y = console.cursor()
+                _x, y = console.cursor()
                 for index, (_key, label) in enumerate(options):
                     row = f"  {'›' if index == selected else ' '}  {label}"
                     print(f"\033[7m{row}\033[0m" if index == selected and enable_color() else row)
@@ -86,35 +143,19 @@ def choose(title: str, options: tuple, lines=()) -> str:
                 while True:
                     event = console.read()
                     if event.event_type == 1 and event.event.key.down:
-                        key = event.event.key
-                        if key.virtual_key in (0x1B,):
-                            raise KeyboardInterrupt
-                        if key.virtual_key == 13:
-                            return options[selected][0]
-                        if key.virtual_key in (0x26, 0x28):
-                            selected = (selected + (-1 if key.virtual_key == 0x26 else 1)) % len(options)
+                        chosen, selected, redraw = _handle_choose_key(event.event.key, options, selected)
+                        if chosen is not None:
+                            return chosen
+                        if redraw:
                             armed = None
                             break
-                        if key.char.unicode in {key for key, _ in options}:
-                            return key.char.unicode
                     elif event.event_type == 2:
-                        mouse = event.event.mouse
-                        if mouse.flags == 4:
-                            raw_delta = (mouse.buttons >> 16) & 0xFFFF
-                            if raw_delta != 0:
-                                delta = -1 if raw_delta < 32768 else 1
-                                selected = max(0, min(len(options) - 1, selected + delta))
-                                armed = None
-                                break
-                        pressed = bool(mouse.buttons & 1)
-                        row = (mouse.position.y - y) // 2
-                        if pressed and not left and mouse.flags in (0, 2):
-                            if 0 <= row < len(options) and 2 <= mouse.position.x <= 60:
-                                if armed == row:
-                                    return options[row][0]
-                                armed, selected, left = row, row, True
-                                break
-                            armed = None
-                        left = pressed
+                        chosen, selected, armed, left, redraw = _handle_choose_mouse(
+                            event.event.mouse, y, options, selected, armed, left
+                        )
+                        if chosen is not None:
+                            return chosen
+                        if redraw:
+                            break
     except (OSError, Exception):
         return _fallback_choose(title, options, lines)

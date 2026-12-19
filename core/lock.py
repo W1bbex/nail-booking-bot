@@ -1,8 +1,9 @@
+from __future__ import annotations
+
 import os
 import sys
 import time
 from pathlib import Path
-from typing import Optional
 
 from core.logger import BASE_DIR, setup_logger
 
@@ -43,49 +44,54 @@ class SingleInstanceLock:
     def __init__(self, lock_path: Path = LOCK_FILE) -> None:
         self.lock_path = lock_path
         self._acquired = False
-        self._fd: Optional[int] = None
+        self._fd: int | None = None
+
+    def _open_lock_fd(self) -> int:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        for attempt in range(3):
+            try:
+                return os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
+        raise RuntimeError("Unreachable lock open retry state")
+
+    def _log_existing_owner_pid(self) -> None:
+        try:
+            content = self.lock_path.read_text(encoding="utf-8").strip()
+            if content.isascii() and content.isdigit():
+                logger.warning(f"Another instance is already running with PID {content}.")
+        except OSError:
+            pass
+
+    def _record_current_pid(self, fd: int, current_pid: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        content = os.read(fd, 64).decode("utf-8", errors="replace").strip()
+        old_pid = int(content) if (content.isascii() and content.isdigit()) else None
+        if old_pid is not None and old_pid != current_pid:
+            logger.info(f"Replacing stale lock PID {old_pid} after acquiring exclusive OS file lock.")
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, str(current_pid).encode("utf-8"))
 
     def acquire(self) -> bool:
         if self._acquired:
             return True
 
         current_pid = os.getpid()
-        fd_opened: Optional[int] = None
+        fd_opened: int | None = None
         try:
-            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-            for attempt in range(3):
-                try:
-                    fd_opened = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-                    break
-                except PermissionError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(0.05)
-            if fd_opened is None:
-                return False
-            fd: int = fd_opened
+            fd_opened = self._open_lock_fd()
             try:
-                _try_lock_fd(fd)
+                _try_lock_fd(fd_opened)
             except OSError:
-                try:
-                    content = self.lock_path.read_text(encoding="utf-8").strip()
-                    if content.isascii() and content.isdigit():
-                        logger.warning(f"Another instance is already running with PID {content}.")
-                except OSError:
-                    pass
-                os.close(fd)
+                self._log_existing_owner_pid()
+                os.close(fd_opened)
                 return False
 
-            os.lseek(fd, 0, os.SEEK_SET)
-            content = os.read(fd, 64).decode("utf-8", errors="replace").strip()
-            old_pid = int(content) if (content.isascii() and content.isdigit()) else None
-            if old_pid is not None and old_pid != current_pid:
-                logger.info(f"Replacing stale lock PID {old_pid} after acquiring exclusive OS file lock.")
-
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.ftruncate(fd, 0)
-            os.write(fd, str(current_pid).encode("utf-8"))
-            self._fd = fd
+            self._record_current_pid(fd_opened, current_pid)
+            self._fd = fd_opened
             self._acquired = True
             return True
         except Exception as e:

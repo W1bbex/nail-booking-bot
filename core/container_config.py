@@ -1,4 +1,7 @@
 """Prepare the container's server binding without changing salon settings."""
+
+from __future__ import annotations
+
 import json
 import os
 import tempfile
@@ -28,4 +31,8 @@ def configure_container(config_path: Path) -> None:
 
 
 if __name__ == "__main__":
-    configure_container(Path(__file__).resolve().parent.parent / "config.json")
+    root = Path(__file__).resolve().parent.parent
+    target = root / "config.json"
+    if not target.is_file():
+        target = root / "config.example.json"
+    configure_container(target)
