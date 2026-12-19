@@ -38,8 +38,7 @@
    ```powershell
    python -m venv .venv
    .\.venv\Scripts\activate
-   pip install -r requirements.txt
-   pip install -r requirements-dev.txt
+   pip install -e ".[dev]"
    ```
 2. Откройте консольную панель (`python launcher.py`):
    - **Пункт 1** — локальный предпросмотр Mini App без реального токена (`NAIL_LOCAL_PREVIEW=1`).
@@ -74,8 +73,8 @@
 
 ```powershell
 ruff check .
-mypy core api handlers notifiers ui bot.py launcher.py
-pytest --cov=api --cov=core --cov=handlers --cov=notifiers --cov=ui --cov=bot --cov=launcher --cov-fail-under=77
+mypy core api handlers notifiers ui bot.py console_mouse.py launcher.py owner_setup.py setup_wizard.py wizard_ui.py
+pytest --cov=api --cov=core --cov=handlers --cov=notifiers --cov=ui --cov=bot --cov=console_mouse --cov=launcher --cov=owner_setup --cov=setup_wizard --cov=wizard_ui --cov-fail-under=82
 ```
 
 Тесты проверяют подбор слотов, исключение блокировок и обедов, ролевую модель (HMAC `initData` и запрет доступа к 21 админской операции для клиента и мастера), конкурентную защиту от двойной брони, транзакционный outbox и архитектурные границы.

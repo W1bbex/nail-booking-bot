@@ -24,8 +24,10 @@ bot.lock
 .env
 .env.*
 ..env.*
+config.json
 *.tmp
 !.env.example
+!config.example.json
 
 # Pytest / Coverage
 .pytest_cache/

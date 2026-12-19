@@ -13,31 +13,29 @@ PROD_TARGETS: tuple[Path, ...] = (
     ROOT / "notifiers",
     ROOT / "ui",
     ROOT / "bot.py",
+    ROOT / "console_mouse.py",
     ROOT / "launcher.py",
+    ROOT / "owner_setup.py",
+    ROOT / "setup_wizard.py",
+    ROOT / "wizard_ui.py",
 )
 INTERNAL_PACKAGES: frozenset[str] = frozenset({"api", "core", "handlers", "notifiers", "ui"})
 TESTS_ROOT = ROOT / "tests"
 MAX_MODULE_LOC = 500
 _SKIP_PARTS = {".venv", "venv", "__pycache__", ".git", ".cache", "build", "dist"}
 
-CLI_PRINT_ALLOWLIST: frozenset[str] = frozenset({"launcher.py"})
+CLI_PRINT_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "launcher.py",
+        "owner_setup.py",
+        "setup_wizard.py",
+        "wizard_ui.py",
+    }
+)
 ENV_READ_ALLOWLIST: frozenset[str] = frozenset({"core/config.py"})
-# Ratchet: pre-existing legacy debt (shrink-only)
-LEGACY_ENV_READ_ALLOWLIST: frozenset[str] = frozenset({"core/logger.py", "launcher.py"})
-LEGACY_OVERSIZED_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "core/booking_service.py",
-        "handlers/admin_manual_booking.py",
-    }
-)
-LEGACY_LAYER_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("core/booking_expiration_service.py", "notifiers.booking_notifier"),
-    }
-)
 
 FORBIDDEN_LAYER_IMPORTS: dict[str, tuple[str, ...]] = {
-    "core": ("api", "handlers", "ui", "notifiers"),
+    "core": ("api", "handlers", "ui", "notifiers", "fastapi", "starlette", "aiogram", "uvicorn"),
     "ui": ("api", "handlers", "notifiers", "sqlalchemy", "sqlite3", "aiosqlite"),
     "notifiers": ("api", "handlers"),
 }
@@ -88,11 +86,10 @@ def test_no_disallowed_print_calls() -> None:
 
 
 def test_env_reads_confined_to_config() -> None:
-    allowed = ENV_READ_ALLOWLIST | LEGACY_ENV_READ_ALLOWLIST
     violations: list[str] = []
     for path in _iter_prod_files():
         rel = path.relative_to(ROOT).as_posix()
-        if rel in allowed:
+        if rel in ENV_READ_ALLOWLIST:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
@@ -123,8 +120,6 @@ def test_module_size_within_limit() -> None:
     violations: list[str] = []
     for path in _iter_prod_files():
         rel = path.relative_to(ROOT).as_posix()
-        if rel in LEGACY_OVERSIZED_ALLOWLIST:
-            continue
         loc = len(path.read_text(encoding="utf-8").splitlines())
         if loc > MAX_MODULE_LOC:
             violations.append(f"{rel} ({loc} LOC > {MAX_MODULE_LOC})")
@@ -150,6 +145,5 @@ def test_layer_import_boundaries() -> None:
                 continue
             for name in names:
                 if any(name == bad or name.startswith(bad + ".") for bad in forbidden):
-                    if (rel, name) not in LEGACY_LAYER_ALLOWLIST:
-                        violations.append(f"{rel}:{node.lineno} imports {name}")
+                    violations.append(f"{rel}:{node.lineno} imports {name}")
     assert not violations, f"Layer boundary violations: {violations}"
