@@ -7,7 +7,7 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.models import Booking
-from notifiers.delivery_engine import DeliveryContext, resolve_notifier_hook, run_outbox_notification
+from notifiers.delivery_engine import DeliveryContext, run_outbox_notification
 from ui.dashboards import (
     notification_booking_cancelled,
     notification_booking_confirmed,
@@ -101,10 +101,7 @@ async def notify_booking_confirmed(
                 dedup_sent=True,
                 dedup_kinds=("master_card", "master_claim"),
             )
-        render_confirmed = resolve_notifier_hook(
-            "notification_booking_confirmed", notification_booking_confirmed
-        )
-        await ctx.notify_client(render_confirmed(b))
+        await ctx.notify_client(notification_booking_confirmed(b))
 
     await run_outbox_notification(
         session,
@@ -176,11 +173,8 @@ async def notify_manual_booking_created(
 
     async def _deliver(ctx: DeliveryContext) -> None:
         b = ctx.booking
-        render_confirmed = resolve_notifier_hook(
-            "notification_booking_confirmed", notification_booking_confirmed
-        )
         await ctx.notify_admins(
-            render_confirmed(b),
+            notification_booking_confirmed(b),
             exclude_telegram_id=actor_admin_id,
         )
         await ctx.notify_master(is_auto=False, dedup_sent=dedup_sent)
@@ -215,11 +209,8 @@ async def notify_booking_reassigned(
 
     async def _deliver(ctx: DeliveryContext) -> None:
         b = ctx.booking
-        render_confirmed = resolve_notifier_hook(
-            "notification_booking_confirmed", notification_booking_confirmed
-        )
         await ctx.notify_master(is_auto=False, dedup_sent=False)
-        await ctx.notify_client(render_confirmed(b), positional=True)
+        await ctx.notify_client(notification_booking_confirmed(b), positional=True)
         if sync_cards:
             await ctx.sync_cards()
 

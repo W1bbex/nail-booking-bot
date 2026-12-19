@@ -12,7 +12,6 @@ from core.models import Booking
 from notifiers.delivery_engine import (
     DeliveryContext,
     parse_declined_ids,
-    resolve_notifier_hook,
     run_outbox_notification,
 )
 from ui.dashboards import (
@@ -85,10 +84,7 @@ async def notify_master_claimed(
 
     async def _deliver(ctx: DeliveryContext) -> None:
         b = ctx.booking
-        render_confirmed = resolve_notifier_hook(
-            "notification_booking_confirmed", notification_booking_confirmed
-        )
-        await ctx.notify_client(render_confirmed(b), positional=True)
+        await ctx.notify_client(notification_booking_confirmed(b), positional=True)
         await ctx.notify_admins(
             admin_master_claimed_message(b),
             exclude_telegram_id=claimer_telegram_id or None,
@@ -243,12 +239,9 @@ async def notify_booking_auto_assigned(
             if resolved_master is not None
             else (master_name or "Мастер")
         )
-        render_confirmed = resolve_notifier_hook(
-            "notification_booking_confirmed", notification_booking_confirmed
-        )
         await ctx.notify_master(is_auto=True, dedup_sent=dedup_sent, log_level=logging.ERROR)
         await ctx.notify_client(
-            render_confirmed(b),
+            notification_booking_confirmed(b),
             client_telegram_id=client_telegram_id,
             positional=True,
             log_level=logging.ERROR,

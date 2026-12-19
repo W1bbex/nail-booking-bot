@@ -1,4 +1,4 @@
-"""Compatibility facade re-exporting booking notification helpers and patchable hooks."""
+"""Compatibility facade re-exporting booking notification helpers."""
 
 from __future__ import annotations
 

@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import logging
-import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, TypeVar, cast
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -35,15 +34,6 @@ from notifiers.telegram_transport import (
 )
 
 logger = setup_logger("booking_notifier")
-_T = TypeVar("_T")
-
-
-def resolve_notifier_hook(name: str, default: _T) -> _T:
-    """Resolve optional test monkeypatches installed on the notifiers.booking_notifier facade."""
-    facade = sys.modules.get("notifiers.booking_notifier")
-    if facade is not None:
-        return cast(_T, getattr(facade, name, default))
-    return default
 
 
 def parse_declined_ids(booking: Booking, exclude_ids: list[int] | None = None) -> list[int]:
@@ -95,9 +85,8 @@ class DeliveryContext:
     async def sync_cards(self) -> None:
         if await self._is_aborted_stale():
             return
-        sync_fn = resolve_notifier_hook("sync_booking_messages", sync_booking_messages)
         self.errors.extend(
-            await sync_fn(
+            await sync_booking_messages(
                 self.session,
                 self.bot,
                 self.booking.id,

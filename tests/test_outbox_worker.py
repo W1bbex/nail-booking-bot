@@ -364,7 +364,9 @@ async def test_stale_worker_aborts_delivery_when_lease_reclaimed(db_session, mon
     row.next_attempt_at = lease1
     await db_session.commit()
 
-    orig_sync = booking_notifier.sync_booking_messages
+    from notifiers import delivery_engine
+
+    orig_sync = delivery_engine.sync_booking_messages
 
     async def _reclaim_during_sync(session, bot, booking_id, **kwargs):
         async with maker() as s2:
@@ -375,7 +377,7 @@ async def test_stale_worker_aborts_delivery_when_lease_reclaimed(db_session, mon
             await s2.commit()
         return await orig_sync(session, bot, booking_id, **kwargs)
 
-    monkeypatch.setattr(booking_notifier, "sync_booking_messages", _reclaim_during_sync)
+    monkeypatch.setattr(delivery_engine, "sync_booking_messages", _reclaim_during_sync)
 
     stale_bot = SimpleNamespace(
         send_message=AsyncMock(return_value=SimpleNamespace(message_id=801)),
@@ -543,7 +545,6 @@ async def test_outbox_worker_registry_and_unknown_event_handling(db_session, mon
     )
     unknown_row = await enqueue_notification(db_session, "nonexistent_event_type", created.booking.id, {})
     dummy_bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
-    monkeypatch.setattr(booking_notifier, "notification_booking_confirmed", lambda _b: "ok")
     processed = await outbox_worker.process_notification_outbox(db_session, dummy_bot)
     assert processed == 1
     await db_session.refresh(unknown_row)

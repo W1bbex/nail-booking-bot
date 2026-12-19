@@ -15,7 +15,7 @@ from core.booking_expiration_service import process_expired_bookings
 from core.booking_service import cancel_booking, complete_booking, confirm_booking, create_booking
 from core.config import get_salon_now, settings
 from core.models import BookingMessage, Master, NotificationOutbox
-from notifiers import booking_notifier
+from notifiers import lifecycle_notifiers
 from notifiers.assignment_notifiers import dispatch_expired_booking_notifications
 from notifiers.booking_notifier import (
     notify_booking_completed,
@@ -560,7 +560,7 @@ async def test_notifier_unexpected_exception_records_outbox_retry(db_session, mo
     def crash_template(_booking):
         raise RuntimeError("Template formatting crash")
 
-    monkeypatch.setattr(booking_notifier, "notification_booking_confirmed", crash_template)
+    monkeypatch.setattr(lifecycle_notifiers, "notification_booking_confirmed", crash_template)
     healthy_bot = SimpleNamespace(
         send_message=AsyncMock(return_value=SimpleNamespace(message_id=999)),
         edit_message_text=AsyncMock(),
