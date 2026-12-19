@@ -1,0 +1,161 @@
+"""Behavioral tests for bot.py lifecycle helpers, polling retry, and graceful shutdown."""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+import bot as bot_module
+from core.config import settings
+
+
+@pytest.mark.asyncio
+async def test_setup_bot_commands_registers_client_and_admin_scopes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "admin_telegram_ids", [111, 222])
+    fake_bot = SimpleNamespace(set_my_commands=AsyncMock())
+
+    await bot_module.setup_bot_commands(fake_bot)  # type: ignore[arg-type]
+    # 1 default scope + 2 per-admin scopes
+    assert fake_bot.set_my_commands.await_count == 3
+
+    # Personal scope failure does not abort overall registration
+    fake_bot.set_my_commands = AsyncMock(side_effect=[None, RuntimeError("blocked"), None])
+    await bot_module.setup_bot_commands(fake_bot)  # type: ignore[arg-type]
+    assert fake_bot.set_my_commands.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_start_telegram_polling_retries_and_honors_stop_event() -> None:
+    target_app = SimpleNamespace(state=SimpleNamespace(bot=None, telegram_ready=None))
+    attempts = 0
+
+    def failing_factory(_token: str) -> object:
+        nonlocal attempts
+        attempts += 1
+        return SimpleNamespace(
+            get_me=AsyncMock(side_effect=RuntimeError("network down")),
+            session=SimpleNamespace(close=AsyncMock()),
+        )
+
+    # Stop event already set short-circuits immediately
+    stopped = asyncio.Event()
+    stopped.set()
+    res = await bot_module.start_telegram_polling_with_retry(
+        target_app,
+        "123:real_token",
+        stop_event=stopped,
+        bot_factory=failing_factory,  # type: ignore[arg-type]
+    )
+    assert res == (None, None, None)
+    assert attempts == 0
+
+    # Exhausting attempts raises RuntimeError and resets readiness
+    with pytest.raises(RuntimeError, match="after 2 attempts"):
+        await bot_module.start_telegram_polling_with_retry(
+            target_app,
+            "123:real_token",
+            max_attempts=2,
+            base_retry_delay=0.01,
+            bot_factory=failing_factory,  # type: ignore[arg-type]
+        )
+    assert attempts == 2
+    assert target_app.state.bot is None
+    assert target_app.state.telegram_ready is False
+
+
+@pytest.mark.asyncio
+async def test_wait_for_db_ready_handles_ready_and_early_exit() -> None:
+    ready = asyncio.Event()
+    ready.set()
+    never = asyncio.create_task(asyncio.sleep(10))
+    try:
+        assert await bot_module.wait_for_db_ready(never, ready) is True
+    finally:
+        never.cancel()
+        await asyncio.gather(never, return_exceptions=True)
+
+    # Server exits before DB ready event fires -> returns False promptly
+    unready = asyncio.Event()
+
+    async def exit_early() -> None:
+        await asyncio.sleep(0.01)
+
+    exiting = asyncio.create_task(exit_early())
+    assert await bot_module.wait_for_db_ready(exiting, unready) is False
+
+
+@pytest.mark.asyncio
+async def test_start_bot_if_configured_dev_mode_and_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "dev_mode", True)
+    monkeypatch.setattr(settings, "bot_token", "987654321:ValidLookingToken")
+    bot, dp, task, failed = await bot_module._start_bot_if_configured(asyncio.Event())
+    assert (bot, dp, task, failed) == (None, None, None, False)
+
+    monkeypatch.setattr(settings, "dev_mode", False)
+    monkeypatch.setattr(
+        bot_module,
+        "start_telegram_polling_with_retry",
+        AsyncMock(side_effect=RuntimeError("telegram unreachable")),
+    )
+    bot, dp, task, failed = await bot_module._start_bot_if_configured(asyncio.Event())
+    assert (bot, dp, task, failed) == (None, None, None, True)
+    assert bot_module.app.state.telegram_ready is False
+
+
+@pytest.mark.asyncio
+async def test_await_core_tasks_detects_task_exception() -> None:
+    async def boom() -> None:
+        raise ValueError("fatal loop crash")
+
+    failing_task = asyncio.create_task(boom())
+    has_err = await bot_module._await_core_tasks([failing_task])
+    assert has_err is True
+
+    async def ok() -> None:
+        await asyncio.sleep(0.01)
+
+    ok_task = asyncio.create_task(ok())
+    assert await bot_module._await_core_tasks([ok_task]) is False
+
+
+@pytest.mark.asyncio
+async def test_shutdown_services_stops_tasks_closes_session_and_releases_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_close_db = AsyncMock()
+    released = False
+
+    def fake_release() -> None:
+        nonlocal released
+        released = True
+
+    monkeypatch.setattr(bot_module, "close_db", fake_close_db)
+    monkeypatch.setattr(bot_module.lock, "release", fake_release)
+    monkeypatch.setattr(settings, "dev_mode", False)
+
+    stop_event = asyncio.Event()
+    server = SimpleNamespace(should_exit=False)
+    server_task = asyncio.create_task(asyncio.sleep(10))
+    worker_task = asyncio.create_task(asyncio.sleep(10))
+    fake_bot = SimpleNamespace(session=SimpleNamespace(close=AsyncMock()))
+
+    await bot_module._shutdown_services(
+        server,  # type: ignore[arg-type]
+        server_task,
+        [server_task, worker_task],
+        fake_bot,  # type: ignore[arg-type]
+        stop_event,
+    )
+    assert stop_event.is_set() is True
+    assert server.should_exit is True
+    assert bot_module.app.state.telegram_ready is False
+    fake_bot.session.close.assert_awaited_once()
+    fake_close_db.assert_awaited_once()
+    assert released is True
