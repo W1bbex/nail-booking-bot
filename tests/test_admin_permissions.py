@@ -6,10 +6,10 @@ import pytest_asyncio
 from fastapi import HTTPException
 
 from api.auth import require_admin
-from core import booking_service
 from core import config as core_config
 from core.config import settings
 from core.models import Master, User
+from tests.booking_helpers import create_booking
 
 MASTER_ID = 777001
 ADMIN_ID = 999000199
@@ -56,7 +56,7 @@ async def permission_data(db_session, tmp_path, monkeypatch):
     master.telegram_id = MASTER_ID
     await db_session.commit()
     booking = (
-        await booking_service.create_booking(
+        await create_booking(
             session=db_session,
             client_telegram_id=999000101,
             client_name="Test client",

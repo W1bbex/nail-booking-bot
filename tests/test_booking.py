@@ -5,14 +5,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_assignment_service import (
+from core.booking_expiration_service import process_expired_bookings
+from core.booking_reassign_service import (
     admin_reassign_booking,
-    claim_booking_by_master,
     client_accept_any_master,
     client_reassign_booking_from_request,
-    decline_booking_by_master,
 )
-from core.booking_expiration_service import process_expired_bookings
 from core.booking_service import (
     BookingMutationResult,
     BookingOptions,
@@ -20,11 +18,12 @@ from core.booking_service import (
     cancel_booking,
     complete_booking,
     confirm_booking,
-    create_booking,
     create_booking_from_request,
 )
 from core.config import get_salon_now
+from core.master_actions_service import claim_booking_by_master, decline_booking_by_master
 from core.models import Booking, Master
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio

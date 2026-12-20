@@ -4,16 +4,13 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_assignment_service import (
-    admin_reassign_booking,
-    client_accept_any_master,
-    decline_booking_by_master,
-)
 from core.booking_expiration_service import process_expired_bookings
-from core.booking_service import create_booking
+from core.booking_reassign_service import admin_reassign_booking, client_accept_any_master
 from core.config import get_salon_now, settings
 from core.exceptions import BookingConflictError
+from core.master_actions_service import decline_booking_by_master
 from core.models import Master
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio
@@ -105,7 +102,7 @@ async def test_admin_reassign_rejects_overdue_pending_and_ended_confirmed(
     assert b_ended.status == "confirmed" and b_ended.master_id == 1
 
     # Emergency reassignment remains allowed while an already-confirmed visit is in progress
-    monkeypatch.setattr("core.booking_assignment_service.get_salon_now", lambda: mid_visit_now)
+    monkeypatch.setattr("core.booking_reassign_service.get_salon_now", lambda: mid_visit_now)
     reassigned = await admin_reassign_booking(db_session, ongoing_id, new_master_id=2, admin_telegram_id=9001)
     assert reassigned.booking.master_id == 2
     assert reassigned.booking.status == "confirmed"
@@ -150,13 +147,13 @@ async def test_master_cannot_decline_ended_confirmed_or_overdue_pending_booking(
     ).booking
 
     after_ended_now = datetime.combine(b_confirmed.booking_date, b_confirmed.end_time)
-    monkeypatch.setattr("core.booking_assignment_service.get_salon_now", lambda: after_ended_now)
+    monkeypatch.setattr("core.master_actions_service.get_salon_now", lambda: after_ended_now)
     res_ended = await decline_booking_by_master(db_session, b_confirmed.id, 301)
     assert res_ended.ok is False and res_ended.stale_card is True
     assert "окончания" in res_ended.message
 
     after_pending_start = datetime.combine(b_pending.booking_date, b_pending.start_time)
-    monkeypatch.setattr("core.booking_assignment_service.get_salon_now", lambda: after_pending_start)
+    monkeypatch.setattr("core.master_actions_service.get_salon_now", lambda: after_pending_start)
     res_pending = await decline_booking_by_master(db_session, b_pending.id, 301)
     assert res_pending.ok is False and res_pending.stale_card is True
     assert "начала" in res_pending.message
@@ -175,9 +172,9 @@ async def test_master_cannot_decline_ended_confirmed_or_overdue_pending_booking(
 async def test_client_reassign_booking_updates_in_place_and_validates_constraints(
     db_session: AsyncSession, monkeypatch
 ):
-    from core.booking_assignment_service import client_reassign_booking
     from core.exceptions import DomainPermissionError
     from core.models import Booking
+    from tests.booking_helpers import client_reassign_booking
 
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
     masters[0].telegram_id = 301
@@ -304,7 +301,7 @@ async def test_master_cannot_decline_started_confirmed_any_master_booking_while_
 
     # 1 minute after visit start (before end_time): master cannot self-decline
     mid_visit_now = datetime.combine(booking.booking_date, booking.start_time) + timedelta(minutes=1)
-    monkeypatch.setattr("core.booking_assignment_service.get_salon_now", lambda: mid_visit_now)
+    monkeypatch.setattr("core.master_actions_service.get_salon_now", lambda: mid_visit_now)
     res_decline = await decline_booking_by_master(db_session, booking.id, 301)
     assert res_decline.ok is False and res_decline.stale_card is True
     assert "начавшегося" in res_decline.message
@@ -405,7 +402,7 @@ async def test_expiration_reads_fresh_clock_after_acquiring_booking_lock(
 async def test_client_accept_any_master_and_slots_api_enforce_reassign_deadline(
     client, db_session: AsyncSession, monkeypatch
 ):
-    from core.booking_assignment_service import decline_booking_by_master
+    from core.master_actions_service import decline_booking_by_master
 
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
     masters[0].telegram_id = 301

@@ -7,8 +7,9 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from core.booking_service import _is_active_slot_integrity_error, _mask_phone, create_booking
+from core.booking_service import _is_active_slot_integrity_error, _mask_phone
 from core.models import Booking
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio
@@ -303,7 +304,8 @@ async def test_resolve_manual_client_telegram_id_isolates_hash_collisions(db_ses
 @pytest.mark.asyncio
 async def test_claim_and_reassign_handle_slot_integrity_error_cleanly(db_session: AsyncSession, monkeypatch):
     """claim_booking_by_master and admin_reassign_booking must rollback and report slot conflict on IntegrityError."""
-    from core.booking_assignment_service import admin_reassign_booking, claim_booking_by_master
+    from core.booking_reassign_service import admin_reassign_booking
+    from core.master_actions_service import claim_booking_by_master
     from core.models import Master
 
     target_date = date.today() + timedelta(days=7)
@@ -501,9 +503,9 @@ def _mp_booking_worker(
     os.environ["NAIL_BASE_DIR"] = base_dir_str
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-    from core.booking_service import create_booking
     from core.db_transactions import configure_sqlite_engine
     from core.exceptions import BookingConflictError
+    from tests.booking_helpers import create_booking
 
     async def _run() -> tuple[str, str]:
         eng = create_async_engine(f"sqlite+aiosqlite:///{Path(db_path_str).as_posix()}")

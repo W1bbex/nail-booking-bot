@@ -6,11 +6,11 @@ from typing import Any
 from aiogram import F, Router
 from aiogram.types import CallbackQuery
 
-from core import booking_assignment_service
-from core.booking_assignment_service import get_master_decline_block_reason, is_booking_declinable_now
+from core import master_actions_service
 from core.booking_service import get_booking_with_relations
 from core.database import get_session
 from core.logger import setup_logger
+from core.master_actions_service import get_master_decline_block_reason, is_booking_declinable_now
 from core.models import build_booking_version_token
 from handlers.telegram_utils import (
     is_private_chat_event,
@@ -54,7 +54,7 @@ async def cb_master_claim(call: CallbackQuery) -> None:
         return
     async with get_session() as session:
         try:
-            result = await booking_assignment_service.claim_booking_by_master(
+            result = await master_actions_service.claim_booking_by_master(
                 session, booking_id, call.from_user.id
             )
             booking = result.booking
@@ -209,7 +209,7 @@ async def cb_master_decline(call: CallbackQuery) -> None:
         return
     async with get_session() as session:
         try:
-            result = await booking_assignment_service.decline_booking_by_master(
+            result = await master_actions_service.decline_booking_by_master(
                 session,
                 booking_id,
                 call.from_user.id,

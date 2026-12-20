@@ -11,8 +11,9 @@ from zoneinfo import ZoneInfoNotFoundError
 import pytest
 
 from core import config, database, salon_settings_service, slot_service
-from core.booking_service import cancel_booking, create_booking
+from core.booking_service import cancel_booking
 from core.config import settings
+from tests.booking_helpers import create_booking
 
 FIXED_UTC = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)
 
@@ -156,8 +157,8 @@ def test_miniapp_date_helpers_follow_salon_timezone():
 async def test_timezone_change_preserves_open_deadlines_and_rebases_via_api(client, db_session, tmp_path, monkeypatch):
     from sqlalchemy import select
 
-    from core.booking_assignment_service import decline_booking_by_master
     from core.booking_expiration_service import process_expired_bookings
+    from core.master_actions_service import decline_booking_by_master
     from core.models import Master
 
     cfg_path = tmp_path / "tz_rebase_config.json"
@@ -238,9 +239,10 @@ async def test_timezone_change_failure_preserves_config_and_allows_idempotent_re
 
     import api.routes_admin_salon as routes_salon
     from core import config
-    from core.booking_service import _is_deadline_expired, create_booking, rebase_active_deadlines_for_timezone
+    from core.booking_service import _is_deadline_expired, rebase_active_deadlines_for_timezone
     from core.config import settings
     from core.models import Master
+    from tests.booking_helpers import create_booking
 
     monkeypatch.setattr(
         settings,
@@ -363,8 +365,8 @@ async def test_timezone_rebase_preserves_second_fall_back_occurrence(db_session,
 async def test_decline_reassign_window_last_ten_elapsed_minutes_in_second_fold(db_session, monkeypatch):
     from sqlalchemy import select
 
-    from core.booking_assignment_service import decline_booking_by_master
     from core.booking_service import _is_deadline_expired
+    from core.master_actions_service import decline_booking_by_master
     from core.models import Master
 
     monkeypatch.setattr(settings, "salon", {**settings.salon, "timezone": "Europe/Berlin"})

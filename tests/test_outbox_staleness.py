@@ -5,13 +5,11 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
-from core.booking_assignment_service import (
-    admin_reassign_booking,
-    decline_booking_by_master,
-)
 from core.booking_expiration_service import process_expired_bookings
-from core.booking_service import confirm_booking, create_booking
+from core.booking_reassign_service import admin_reassign_booking
+from core.booking_service import confirm_booking
 from core.config import get_salon_now, settings
+from core.master_actions_service import decline_booking_by_master
 from core.models import BookingMessage, Master, NotificationOutbox
 from notifiers import booking_notifier
 from notifiers.assignment_notifiers import dispatch_expired_booking_notifications
@@ -19,11 +17,12 @@ from notifiers.booking_notifier import (
     notify_booking_confirmed,
 )
 from notifiers.outbox_store import (
+    OutboxDeliveryOutcome,
     claim_outbox_with_lease,
-    enqueue_notification,
-    sync_outbox_delivery,
+    sync_outbox_delivery_outcome,
 )
 from notifiers.outbox_worker import process_notification_outbox
+from tests.booking_helpers import create_booking, enqueue_notification
 
 
 @pytest.mark.asyncio
@@ -100,26 +99,30 @@ async def test_outbox_stale_lease_does_not_overwrite_newer_claim(db_session):
     newer_lease = await claim_outbox_with_lease(db_session, outbox_id, lease_seconds=90)
     assert newer_lease is not None and newer_lease != stale_lease
 
-    await sync_outbox_delivery(
+    await sync_outbox_delivery_outcome(
         db_session,
         booking.id,
         "booking_confirmed",
-        ["stale error"],
+        OutboxDeliveryOutcome(
+            errors=["stale error"],
+            handled_keys={"client:999000101"},
+            expected_lease=stale_lease,
+        ),
         outbox_id=outbox_id,
-        handled_keys={"client:999000101"},
-        expected_lease=stale_lease,
     )
     row = await db_session.get(NotificationOutbox, outbox_id)
     assert row is not None and row.status == "processing" and row.attempts == 0 and row.last_error is None
 
-    await sync_outbox_delivery(
+    await sync_outbox_delivery_outcome(
         db_session,
         booking.id,
         "booking_confirmed",
-        [],
+        OutboxDeliveryOutcome(
+            errors=[],
+            handled_keys={"client:999000101"},
+            expected_lease=newer_lease,
+        ),
         outbox_id=outbox_id,
-        handled_keys={"client:999000101"},
-        expected_lease=newer_lease,
     )
     await db_session.refresh(row)
     assert row.status == "sent"
@@ -446,7 +449,7 @@ async def test_booking_confirmed_delivers_missing_master_card_without_duplicate(
 async def test_outbox_skips_stale_booking_declined_after_reassign_and_second_decline(
     db_session, monkeypatch
 ):
-    from core.booking_assignment_service import client_reassign_booking
+    from tests.booking_helpers import client_reassign_booking
 
     monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
@@ -466,7 +469,7 @@ async def test_outbox_skips_stale_booking_declined_after_reassign_and_second_dec
         lambda: datetime.combine(target_date - timedelta(days=1), time(10, 0)),
     )
     monkeypatch.setattr(
-        "core.booking_assignment_service.get_salon_now",
+        "core.master_actions_service.get_salon_now",
         lambda: datetime.combine(target_date - timedelta(days=1), time(10, 0)),
     )
 
@@ -502,7 +505,7 @@ async def test_outbox_skips_stale_booking_declined_after_reassign_and_second_dec
         enqueue_outbox=False,
     )
     monkeypatch.setattr(
-        "core.booking_assignment_service.get_salon_now",
+        "core.master_actions_service.get_salon_now",
         lambda: datetime.combine(target_date - timedelta(days=1), time(10, 1)),
     )
     dec_b = await decline_booking_by_master(db_session, booking.id, 302, enqueue_outbox=True)

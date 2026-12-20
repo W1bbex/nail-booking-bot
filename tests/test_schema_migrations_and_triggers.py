@@ -7,11 +7,11 @@ from sqlalchemy import BigInteger, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_service import create_booking
 from core.config import get_salon_now, settings
 from core.database import _run_alembic_upgrade
 from core.exceptions import BookingConflictError
 from core.models import Booking, BookingMessage, Master, Service, User
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio
@@ -259,7 +259,7 @@ async def test_manual_booking_distinguishes_international_plus8_from_russian_plu
     db_session, monkeypatch
 ):
     from core.booking_queries import resolve_manual_client_telegram_id
-    from core.booking_service import create_booking
+    from tests.booking_helpers import create_booking
 
     target_day = date.today() + timedelta(days=5)
     monkeypatch.setattr(
@@ -310,10 +310,11 @@ async def test_booking_errors_redact_block_reason_and_hide_engine_parameters(db_
 
     from sqlalchemy.exc import IntegrityError
 
-    from core.booking_service import BookingConflictError, create_booking
+    from core.booking_service import BookingConflictError
     from core.config import get_salon_now
     from core.database import engine
     from core.schedule_service import block_time_interval
+    from tests.booking_helpers import create_booking
 
     assert engine.sync_engine.hide_parameters is True
 
@@ -361,9 +362,9 @@ async def test_booking_errors_redact_block_reason_and_hide_engine_parameters(db_
 
 @pytest.mark.asyncio
 async def test_dst_spring_forward_gap_slots_excluded_and_rejected(db_session, monkeypatch):
-    from core.booking_service import create_booking
     from core.config import settings
     from core.slot_service import get_available_slots
+    from tests.booking_helpers import create_booking
 
     # 2026-03-29 in Europe/Berlin jumps from 01:59 directly to 03:00 (02:00..02:59 do not exist)
     dst_day = date(2026, 3, 29)
@@ -398,9 +399,10 @@ async def test_dst_spring_forward_gap_slots_excluded_and_rejected(db_session, mo
 async def test_update_service_uses_booking_lock_against_concurrent_create(db_session, monkeypatch):
     import asyncio
 
-    from core.booking_service import BookingConflictError, create_booking
+    from core.booking_service import BookingConflictError
     from core.catalog_service import update_service
     from core.config import get_salon_now
+    from tests.booking_helpers import create_booking
 
     target_date = get_salon_now().date() + timedelta(days=5)
 

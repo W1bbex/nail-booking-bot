@@ -6,14 +6,11 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
-from core.booking_assignment_service import (
-    claim_booking_by_master,
-    client_accept_any_master,
-    decline_booking_by_master,
-)
 from core.booking_expiration_service import process_expired_bookings
-from core.booking_service import cancel_booking, complete_booking, confirm_booking, create_booking
+from core.booking_reassign_service import client_accept_any_master
+from core.booking_service import cancel_booking, complete_booking, confirm_booking
 from core.config import get_salon_now, settings
+from core.master_actions_service import claim_booking_by_master, decline_booking_by_master
 from core.models import BookingMessage, Master, NotificationOutbox
 from notifiers import lifecycle_notifiers
 from notifiers.assignment_notifiers import dispatch_expired_booking_notifications
@@ -27,10 +24,10 @@ from notifiers.booking_notifier import (
     notify_master_declined,
 )
 from notifiers.outbox_store import (
-    claim_outbox_entry,
-    enqueue_notification,
+    claim_outbox_with_lease,
 )
 from notifiers.outbox_worker import process_notification_outbox
+from tests.booking_helpers import create_booking, enqueue_notification
 
 
 @pytest.mark.asyncio
@@ -188,7 +185,7 @@ async def _exercise_outbox_leases(db_session, sessions, monkeypatch):
     b_lease = b_lease_res.booking
     lease_outbox_id = b_lease_res.outbox_id
     assert lease_outbox_id is not None
-    assert await claim_outbox_entry(db_session, lease_outbox_id) is True
+    assert await claim_outbox_with_lease(db_session, lease_outbox_id) is not None
 
     blocked_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1002)))
     await notify_booking_created(

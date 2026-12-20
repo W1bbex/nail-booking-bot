@@ -22,9 +22,9 @@ from api.schemas import (
     SalonInfoResponse,
     SlotItemResponse,
 )
-from core.booking_assignment_service import client_reassign_booking_from_request
 from core.booking_deadlines import is_deadline_expired, parse_declined_master_ids
 from core.booking_queries import list_client_bookings
+from core.booking_reassign_service import client_reassign_booking_from_request
 from core.booking_service import (
     BookingOptions,
     BookingRequest,
@@ -40,7 +40,6 @@ from core.catalog_service import (
 )
 from core.config import get_salon_now, settings
 from core.database import get_db
-from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
 from core.models import ACTIVE_BOOKING_STATUSES, Booking, User, get_booking_duration_minutes
 from core.slot_service import get_available_slots
@@ -251,54 +250,44 @@ async def api_create_booking(
             json.dumps(idem_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
 
-    try:
-        result = await create_booking_from_request(
-            db,
-            BookingRequest(
-                client_telegram_id=current_user.telegram_id,
-                client_name=payload.client_name,
-                client_phone=payload.client_phone,
-                master_id=payload.master_id,
-                service_id=payload.service_id,
-                booking_date=payload.date,
-                start_time=payload.start_time,
-                comment=payload.comment,
-                expected_price=payload.expected_price,
-                expected_duration_minutes=payload.expected_duration_minutes,
-            ),
-            BookingOptions(idempotency_key=clean_idem_key, idempotency_hash=idem_hash),
-        )
-        booking = result.booking
-        booking_id_val = booking.id
-        booking_status = booking.status
+    result = await create_booking_from_request(
+        db,
+        BookingRequest(
+            client_telegram_id=current_user.telegram_id,
+            client_name=payload.client_name,
+            client_phone=payload.client_phone,
+            master_id=payload.master_id,
+            service_id=payload.service_id,
+            booking_date=payload.date,
+            start_time=payload.start_time,
+            comment=payload.comment,
+            expected_price=payload.expected_price,
+            expected_duration_minutes=payload.expected_duration_minutes,
+        ),
+        BookingOptions(idempotency_key=clean_idem_key, idempotency_hash=idem_hash),
+    )
+    booking = result.booking
+    booking_id_val = booking.id
+    booking_status = booking.status
 
-        full_booking = await _load_post_commit_booking(db, booking_id_val)
-        response = {
-            "success": True,
-            "booking_id": booking_id_val,
-            "status": booking_status,
-            "master": _booking_master_info(full_booking, booking_id_val),
-            "message": "Заявка на запись успешно оформлена",
-        }
-        if bot and full_booking and not result.idempotent_replay:
-            await _deliver_booking_created_best_effort(
-                db,
-                bot,
-                full_booking,
-                booking_id=booking_id_val,
-                client_telegram_id=current_user.telegram_id,
-                outbox_id=result.outbox_id,
-            )
-        return response
-    except EntityNotFoundError as nf_err:
-        raise HTTPException(status_code=404, detail=str(nf_err)) from nf_err
-    except BookingConflictError as conflict_err:
-        raise HTTPException(status_code=409, detail=str(conflict_err)) from conflict_err
-    except ValueError as val_err:
-        raise HTTPException(status_code=400, detail=str(val_err)) from val_err
-    except Exception as exc:
-        logger.exception("Failed to create booking")
-        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера. Пожалуйста, попробуйте позже.") from exc
+    full_booking = await _load_post_commit_booking(db, booking_id_val)
+    response = {
+        "success": True,
+        "booking_id": booking_id_val,
+        "status": booking_status,
+        "master": _booking_master_info(full_booking, booking_id_val),
+        "message": "Заявка на запись успешно оформлена",
+    }
+    if bot and full_booking and not result.idempotent_replay:
+        await _deliver_booking_created_best_effort(
+            db,
+            bot,
+            full_booking,
+            booking_id=booking_id_val,
+            client_telegram_id=current_user.telegram_id,
+            outbox_id=result.outbox_id,
+        )
+    return response
 
 
 @router.post("/bookings/{booking_id}/reassign", response_model=BookingCreateResponse)
@@ -309,60 +298,48 @@ async def api_reassign_booking(
     db: Annotated[AsyncSession, Depends(get_db)],
     bot: Annotated[Bot | None, Depends(get_bot)],
 ) -> dict:
-    try:
-        result = await client_reassign_booking_from_request(
-            db,
-            booking_id,
-            BookingRequest(
-                client_telegram_id=current_user.telegram_id,
-                client_name=payload.client_name,
-                client_phone=payload.client_phone,
-                master_id=payload.master_id,
-                service_id=payload.service_id,
-                booking_date=payload.date,
-                start_time=payload.start_time,
-                comment=payload.comment,
-                expected_price=payload.expected_price,
-                expected_duration_minutes=payload.expected_duration_minutes,
-            ),
-        )
-        booking = result.booking
-        booking_id_val = booking.id
-        booking_status = booking.status
-        declined_ids = parse_declined_master_ids(booking.declined_master_ids)
+    result = await client_reassign_booking_from_request(
+        db,
+        booking_id,
+        BookingRequest(
+            client_telegram_id=current_user.telegram_id,
+            client_name=payload.client_name,
+            client_phone=payload.client_phone,
+            master_id=payload.master_id,
+            service_id=payload.service_id,
+            booking_date=payload.date,
+            start_time=payload.start_time,
+            comment=payload.comment,
+            expected_price=payload.expected_price,
+            expected_duration_minutes=payload.expected_duration_minutes,
+        ),
+    )
+    booking = result.booking
+    booking_id_val = booking.id
+    booking_status = booking.status
+    declined_ids = parse_declined_master_ids(booking.declined_master_ids)
 
-        full_booking = await _load_post_commit_booking(db, booking_id_val)
-        response = {
-            "success": True,
-            "booking_id": booking_id_val,
-            "status": booking_status,
-            "master": _booking_master_info(full_booking, booking_id_val),
-            "message": "Заявка успешно обновлена и отправлена новому мастеру",
-        }
-        if bot and full_booking:
-            await _deliver_booking_created_best_effort(
-                db,
-                bot,
-                full_booking,
-                booking_id=booking_id_val,
-                client_telegram_id=current_user.telegram_id,
-                outbox_id=result.outbox_id,
-                sync_cards=True,
-                exclude_ids=declined_ids or None,
-                dedup_sent=True,
-            )
-        return response
-    except DomainPermissionError as perm_err:
-        raise HTTPException(status_code=403, detail=str(perm_err)) from perm_err
-    except EntityNotFoundError as nf_err:
-        raise HTTPException(status_code=404, detail=str(nf_err)) from nf_err
-    except BookingConflictError as conflict_err:
-        raise HTTPException(status_code=409, detail=str(conflict_err)) from conflict_err
-    except ValueError as val_err:
-        raise HTTPException(status_code=400, detail=str(val_err)) from val_err
-    except Exception as exc:
-        logger.exception(f"Failed to reassign booking #{booking_id}")
-        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера. Пожалуйста, попробуйте позже.") from exc
+    full_booking = await _load_post_commit_booking(db, booking_id_val)
+    response = {
+        "success": True,
+        "booking_id": booking_id_val,
+        "status": booking_status,
+        "master": _booking_master_info(full_booking, booking_id_val),
+        "message": "Заявка успешно обновлена и отправлена новому мастеру",
+    }
+    if bot and full_booking:
+        await _deliver_booking_created_best_effort(
+            db,
+            bot,
+            full_booking,
+            booking_id=booking_id_val,
+            client_telegram_id=current_user.telegram_id,
+            outbox_id=result.outbox_id,
+            sync_cards=True,
+            exclude_ids=declined_ids or None,
+            dedup_sent=True,
+        )
+    return response
 
 
 @router.get("/bookings", response_model=list[ClientBookingItem])
@@ -403,43 +380,36 @@ async def api_cancel_booking(
     db: Annotated[AsyncSession, Depends(get_db)],
     bot: Annotated[Bot | None, Depends(get_bot)],
 ) -> dict:
-    try:
-        actor_role = "admin" if settings.is_admin(current_user.telegram_id) else "client"
-        result = await cancel_booking(
-            session=db,
-            booking_id=booking_id,
-            actor_telegram_id=current_user.telegram_id,
-            is_admin_action=settings.is_admin(current_user.telegram_id),
-            outbox_payload={"actor_role": actor_role, "alert_admins": True, "alert_client": True, "sync_cards": True},
-        )
-        booking = result.booking
-        booking_id_val = booking.id
-        booking_status = booking.status
-        response = {
-            "success": True,
-            "booking_id": booking_id_val,
-            "status": booking_status,
-            "message": "Запись успешно отменена",
-        }
-        if bot:
-            try:
-                await notify_booking_cancelled(
-                    db,
-                    bot,
-                    booking,
-                    actor_role=actor_role,
-                    alert_admins=True,
-                    outbox_id=result.outbox_id,
-                )
-            except Exception as notify_err:
-                logger.warning(
-                    f"Post-commit cancellation notification error for booking #{booking_id_val}: {notify_err}"
-                )
-                await _rollback_post_commit_work(db, booking_id_val)
-        return response
-    except PermissionError as e:
-        raise HTTPException(status_code=403, detail=str(e)) from e
-    except EntityNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+    actor_role = "admin" if settings.is_admin(current_user.telegram_id) else "client"
+    result = await cancel_booking(
+        session=db,
+        booking_id=booking_id,
+        actor_telegram_id=current_user.telegram_id,
+        is_admin_action=settings.is_admin(current_user.telegram_id),
+        outbox_payload={"actor_role": actor_role, "alert_admins": True, "alert_client": True, "sync_cards": True},
+    )
+    booking = result.booking
+    booking_id_val = booking.id
+    booking_status = booking.status
+    response = {
+        "success": True,
+        "booking_id": booking_id_val,
+        "status": booking_status,
+        "message": "Запись успешно отменена",
+    }
+    if bot:
+        try:
+            await notify_booking_cancelled(
+                db,
+                bot,
+                booking,
+                actor_role=actor_role,
+                alert_admins=True,
+                outbox_id=result.outbox_id,
+            )
+        except Exception as notify_err:
+            logger.warning(
+                f"Post-commit cancellation notification error for booking #{booking_id_val}: {notify_err}"
+            )
+            await _rollback_post_commit_work(db, booking_id_val)
+    return response

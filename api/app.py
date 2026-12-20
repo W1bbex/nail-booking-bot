@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from api.routes_admin_bookings import router as admin_bookings_router
 from api.routes_admin_catalog import router as admin_catalog_router
@@ -23,6 +24,7 @@ from core.config import init_config, is_configured_bot_token, settings
 from core.database import close_db, get_db, init_db
 from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.logger import setup_logger
+from core.salon_settings_service import SalonSettingsConflictError
 
 logger = setup_logger("api.app")
 
@@ -51,6 +53,40 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.state.telegram_ready = None
+
+class _UnhandledErrorMiddleware:
+    """Convert unhandled HTTP errors to JSON 500 once inside CORS without re-raising."""
+
+    def __init__(self, asgi_app: ASGIApp) -> None:
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.asgi_app(scope, receive, send)
+            return
+        response_started = False
+
+        async def _send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.asgi_app(scope, receive, _send)
+        except Exception:
+            if response_started:
+                raise
+            logger.exception("Unhandled API error on %s %s", scope.get("method"), scope.get("path"))
+            response = JSONResponse(
+                status_code=500,
+                content={"detail": "Внутренняя ошибка сервера. Пожалуйста, попробуйте позже."},
+            )
+            await response(scope, receive, send)
+
+
+# Registered before CORS so unexpected 500 responses still carry CORS headers.
+app.add_middleware(_UnhandledErrorMiddleware)
 
 # Explicit CORS policy restricted to trusted Mini App origins
 app.add_middleware(
@@ -97,7 +133,11 @@ async def handle_lookup_error(request: Request, exc: LookupError) -> JSONRespons
 
 
 @app.exception_handler(BookingConflictError)
-async def handle_conflict_error(request: Request, exc: BookingConflictError) -> JSONResponse:
+@app.exception_handler(SalonSettingsConflictError)
+async def handle_conflict_error(
+    request: Request,
+    exc: BookingConflictError | SalonSettingsConflictError,
+) -> JSONResponse:
     return JSONResponse(status_code=409, content={"detail": str(exc)})
 
 

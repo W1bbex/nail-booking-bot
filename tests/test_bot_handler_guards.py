@@ -8,14 +8,16 @@ from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
 from sqlalchemy import select
 
-from core.booking_service import create_booking
 from core.config import get_salon_now, settings
 from core.models import BlockedInterval, Master
 from core.schedule_service import block_time_interval, build_block_fingerprint
+from handlers import admin_blocks as admin_blocks_handler
 from handlers import admin_catalog as admin_catalog_handler
 from handlers import admin_manual_booking as manual_handler
+from handlers import admin_services as admin_services_handler
 from handlers import client as client_handler
 from handlers import master as master_handler
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio
@@ -50,7 +52,7 @@ async def test_master_decline_prompt_and_back_strip_actions_after_visit_ends(
     ).booking
 
     after_end = datetime.combine(booking.booking_date, booking.end_time) + timedelta(minutes=5)
-    monkeypatch.setattr("core.booking_assignment_service.get_salon_now", lambda: after_end)
+    monkeypatch.setattr("core.master_actions_service.get_salon_now", lambda: after_end)
 
     prompt_call = SimpleNamespace(
         data=f"master_decline:{booking.id}",
@@ -119,6 +121,8 @@ async def test_admin_service_toggle_callback_is_idempotent(db_session, monkeypat
         yield db_session
 
     monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_blocks_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_services_handler, "get_session", session_ctx)
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
 
     srv = await get_service_by_id(db_session, 1)
@@ -189,6 +193,8 @@ async def test_stale_and_legacy_unblock_confirmations_do_not_delete_new_interval
         yield db_session
 
     monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_blocks_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_services_handler, "get_session", session_ctx)
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
 
     target_date = get_salon_now().date() + timedelta(days=6)
@@ -248,6 +254,8 @@ async def test_legacy_service_toggle_without_target_state_refreshes_card_without
         yield db_session
 
     monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_blocks_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_services_handler, "get_session", session_ctx)
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
 
     srv = await get_service_by_id(db_session, 1)
@@ -332,12 +340,10 @@ async def test_manual_booking_step3_respects_horizon_days_inclusively_and_pagina
 async def test_stale_decline_and_client_cancel_confirm_rejected_after_reschedule(
     db_session, monkeypatch
 ):
-    from core.booking_assignment_service import (
-        admin_reassign_booking,
-        client_reassign_booking,
-        decline_booking_by_master,
-    )
+    from core.booking_reassign_service import admin_reassign_booking
+    from core.master_actions_service import decline_booking_by_master
     from core.models import build_booking_version_token
+    from tests.booking_helpers import client_reassign_booking
 
     @asynccontextmanager
     async def session_ctx():
@@ -434,6 +440,8 @@ async def test_unblock_cmd_shows_confirmation_and_identical_slot_gets_new_mutati
         yield db_session
 
     monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_blocks_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_services_handler, "get_session", session_ctx)
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
 
     target_date = get_salon_now().date() + timedelta(days=7)
@@ -499,6 +507,8 @@ async def test_price_and_manual_booking_fsm_guard_edit_failure_and_reply_mismatc
         yield db_session
 
     monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_blocks_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_services_handler, "get_session", session_ctx)
     monkeypatch.setattr(manual_handler, "get_session", session_ctx)
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
 

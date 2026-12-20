@@ -11,7 +11,6 @@ import pytest
 from aiogram.types import CallbackQuery
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_service import create_booking
 from core.config import get_salon_now, settings
 from core.models import Booking, Service
 from handlers import admin as admin_handler
@@ -19,6 +18,7 @@ from handlers import admin_blocks as blocks_handler
 from handlers import admin_bookings as bookings_handler
 from handlers import admin_manual_booking as manual_handler
 from handlers import admin_services as services_handler
+from tests.booking_helpers import create_booking
 
 ADMIN_ID = 999000501
 USER_ID = 999000102

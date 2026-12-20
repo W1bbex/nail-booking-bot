@@ -10,7 +10,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from core.booking_queries import list_bookings_for_date
-from core.config import get_salon_now, settings
+from core.config import get_salon_now
 from core.database import get_session
 from core.exceptions import DomainError
 from core.logger import setup_logger
@@ -30,6 +30,7 @@ from handlers.admin_manual_booking import admin_manual_booking_router
 from handlers.admin_services import admin_services_router
 from handlers.master import master_router
 from handlers.telegram_utils import (
+    check_admin,
     is_private_chat_event,
     parse_callback_int,
     safe_edit_text,
@@ -51,10 +52,6 @@ admin_router.include_router(master_router)
 admin_router.include_router(admin_blocks_router)
 admin_router.include_router(admin_services_router)
 admin_router.include_router(admin_manual_booking_router)
-
-
-def check_admin(user_id: int) -> bool:
-    return settings.is_admin(user_id)
 
 
 # ---------------------------------------------------------

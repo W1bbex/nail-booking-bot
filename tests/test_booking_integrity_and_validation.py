@@ -10,14 +10,14 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.admin_common import handle_admin_service_error as _handle_admin_service_error
-from api.app import app
-from core.booking_service import _is_active_slot_integrity_error, create_booking
+from api.app import app, handle_lookup_error, handle_value_error
+from core.booking_service import _is_active_slot_integrity_error
 from core.config import settings
 from core.database import _run_alembic_upgrade, get_db
 from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.models import Booking, Master, NotificationOutbox
 from notifiers.outbox_worker import process_notification_outbox
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio
@@ -283,11 +283,15 @@ async def test_transactional_outbox_persists_and_retries_failed_notifications(
     # Master card was already persisted in BookingMessage, so master is not spammed again
     assert 301 not in retried_chat_ids
 
-def test_domain_exceptions_do_not_depend_on_message_text():
-    err_nf = _handle_admin_service_error(EntityNotFoundError("Record vanished"))
+@pytest.mark.asyncio
+async def test_domain_exceptions_do_not_depend_on_message_text():
+    from starlette.requests import Request
+
+    req = Request({"type": "http", "method": "GET", "path": "/api/test", "headers": []})
+    err_nf = await handle_lookup_error(req, EntityNotFoundError("Record vanished"))
     assert err_nf.status_code == 404
 
-    err_text_only = _handle_admin_service_error(ValueError("Элемент не найден в локальной строке"))
+    err_text_only = await handle_value_error(req, ValueError("Элемент не найден в локальной строке"))
     assert err_text_only.status_code == 400
 
     assert isinstance(EntityNotFoundError("x"), LookupError)

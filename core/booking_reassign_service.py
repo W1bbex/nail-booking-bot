@@ -40,6 +40,37 @@ from core.sqlite_errors import translate_booking_integrity_error
 logger = setup_logger("booking_reassign_service")
 
 
+def _validate_accept_any_master(
+    booking: Booking | None,
+    client_telegram_id: int,
+    current: datetime,
+) -> MasterActionResult | None:
+    if not booking:
+        return MasterActionResult(ok=False, message="Запись не найдена")
+    if not booking.client_user or booking.client_user.telegram_id != client_telegram_id:
+        return MasterActionResult(ok=False, message="Действие доступно только клиенту данной записи")
+    if booking.status != "awaiting_client_choice":
+        return MasterActionResult(
+            ok=False,
+            message=f"Нельзя перевести запись в поиск мастера из статуса '{booking.status}'",
+            booking=booking,
+        )
+    if is_deadline_expired(booking.client_reassign_deadline, booking.deadline_tz, now_salon=current):
+        return MasterActionResult(
+            ok=False,
+            message="Время на выбор другого мастера истекло.",
+            booking=booking,
+            stale_card=True,
+        )
+    if datetime.combine(booking.booking_date, booking.start_time) <= current:
+        return MasterActionResult(
+            ok=False,
+            message="Время визита уже наступило или прошло. Пожалуйста, оформите новую запись.",
+            booking=booking,
+        )
+    return None
+
+
 async def client_accept_any_master(
     session: AsyncSession,
     booking_id: int,
@@ -49,39 +80,10 @@ async def client_accept_any_master(
     now_salon: datetime | None = None,
 ) -> MasterActionResult:
     async with booking_record_write(session, booking_id) as booking:
-        if not booking:
-            return MasterActionResult(ok=False, message="Запись не найдена")
-
-        if not booking.client_user or booking.client_user.telegram_id != client_telegram_id:
-            return MasterActionResult(
-                ok=False,
-                message="Действие доступно только клиенту данной записи",
-            )
-
-        if booking.status != "awaiting_client_choice":
-            return MasterActionResult(
-                ok=False,
-                message=f"Нельзя перевести запись в поиск мастера из статуса '{booking.status}'",
-                booking=booking,
-            )
-
         current = now_salon or get_salon_now()
-        if is_deadline_expired(
-            booking.client_reassign_deadline, booking.deadline_tz, now_salon=current
-        ):
-            return MasterActionResult(
-                ok=False,
-                message="Время на выбор другого мастера истекло.",
-                booking=booking,
-                stale_card=True,
-            )
-
-        if datetime.combine(booking.booking_date, booking.start_time) <= current:
-            return MasterActionResult(
-                ok=False,
-                message="Время визита уже наступило или прошло. Пожалуйста, оформите новую запись.",
-                booking=booking,
-            )
+        rejection = _validate_accept_any_master(booking, client_telegram_id, current)
+        if rejection is not None or booking is None:
+            return rejection or MasterActionResult(ok=False, message="Запись не найдена")
 
         cur_declined = parse_declined_master_ids(booking.declined_master_ids)
         other_free = await get_free_active_masters(
@@ -213,7 +215,9 @@ async def admin_reassign_booking(
             )
             if conflict is not None:
                 raise conflict from e
-            logger.error(f"Неожиданная ошибка целостности базы данных при переназначении записи #{booking_id}: {e}")
+            logger.error(
+                f"Unexpected DB integrity error while reassigning booking #{booking_id} ({type(e).__name__})"
+            )
             raise
         logger.info(
             f"Booking #{booking.id} manually reassigned to master {master.full_name} by admin {admin_telegram_id}"
@@ -301,6 +305,35 @@ def _enqueue_client_reassign_outbox(
     return add_outbox_event(session, "booking_created", booking_id, outbox_payload)
 
 
+async def _commit_client_reassign(
+    session: AsyncSession,
+    booking_id: int,
+    client_telegram_id: int,
+    declined_ids: list[int],
+    start_time: time,
+    end_time: time,
+    *,
+    enqueue_outbox: bool,
+) -> NotificationOutbox | None:
+    outbox_entry: NotificationOutbox | None = None
+    try:
+        if enqueue_outbox:
+            outbox_entry = _enqueue_client_reassign_outbox(
+                session, booking_id, client_telegram_id, declined_ids
+            )
+        await session.commit()
+        return outbox_entry
+    except IntegrityError as e:
+        await session.rollback()
+        conflict = translate_booking_integrity_error(e, start_time=start_time, end_time=end_time)
+        if conflict is not None:
+            raise conflict from e
+        logger.error(
+            f"Unexpected DB integrity error while updating booking #{booking_id} ({type(e).__name__})"
+        )
+        raise
+
+
 async def client_reassign_booking_from_request(
     session: AsyncSession,
     booking_id: int,
@@ -318,7 +351,6 @@ async def client_reassign_booking_from_request(
 
         service = await load_active_service(session, request.service_id)
         ensure_service_offer_matches(service, request.expected_price, request.expected_duration_minutes)
-
         end_time = resolve_booking_interval_end(booking_date, start_time, service.duration_minutes)
         validate_booking_time_window(
             booking_date, start_time, end_time, ignore_lead_time=False, now_salon=current
@@ -371,23 +403,9 @@ async def client_reassign_booking_from_request(
             clean_comment=clean_comment,
             now_salon=current,
         )
-
-        outbox_entry: NotificationOutbox | None = None
-        try:
-            if enqueue_outbox:
-                outbox_entry = _enqueue_client_reassign_outbox(
-                    session, booking.id, client_telegram_id, declined_ids
-                )
-            await session.commit()
-        except IntegrityError as e:
-            await session.rollback()
-            conflict = translate_booking_integrity_error(e, start_time=start_time, end_time=end_time)
-            if conflict is not None:
-                raise conflict from e
-            logger.error(
-                f"Неожиданная ошибка целостности БД при переоформлении записи #{booking_id} ({type(e).__name__})"
-            )
-            raise
+        outbox_entry = await _commit_client_reassign(
+            session, booking.id, client_telegram_id, declined_ids, start_time, end_time, enqueue_outbox=enqueue_outbox
+        )
         logger.info(
             f"Booking #{booking.id} updated by client {client_telegram_id}: "
             f"master={master.full_name}, slot={booking_date.isoformat()} {start_time.strftime('%H:%M')}"
@@ -397,41 +415,3 @@ async def client_reassign_booking_from_request(
             outbox_id=outbox_entry.id if outbox_entry is not None else None,
             changed=True,
         )
-
-
-async def client_reassign_booking(
-    session: AsyncSession,
-    booking_id: int,
-    client_telegram_id: int,
-    *,
-    master_id: int,
-    service_id: int,
-    booking_date: date,
-    start_time: time,
-    client_name: str,
-    client_phone: str,
-    comment: str | None = None,
-    enqueue_outbox: bool = True,
-    expected_price: float | None = None,
-    expected_duration_minutes: int | None = None,
-    now_salon: datetime | None = None,
-) -> BookingMutationResult:
-    """Compatibility entry point for callers passing flat reassign arguments."""
-    return await client_reassign_booking_from_request(
-        session,
-        booking_id,
-        BookingRequest(
-            client_telegram_id=client_telegram_id,
-            client_name=client_name,
-            client_phone=client_phone,
-            master_id=master_id,
-            service_id=service_id,
-            booking_date=booking_date,
-            start_time=start_time,
-            comment=comment,
-            expected_price=expected_price,
-            expected_duration_minutes=expected_duration_minutes,
-        ),
-        enqueue_outbox=enqueue_outbox,
-        now_salon=now_salon,
-    )

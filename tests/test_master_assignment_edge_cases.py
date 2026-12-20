@@ -5,16 +5,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_assignment_service import (
-    admin_reassign_booking,
-    claim_booking_by_master,
-    client_accept_any_master,
-    decline_booking_by_master,
-)
 from core.booking_expiration_service import process_expired_bookings
-from core.booking_service import MasterActionResult, cancel_booking, create_booking
+from core.booking_reassign_service import admin_reassign_booking, client_accept_any_master
+from core.booking_service import MasterActionResult, cancel_booking
 from core.config import get_salon_now, settings
 from core.exceptions import BookingConflictError
+from core.master_actions_service import claim_booking_by_master, decline_booking_by_master
 from core.master_binding_service import (
     bind_master_by_admin_telegram_id,
     bind_master_by_invite_token,
@@ -22,6 +18,7 @@ from core.master_binding_service import (
 )
 from core.models import Master
 from core.schedule_service import get_free_active_masters
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio
@@ -36,7 +33,7 @@ async def test_admin_claim_not_registered_does_not_edit_message():
     call.message.edit_text = AsyncMock()
 
     with patch(
-        "core.booking_assignment_service.claim_booking_by_master",
+        "core.master_actions_service.claim_booking_by_master",
         new_callable=AsyncMock,
     ) as mock_claim:
         mock_claim.return_value = MasterActionResult(
@@ -256,7 +253,7 @@ async def test_bind_master_by_telegram_duplicate_protection(db_session):
 async def test_decline_broadcast_rejects_already_confirmed_booking_without_mutating_declined_ids(
     db_session,
 ):
-    from core.booking_assignment_service import claim_booking_by_master, decline_booking_by_master
+    from core.master_actions_service import claim_booking_by_master, decline_booking_by_master
     from core.models import NotificationOutbox
 
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
@@ -303,7 +300,7 @@ async def test_decline_broadcast_rejects_already_confirmed_booking_without_mutat
 
 @pytest.mark.asyncio
 async def test_client_accept_any_master_rejects_past_visit(db_session):
-    from core.booking_assignment_service import client_accept_any_master
+    from core.booking_reassign_service import client_accept_any_master
 
     target_date = get_salon_now().date() + timedelta(days=2)
     booking = (

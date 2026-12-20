@@ -7,8 +7,8 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
-from core.booking_assignment_service import client_accept_any_master
 from core.booking_queries import list_client_bookings_by_telegram_id
+from core.booking_reassign_service import client_accept_any_master
 from core.booking_service import (
     cancel_booking,
     get_booking_with_relations,

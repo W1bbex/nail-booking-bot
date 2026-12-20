@@ -10,9 +10,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from core.booking_assignment_service import is_booking_declinable_now
 from core.config import settings
 from core.logger import setup_logger
+from core.master_actions_service import is_booking_declinable_now
 from core.models import Booking, BookingMessage, Master, build_booking_version_token
 from notifiers.telegram_errors import (
     is_button_user_error,

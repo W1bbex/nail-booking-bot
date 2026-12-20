@@ -5,8 +5,8 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from core.booking_service import create_booking
 from core.models import Booking
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio

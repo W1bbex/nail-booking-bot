@@ -5,11 +5,9 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
-from core.booking_assignment_service import (
-    admin_reassign_booking,
-)
 from core.booking_expiration_service import process_expired_bookings
-from core.booking_service import cancel_booking, confirm_booking, create_booking
+from core.booking_reassign_service import admin_reassign_booking
+from core.booking_service import cancel_booking, confirm_booking
 from core.config import get_salon_now, settings
 from core.models import BookingMessage, Master, NotificationOutbox
 from notifiers import booking_notifier
@@ -17,11 +15,12 @@ from notifiers.booking_notifier import (
     notify_booking_confirmed,
 )
 from notifiers.outbox_store import (
+    OutboxDeliveryOutcome,
     claim_outbox_with_lease,
-    enqueue_notification,
-    sync_outbox_delivery,
+    sync_outbox_delivery_outcome,
 )
 from notifiers.outbox_worker import process_notification_outbox
+from tests.booking_helpers import create_booking, enqueue_notification
 
 
 @pytest.mark.asyncio
@@ -50,7 +49,7 @@ async def test_overdue_assignment_card_omits_decline_keyboard_and_prompt(
         )
     ).booking
     monkeypatch.setattr(
-        "core.booking_assignment_service.get_salon_now",
+        "core.master_actions_service.get_salon_now",
         lambda: datetime.combine(late_booking.booking_date, late_booking.end_time) + timedelta(minutes=5),
     )
     late_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=966)))
@@ -166,24 +165,28 @@ async def test_outbox_retry_isolated_per_entry_and_stale_lease_atomic_across_ses
 
             lease_b = await claim_outbox_with_lease(s_b, race_id, lease_seconds=90)
             assert lease_b is not None
-            ok_b = await sync_outbox_delivery(
+            ok_b = await sync_outbox_delivery_outcome(
                 s_b,
                 b1_id,
                 "booking_created",
-                [],
+                OutboxDeliveryOutcome(
+                    errors=[],
+                    handled_keys={"client:999111222"},
+                    expected_lease=lease_b,
+                ),
                 outbox_id=race_id,
-                handled_keys={"client:999111222"},
-                expected_lease=lease_b,
             )
             assert ok_b is True
 
-            ok_a = await sync_outbox_delivery(
+            ok_a = await sync_outbox_delivery_outcome(
                 s_a,
                 b1_id,
                 "booking_created",
-                ["stale fail"],
+                OutboxDeliveryOutcome(
+                    errors=["stale fail"],
+                    expected_lease=lease_a,
+                ),
                 outbox_id=race_id,
-                expected_lease=lease_a,
             )
             assert ok_a is False
 
@@ -497,7 +500,7 @@ async def test_outbox_typed_snapshot_and_delivery_outcome_helpers(db_session):
 @pytest.mark.asyncio
 async def test_outbox_worker_registry_and_unknown_event_handling(db_session, monkeypatch):
     from notifiers import outbox_worker
-    from notifiers.outbox_store import enqueue_notification
+    from tests.booking_helpers import enqueue_notification
 
     expected_events = {
         "booking_created",

@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
-from core.booking_service import create_booking
 from core.config import get_salon_now
 from core.models import Booking, BookingMessage, Master
 from handlers import master as handler
@@ -15,6 +14,7 @@ from notifiers.booking_notifier import (
     notify_manual_booking_created,
 )
 from notifiers.telegram_transport import sync_booking_messages
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio
@@ -177,7 +177,7 @@ async def test_notify_manual_booking_created_excludes_actor_and_logs_failures(db
 
 @pytest.mark.asyncio
 async def test_admin_reassign_updates_master_relation_and_notifies_new_master(db_session, monkeypatch):
-    from core.booking_assignment_service import admin_reassign_booking
+    from core.booking_reassign_service import admin_reassign_booking
     from core.config import settings
     from notifiers.booking_notifier import notify_booking_reassigned
 
@@ -224,8 +224,8 @@ async def test_admin_reassign_updates_master_relation_and_notifies_new_master(db
 
 @pytest.mark.asyncio
 async def test_master_claim_updates_master_relation_in_client_and_admin_notifications(db_session, monkeypatch):
-    from core.booking_assignment_service import claim_booking_by_master
     from core.config import settings
+    from core.master_actions_service import claim_booking_by_master
     from notifiers.booking_notifier import notify_master_claimed
 
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
@@ -336,8 +336,8 @@ async def test_dashboards_cap_length_under_telegram_limit(db_session):
 
 @pytest.mark.asyncio
 async def test_double_click_confirm_and_claim_flag_idempotent_noop(db_session):
-    from core.booking_assignment_service import claim_booking_by_master
     from core.booking_service import confirm_booking
+    from core.master_actions_service import claim_booking_by_master
 
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
     masters[0].telegram_id = 501
@@ -376,6 +376,7 @@ async def test_admin_transitions_enqueue_outbox_atomically_and_retry_on_tg_failu
     from core.config import settings
     from core.models import NotificationOutbox
     from handlers import admin as admin_handler
+    from handlers import admin_bookings as admin_bookings_handler
     from notifiers.outbox_worker import process_notification_outbox
 
     @asynccontextmanager
@@ -383,6 +384,7 @@ async def test_admin_transitions_enqueue_outbox_atomically_and_retry_on_tg_failu
         yield db_session
 
     monkeypatch.setattr(admin_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_bookings_handler, "get_session", session_ctx)
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
 
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())

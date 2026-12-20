@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.models import NotificationOutbox
+from core.models import NotificationOutbox, utc_now_naive
 from notifiers.outbox_staleness import (
     BookingStalenessSnapshot as BookingStalenessSnapshot,
 )
@@ -48,11 +48,6 @@ class OutboxDeliveryOutcome:
     max_attempts: int = 10
 
 
-def _utc_now_naive() -> datetime:
-    """Return current UTC time as a naive datetime matching SQLite DateTime columns."""
-    return datetime.now(UTC).replace(tzinfo=None)
-
-
 def _due_outbox_clause(now: datetime) -> Any:
     due_time = or_(
         NotificationOutbox.next_attempt_at.is_(None),
@@ -85,7 +80,7 @@ async def claim_outbox_with_lease(
     lease_seconds: int = OUTBOX_LEASE_SECONDS,
 ) -> datetime | None:
     """Atomically claim a due/expired NotificationOutbox row and return its lease deadline."""
-    now = _utc_now_naive()
+    now = utc_now_naive()
     lease_until = now + timedelta(seconds=lease_seconds)
     stmt = (
         update(NotificationOutbox)
@@ -104,18 +99,6 @@ async def claim_outbox_with_lease(
     return None
 
 
-async def claim_outbox_entry(
-    session: AsyncSession,
-    outbox_id: int,
-    *,
-    lease_seconds: int = OUTBOX_LEASE_SECONDS,
-) -> bool:
-    """Atomically claim a pending or expired-processing NotificationOutbox row before Telegram I/O."""
-    return (
-        await claim_outbox_with_lease(session, outbox_id, lease_seconds=lease_seconds)
-    ) is not None
-
-
 async def claim_outbox_lease_if_needed(
     session: AsyncSession,
     outbox_id: int | None,
@@ -127,22 +110,13 @@ async def claim_outbox_lease_if_needed(
     return True, None
 
 
-async def claim_outbox_if_needed(
-    session: AsyncSession,
-    outbox_id: int | None,
-    already_claimed: bool,
-) -> bool:
-    claimed, _lease = await claim_outbox_lease_if_needed(session, outbox_id, already_claimed)
-    return claimed
-
-
 async def fetch_due_outbox_entries(
     session: AsyncSession,
     *,
     limit: int = 20,
 ) -> list[NotificationOutbox]:
     """Select due pending or expired-lease NotificationOutbox entries ordered by ID."""
-    now = _utc_now_naive()
+    now = utc_now_naive()
     rows = (
         await session.execute(
             select(NotificationOutbox)
@@ -190,24 +164,6 @@ async def mark_outbox_terminal(
     await session.commit()
     _refresh_identity_entry(session, outbox_id)
     return True
-
-
-async def enqueue_notification(
-    session: AsyncSession,
-    event_type: str,
-    booking_id: int,
-    payload: dict[str, Any] | None = None,
-) -> NotificationOutbox:
-    """Persist a pending notification event in the transactional outbox."""
-    entry = NotificationOutbox(
-        event_type=event_type,
-        booking_id=booking_id,
-        payload_json=json.dumps(payload or {}, ensure_ascii=False),
-        status="pending",
-    )
-    session.add(entry)
-    await session.commit()
-    return entry
 
 
 async def _load_outbox_row_for_sync(
@@ -360,7 +316,7 @@ async def sync_outbox_delivery_outcome(
         stored_perm,
         payload,
         payload_changed,
-        _utc_now_naive(),
+        utc_now_naive(),
     )
 
     target_id = row.id
@@ -385,34 +341,3 @@ async def sync_outbox_delivery_outcome(
     await session.commit()
     _refresh_identity_entry(session, target_id)
     return True
-
-
-async def sync_outbox_delivery(
-    session: AsyncSession,
-    booking_id: int | None,
-    event_type: str,
-    errors: list[str],
-    *,
-    outbox_id: int | None = None,
-    handled_keys: set[str] | None = None,
-    permanent_errors: list[str] | None = None,
-    retry_after: int | None = None,
-    expected_lease: datetime | None = None,
-    max_attempts: int = 10,
-) -> bool:
-    """Update outbox delivery status, handled_keys deduplication state, and retry backoff atomically."""
-    outcome = OutboxDeliveryOutcome(
-        errors=errors,
-        handled_keys=handled_keys,
-        permanent_errors=permanent_errors,
-        retry_after=retry_after,
-        expected_lease=expected_lease,
-        max_attempts=max_attempts,
-    )
-    return await sync_outbox_delivery_outcome(
-        session,
-        booking_id,
-        event_type,
-        outcome,
-        outbox_id=outbox_id,
-    )

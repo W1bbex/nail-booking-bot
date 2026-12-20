@@ -9,9 +9,9 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_service import create_booking
 from core.config import get_salon_now
 from core.models import Master
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio

@@ -7,10 +7,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.backup import backup_sqlite_database, cleanup_old_backups, get_backup_stats
-from core.booking_service import create_booking
 from core.catalog_service import update_service_price
 from core.config import get_salon_now, settings
 from core.models import Booking, Service
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio

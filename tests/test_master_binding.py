@@ -10,11 +10,10 @@ from sqlalchemy import select
 
 from core.config import settings
 from core.master_binding_service import (
-    _utc_now_naive,
     bind_master_by_invite_token,
     create_master_bind_invite,
 )
-from core.models import Master, User
+from core.models import Master, User, utc_now_naive
 
 
 def _fake_message(*, user_id: int, username: str | None, text: str, bot=None):
@@ -104,7 +103,7 @@ async def test_master_invite_link_is_hashed_single_use_and_expires(
     invite_exp = await create_master_bind_invite(db_session, 2)
     m2 = await db_session.get(Master, 2)
     assert m2 is not None
-    m2.bind_token_expires_at = _utc_now_naive() - timedelta(minutes=1)
+    m2.bind_token_expires_at = utc_now_naive() - timedelta(minutes=1)
     await db_session.commit()
     with pytest.raises(ValueError, match="истёк"):
         await bind_master_by_invite_token(db_session, 702002, invite_exp.token)

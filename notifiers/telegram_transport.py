@@ -10,9 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_assignment_service import is_booking_declinable_now
 from core.config import settings
 from core.logger import setup_logger
+from core.master_actions_service import is_booking_declinable_now
 from core.models import Booking, BookingMessage, build_booking_version_token
 from core.schedule_service import get_free_active_masters
 from notifiers.card_sync import sync_booking_messages as sync_booking_messages
@@ -148,6 +148,31 @@ async def existing_card_chats(
     return {int(cid) for cid in res.scalars().all()}
 
 
+def _record_send_failure(
+    err: Exception,
+    err_entry: str,
+    delivery_key: str,
+    errors: list[str],
+    *,
+    log_message: str,
+    log_level: int,
+    handled_keys: set[str] | None,
+    permanent_errors: list[str] | None,
+    retry_delays: list[int] | None,
+) -> None:
+    if is_permanent_telegram_error(err):
+        if handled_keys is not None:
+            handled_keys.add(delivery_key)
+        if permanent_errors is not None:
+            permanent_errors.append(err_entry)
+        else:
+            errors.append(err_entry)
+    else:
+        record_retry_delay(retry_delays, err)
+        errors.append(err_entry)
+    logger.log(log_level, log_message, exc_info=(log_level >= logging.ERROR))
+
+
 async def notify_admins(
     bot: Any,
     text: str,
@@ -190,21 +215,16 @@ async def notify_admins(
                 if session is not None and booking_id is not None and record_kind and isinstance(msg_id, int):
                     pending_records.append((admin_id, msg_id, record_kind))
             except Exception as err:
-                err_entry = f"admin:{admin_id}:{err}"
-                if is_permanent_telegram_error(err):
-                    if handled_keys is not None:
-                        handled_keys.add(delivery_key)
-                    if permanent_errors is not None:
-                        permanent_errors.append(err_entry)
-                    else:
-                        errors.append(err_entry)
-                else:
-                    record_retry_delay(retry_delays, err)
-                    errors.append(err_entry)
-                logger.log(
-                    log_level,
-                    f"Failed to notify admin {admin_id} for booking #{booking_id}: {err}",
-                    exc_info=(log_level >= logging.ERROR),
+                _record_send_failure(
+                    err,
+                    f"admin:{admin_id}:{err}",
+                    delivery_key,
+                    errors,
+                    log_message=f"Failed to notify admin {admin_id} for booking #{booking_id}: {err}",
+                    log_level=log_level,
+                    handled_keys=handled_keys,
+                    permanent_errors=permanent_errors,
+                    retry_delays=retry_delays,
                 )
     finally:
         if session is not None and booking_id is not None and pending_records:
@@ -314,21 +334,19 @@ async def broadcast_to_free_masters(
                 if isinstance(msg_id, int):
                     pending_records.append((fm.telegram_id, msg_id))
             except Exception as err:
-                err_entry = f"master_broadcast:{fm.telegram_id}:{err}"
-                if is_permanent_telegram_error(err):
-                    if handled_keys is not None:
-                        handled_keys.add(delivery_key)
-                    if permanent_errors is not None:
-                        permanent_errors.append(err_entry)
-                    else:
-                        errors.append(err_entry)
-                else:
-                    record_retry_delay(retry_delays, err)
-                    errors.append(err_entry)
-                logger.log(
-                    log_level,
-                    f"Failed to broadcast claim to master {fm.id} ({fm.telegram_id}) for booking #{booking.id}: {err}",
-                    exc_info=(log_level >= logging.ERROR),
+                _record_send_failure(
+                    err,
+                    f"master_broadcast:{fm.telegram_id}:{err}",
+                    delivery_key,
+                    errors,
+                    log_message=(
+                        f"Failed to broadcast claim to master {fm.id} ({fm.telegram_id}) "
+                        f"for booking #{booking.id}: {err}"
+                    ),
+                    log_level=log_level,
+                    handled_keys=handled_keys,
+                    permanent_errors=permanent_errors,
+                    retry_delays=retry_delays,
                 )
     finally:
         for chat_id, msg_id in pending_records:
@@ -386,17 +404,16 @@ async def notify_assigned_master(
             )
         return []
     except Exception as err:
-        err_entry = f"master:{booking.master.telegram_id}:{err}"
-        logger.log(
-            log_level,
-            f"Failed to notify assigned master for booking #{booking.id}: {err}",
-            exc_info=(log_level >= logging.ERROR),
+        errors: list[str] = []
+        _record_send_failure(
+            err,
+            f"master:{booking.master.telegram_id}:{err}",
+            delivery_key,
+            errors,
+            log_message=f"Failed to notify assigned master for booking #{booking.id}: {err}",
+            log_level=log_level,
+            handled_keys=handled_keys,
+            permanent_errors=permanent_errors,
+            retry_delays=retry_delays,
         )
-        if is_permanent_telegram_error(err):
-            if handled_keys is not None:
-                handled_keys.add(delivery_key)
-            if permanent_errors is not None:
-                permanent_errors.append(err_entry)
-                return []
-        record_retry_delay(retry_delays, err)
-        return [err_entry]
+        return errors

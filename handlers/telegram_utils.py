@@ -4,6 +4,7 @@ from typing import Any
 
 from aiogram.exceptions import TelegramBadRequest
 
+from core.config import settings
 from core.logger import setup_logger
 from ui.formatters import clamp_telegram_html
 
@@ -22,6 +23,40 @@ def parse_callback_int(raw: str) -> int | None:
     if cleaned.isascii() and cleaned.isdigit():
         return int(cleaned)
     return None
+
+
+def check_admin(user_id: int) -> bool:
+    """Return True when the Telegram user ID is configured as an administrator."""
+    return settings.is_admin(user_id)
+
+
+def parse_list_page(event: Any) -> int:
+    """Extract a zero-based pagination index from callback data segment 2."""
+    data = getattr(event, "data", None)
+    if not isinstance(data, str) or not data:
+        return 0
+    parts = data.split(":")
+    if len(parts) > 2:
+        parsed = parse_callback_int(parts[2])
+        return parsed if parsed is not None else 0
+    return 0
+
+
+async def parse_admin_booking_callback(call: Any) -> tuple[int, str] | None:
+    """Validate admin access and extract (booking_id, back_target) from callback data."""
+    if not check_admin(call.from_user.id):
+        await call.answer("Доступ ограничен", show_alert=True)
+        return None
+    data = getattr(call, "data", None)
+    if not data:
+        return None
+    parts = data.split(":")
+    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    if booking_id is None:
+        await call.answer("Некорректные данные", show_alert=True)
+        return None
+    back_target = parts[2] if len(parts) > 2 else "today"
+    return booking_id, back_target
 
 
 def is_private_chat_event(event: Any) -> bool:

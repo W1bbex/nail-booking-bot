@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import re
-import sys
 from datetime import date, datetime, time, timedelta
-from typing import Any
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -22,7 +20,12 @@ from core.schedule_service import (
     get_blocked_intervals,
     unblock_time_interval,
 )
-from handlers.telegram_utils import parse_callback_int, safe_edit_text
+from handlers.telegram_utils import (
+    check_admin,
+    parse_callback_int,
+    parse_list_page,
+    safe_edit_text,
+)
 from ui.formatters import escape, format_date, format_short_weekday_date
 from ui.keyboards_admin import (
     admin_main_keyboard,
@@ -33,38 +36,12 @@ from ui.keyboards_admin import (
 logger = setup_logger("handlers.admin_blocks")
 admin_blocks_router = Router(name="admin_blocks")
 
-_DEFAULT_GET_SESSION = get_session
-
 _BLOCK_REASON_CODES = {
     "lunch": "Обед",
     "break": "Перерыв",
     "dayoff": "Выходной",
 }
 _BLOCK_REASON_TO_CODE = {label: code for code, label in _BLOCK_REASON_CODES.items()}
-
-
-def _open_session() -> Any:
-    """Resolve get_session while honoring monkeypatches applied to handlers.admin_catalog."""
-    facade = sys.modules.get("handlers.admin_catalog")
-    if facade is not None:
-        facade_get_session = getattr(facade, "get_session", _DEFAULT_GET_SESSION)
-        if facade_get_session is not _DEFAULT_GET_SESSION:
-            return facade_get_session()
-    return get_session()
-
-
-def check_admin(user_id: int) -> bool:
-    return settings.is_admin(user_id)
-
-
-def _parse_list_page(event: Message | CallbackQuery) -> int:
-    if not isinstance(event, CallbackQuery) or not event.data:
-        return 0
-    parts = event.data.split(":")
-    if len(parts) > 2:
-        parsed = parse_callback_int(parts[2])
-        return parsed if parsed is not None else 0
-    return 0
 
 
 @admin_blocks_router.callback_query(F.data == "admin:block_prompt")
@@ -75,7 +52,7 @@ async def cb_block_prompt(call: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await call.answer()
 
-    async with _open_session() as session:
+    async with get_session() as session:
         masters = await get_all_masters(session, include_inactive=False)
 
     rows = [
@@ -217,7 +194,7 @@ async def cb_block_apply(call: CallbackQuery) -> None:
     raw_reason = parts[5] if len(parts) > 5 else "break"
     reason = _BLOCK_REASON_CODES.get(raw_reason, raw_reason)
 
-    async with _open_session() as session:
+    async with get_session() as session:
         try:
             await block_time_interval(
                 session=session,
@@ -278,7 +255,7 @@ async def handle_cmd_block(message: Message, state: FSMContext | None = None) ->
         end_time = time(et_parts[0], et_parts[1])
         reason = parts[5] if len(parts) > 5 else "Технический перерыв"
 
-        async with _open_session() as session:
+        async with get_session() as session:
             await block_time_interval(
                 session=session,
                 master_id=master_id,
@@ -341,8 +318,8 @@ async def handle_unblock_list(event: Message | CallbackQuery, state: FSMContext 
     if isinstance(event, CallbackQuery):
         await event.answer()
 
-    page = _parse_list_page(event)
-    async with _open_session() as session:
+    page = parse_list_page(event)
+    async with get_session() as session:
         text, kb = await _build_unblock_list_view(session, page=page)
 
     if isinstance(event, CallbackQuery):
@@ -365,7 +342,7 @@ async def cb_admin_unblock_prompt(call: CallbackQuery) -> None:
         await call.answer("Некорректные данные", show_alert=True)
         return
 
-    async with _open_session() as session:
+    async with get_session() as session:
         interval = await get_blocked_interval_by_id(session, block_id)
         if interval is None or token is None or build_block_fingerprint(interval) != token:
             text, kb = await _build_unblock_list_view(session)
@@ -402,7 +379,7 @@ async def cb_admin_unblock_item(call: CallbackQuery) -> None:
     if block_id is None:
         await call.answer("Некорректные данные", show_alert=True)
         return
-    async with _open_session() as session:
+    async with get_session() as session:
         if token is None:
             text, kb = await _build_unblock_list_view(session)
             await call.answer(
@@ -447,7 +424,7 @@ async def handle_unblock_id_cmd(message: Message, state: FSMContext | None = Non
         return
     block_id = int(m.group(1))
 
-    async with _open_session() as session:
+    async with get_session() as session:
         try:
             interval = await get_blocked_interval_by_id(session, block_id)
             if interval is None:

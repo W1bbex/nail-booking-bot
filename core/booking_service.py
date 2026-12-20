@@ -67,7 +67,6 @@ __all__ = [
     "cancel_booking",
     "complete_booking",
     "confirm_booking",
-    "create_booking",
     "create_booking_from_request",
     "get_booking_with_relations",
     "get_client_cancel_block_reason",
@@ -117,49 +116,48 @@ class BookingOptions:
     actor_admin_id: int | None = None
 
 
-async def create_booking(
+async def _persist_booking_and_outbox(
     session: AsyncSession,
-    client_telegram_id: int,
-    client_name: str,
-    client_phone: str,
+    booking: Booking,
+    request: BookingRequest,
+    options: BookingOptions,
+    *,
     master_id: int,
-    service_id: int,
-    booking_date: date,
-    start_time: time,
-    comment: str | None = None,
-    ignore_lead_time: bool = False,
-    outbox_event_type: str | None = "booking_created",
-    idempotency_key: str | None = None,
-    idempotency_hash: str | None = None,
-    auto_confirm: bool = False,
-    actor_admin_id: int | None = None,
-    expected_price: float | None = None,
-    expected_duration_minutes: int | None = None,
-) -> BookingMutationResult:
-    """Compatibility entry point for callers using the original flat argument list."""
-    return await create_booking_from_request(
-        session,
-        BookingRequest(
-            client_telegram_id=client_telegram_id,
-            client_name=client_name,
-            client_phone=client_phone,
+    master_name: str,
+    end_time: time,
+    now_utc: datetime,
+    existing_idem: Any,
+) -> NotificationOutbox | None:
+    session.add(booking)
+    try:
+        await session.flush()
+        outbox_entry = enqueue_booking_creation_records(
+            session,
+            booking,
+            client_telegram_id=request.client_telegram_id,
+            outbox_event_type=options.outbox_event_type,
+            actor_admin_id=options.actor_admin_id,
+            auto_confirm=options.auto_confirm,
+            idempotency_key=options.idempotency_key,
+            idempotency_hash=options.idempotency_hash,
             master_id=master_id,
-            service_id=service_id,
-            booking_date=booking_date,
-            start_time=start_time,
-            comment=comment,
-            expected_price=expected_price,
-            expected_duration_minutes=expected_duration_minutes,
-        ),
-        BookingOptions(
-            ignore_lead_time=ignore_lead_time,
-            outbox_event_type=outbox_event_type,
-            idempotency_key=idempotency_key,
-            idempotency_hash=idempotency_hash,
-            auto_confirm=auto_confirm,
-            actor_admin_id=actor_admin_id,
-        ),
-    )
+            now_utc=now_utc,
+            existing_idem=existing_idem,
+        )
+        await session.commit()
+        return outbox_entry
+    except IntegrityError as e:
+        await session.rollback()
+        conflict = translate_booking_integrity_error(
+            e, start_time=request.start_time, end_time=end_time, master_name=master_name
+        )
+        if conflict is not None:
+            raise conflict from e
+        logger.error(
+            f"Unexpected DB integrity error while creating booking "
+            f"({type(e).__name__}: {sqlite_error_name(e)})"
+        )
+        raise
 
 
 async def create_booking_from_request(
@@ -188,11 +186,7 @@ async def create_booking_from_request(
         now_salon = get_salon_now()
         end_time = resolve_booking_interval_end(booking_date, start_time, service.duration_minutes)
         validate_booking_time_window(
-            booking_date,
-            start_time,
-            end_time,
-            ignore_lead_time=options.ignore_lead_time,
-            now_salon=now_salon,
+            booking_date, start_time, end_time, ignore_lead_time=options.ignore_lead_time, now_salon=now_salon
         )
         user = await _ensure_client_has_no_overlap(
             session, client_telegram_id, booking_date, start_time, end_time
@@ -211,9 +205,7 @@ async def create_booking_from_request(
         clean_name, clean_phone, clean_comment = normalize_client_contact(
             request.client_name, request.client_phone, request.comment
         )
-        user = await get_or_update_client_user(
-            session, user, client_telegram_id, clean_name, clean_phone
-        )
+        user = await get_or_update_client_user(session, user, client_telegram_id, clean_name, clean_phone)
 
         now_utc = datetime.now(UTC)
         booking = build_booking_entity(
@@ -231,38 +223,17 @@ async def create_booking_from_request(
             now_salon=now_salon,
             now_utc=now_utc,
         )
-        master_name = master.full_name
-        session.add(booking)
-        outbox_entry: NotificationOutbox | None = None
-        try:
-            await session.flush()
-            outbox_entry = enqueue_booking_creation_records(
-                session,
-                booking,
-                client_telegram_id=request.client_telegram_id,
-                outbox_event_type=options.outbox_event_type,
-                actor_admin_id=options.actor_admin_id,
-                auto_confirm=options.auto_confirm,
-                idempotency_key=options.idempotency_key,
-                idempotency_hash=options.idempotency_hash,
-                master_id=master.id,
-                now_utc=now_utc,
-                existing_idem=existing_idem,
-            )
-            await session.commit()
-        except IntegrityError as e:
-            await session.rollback()
-            conflict = translate_booking_integrity_error(
-                e, start_time=start_time, end_time=end_time, master_name=master_name
-            )
-            if conflict is not None:
-                raise conflict from e
-            logger.error(
-                f"Неожиданная ошибка целостности БД при создании брони "
-                f"({type(e).__name__}: {sqlite_error_name(e)})"
-            )
-            raise
-
+        outbox_entry = await _persist_booking_and_outbox(
+            session,
+            booking,
+            request,
+            options,
+            master_id=master.id,
+            master_name=master.full_name,
+            end_time=end_time,
+            now_utc=now_utc,
+            existing_idem=existing_idem,
+        )
         logger.info(
             f"Booking created #{booking.id}: user_id={user.id} (phone={mask_phone(clean_phone)}) -> "
             f"master_id={master.id}, service_id={service.id}, "

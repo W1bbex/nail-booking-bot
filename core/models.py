@@ -49,6 +49,11 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def utc_now_naive() -> datetime:
+    """Return current UTC timestamp as a naive datetime matching SQLite DateTime columns."""
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
 def build_booking_version_token(booking: Any) -> str:
     """Return a compact 10-hex-char fingerprint tying user/master confirmations to the current slot state."""
     booking_date = getattr(booking, "booking_date", None)

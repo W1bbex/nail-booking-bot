@@ -10,15 +10,19 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import Update
 from sqlalchemy import select
 
-from core.booking_service import cancel_booking, create_booking
+from core.booking_service import cancel_booking
 from core.config import get_salon_now, settings
 from core.models import BlockedInterval, Booking, BookingMessage, Master, NotificationOutbox
 from core.schedule_service import block_time_interval, build_block_fingerprint
 from handlers import admin as admin_handler
+from handlers import admin_blocks as admin_blocks_handler
+from handlers import admin_bookings as admin_bookings_handler
 from handlers import admin_catalog as admin_catalog_handler
 from handlers import admin_manual_booking as manual_handler
+from handlers import admin_services as admin_services_handler
 from handlers import client as client_handler
 from handlers import master as master_handler
+from tests.booking_helpers import create_booking
 from ui.notifications import admin_master_claimed_message
 
 
@@ -29,6 +33,7 @@ async def test_cb_admin_confirm_uses_outbox_card_sync_on_failure(db_session, mon
         yield db_session
 
     monkeypatch.setattr(admin_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_bookings_handler, "get_session", session_ctx)
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
 
     target_date = get_salon_now().date() + timedelta(days=3)
@@ -91,6 +96,7 @@ async def test_cb_admin_confirm_shows_real_error_when_cancelled(db_session, monk
         yield db_session
 
     monkeypatch.setattr(admin_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_bookings_handler, "get_session", session_ctx)
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
 
     target_date = get_salon_now().date() + timedelta(days=3)
@@ -258,8 +264,11 @@ async def test_destructive_bot_callbacks_require_confirm_step(db_session, monkey
         yield db_session
 
     monkeypatch.setattr(admin_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_bookings_handler, "get_session", session_ctx)
     monkeypatch.setattr(master_handler, "get_session", session_ctx)
     monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_blocks_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_services_handler, "get_session", session_ctx)
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
 
     masters = list((await db_session.execute(select(Master).order_by(Master.id))).scalars())
@@ -356,6 +365,7 @@ async def test_fsm_manual_booking_clears_state_and_price_fsm_yields_to_slash_com
 
     monkeypatch.setattr(manual_handler, "get_session", session_ctx)
     monkeypatch.setattr(admin_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_bookings_handler, "get_session", session_ctx)
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
 
     target_date = get_salon_now().date() + timedelta(days=5)
@@ -427,6 +437,8 @@ async def test_admin_block_preset_uses_ascii_callback_and_resolves_reason(db_ses
         yield db_session
 
     monkeypatch.setattr(admin_catalog_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_blocks_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_services_handler, "get_session", session_ctx)
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
 
     target_date = get_salon_now().date() + timedelta(days=5)
@@ -500,6 +512,7 @@ async def test_group_chat_cannot_receive_schedule_or_personal_bookings(db_sessio
         yield db_session
 
     monkeypatch.setattr(admin_handler, "get_session", session_ctx)
+    monkeypatch.setattr(admin_bookings_handler, "get_session", session_ctx)
     monkeypatch.setattr(client_handler, "get_session", session_ctx)
     monkeypatch.setattr(settings, "admin_telegram_ids", [5568814893])
 

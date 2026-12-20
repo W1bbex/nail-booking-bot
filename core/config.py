@@ -396,8 +396,3 @@ def init_config(config_path: Path | None = None) -> Settings:
         seed_path = BUNDLED_CONFIG_PATH
     persisted_path = ensure_persisted_config(target_path, seed_path)
     return settings.load(config_path=persisted_path)
-
-
-def get_settings() -> Settings:
-    """Return initialized Settings instance, loading configuration lazily on first call."""
-    return settings.ensure_loaded()

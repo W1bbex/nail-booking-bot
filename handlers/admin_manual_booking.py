@@ -33,6 +33,7 @@ from core.config import get_salon_now, settings
 from core.database import get_session
 from core.exceptions import BookingConflictError
 from core.logger import setup_logger
+from core.models import Booking
 from core.security import normalize_phone
 from core.slot_service import get_available_slots
 from handlers.admin_manual_booking_steps import (
@@ -44,7 +45,7 @@ from handlers.admin_manual_booking_steps import (
     is_mismatched_prompt_reply,
     parse_manual_client_contact,
 )
-from handlers.telegram_utils import parse_callback_int, safe_edit_text
+from handlers.telegram_utils import check_admin, parse_callback_int, safe_edit_text
 from notifiers.booking_notifier import notify_manual_booking_created
 from ui.dashboards import admin_booking_card
 from ui.formatters import escape, format_date, format_money
@@ -56,10 +57,6 @@ admin_manual_booking_router = Router(name="admin_manual_booking")
 
 class AdminManualBookingStates(StatesGroup):
     waiting_manual_client_info = State()
-
-
-def check_admin(user_id: int) -> bool:
-    return settings.is_admin(user_id)
 
 
 @admin_manual_booking_router.message(Command("manual_book"))
@@ -290,6 +287,38 @@ async def _reply_manual_booking_conflict(
     )
 
 
+async def _send_manual_booking_confirmation(
+    message: Message,
+    session: AsyncSession,
+    booking_id: int,
+    fallback_booking: Booking,
+    *,
+    admin_user_id: int,
+    outbox_id: int | None,
+) -> None:
+    full_booking = await get_booking_with_relations(session, booking_id) or fallback_booking
+    if message.bot:
+        await notify_manual_booking_created(
+            session,
+            message.bot,
+            full_booking,
+            actor_admin_id=admin_user_id,
+            outbox_id=outbox_id,
+        )
+    card = admin_booking_card(full_booking)
+    client_user = full_booking.client_user
+    kb = admin_booking_keyboard(
+        full_booking.id,
+        full_booking.status,
+        client_telegram_id=client_user.telegram_id if client_user else None,
+    )
+    await message.answer(
+        f"<b>Клиент успешно записан! Запись #{full_booking.id} подтверждена.</b>\n\n{card}",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
 async def _submit_manual_booking(
     message: Message,
     state: FSMContext,
@@ -308,7 +337,6 @@ async def _submit_manual_booking(
         try:
             effective_phone = normalize_phone(clean_phone) or clean_phone
             target_tg_id = await resolve_manual_client_telegram_id(session, effective_phone)
-
             result = await create_booking_from_request(
                 session,
                 BookingRequest(
@@ -330,31 +358,14 @@ async def _submit_manual_booking(
                     actor_admin_id=admin_user_id,
                 ),
             )
-            booking = result.booking
-            outbox_id = result.outbox_id
             await state.clear()
-
-            full_booking = await get_booking_with_relations(session, booking.id) or booking
-
-            if message.bot:
-                await notify_manual_booking_created(
-                    session,
-                    message.bot,
-                    full_booking,
-                    actor_admin_id=admin_user_id,
-                    outbox_id=outbox_id,
-                )
-
-            card = admin_booking_card(full_booking)
-            kb = admin_booking_keyboard(
-                full_booking.id,
-                full_booking.status,
-                client_telegram_id=full_booking.client_user.telegram_id if full_booking.client_user else None,
-            )
-            await message.answer(
-                f"<b>Клиент успешно записан! Запись #{full_booking.id} подтверждена.</b>\n\n{card}",
-                reply_markup=kb,
-                parse_mode="HTML",
+            await _send_manual_booking_confirmation(
+                message,
+                session,
+                result.booking.id,
+                result.booking,
+                admin_user_id=admin_user_id,
+                outbox_id=result.outbox_id,
             )
         except BookingConflictError as conflict_err:
             await state.clear()

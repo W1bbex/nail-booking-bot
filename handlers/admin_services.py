@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import math
-import sys
-from typing import Any
 
 from aiogram import F, Router
 from aiogram.filters import Command, StateFilter
@@ -16,46 +14,24 @@ from core.catalog_service import (
     toggle_service_active,
     update_service_price,
 )
-from core.config import settings
 from core.database import get_session
 from core.logger import setup_logger
 from core.models import Service
-from handlers.telegram_utils import parse_callback_int, safe_edit_text
+from handlers.telegram_utils import (
+    check_admin,
+    parse_callback_int,
+    parse_list_page,
+    safe_edit_text,
+)
 from ui.formatters import escape, format_money
 from ui.keyboards_admin import admin_service_item_keyboard, admin_services_keyboard
 
 logger = setup_logger("handlers.admin_services")
 admin_services_router = Router(name="admin_services")
 
-_DEFAULT_GET_SESSION = get_session
-
 
 class CatalogAdminStates(StatesGroup):
     waiting_service_price = State()
-
-
-def _open_session() -> Any:
-    """Resolve get_session while honoring monkeypatches applied to handlers.admin_catalog."""
-    facade = sys.modules.get("handlers.admin_catalog")
-    if facade is not None:
-        facade_get_session = getattr(facade, "get_session", _DEFAULT_GET_SESSION)
-        if facade_get_session is not _DEFAULT_GET_SESSION:
-            return facade_get_session()
-    return get_session()
-
-
-def check_admin(user_id: int) -> bool:
-    return settings.is_admin(user_id)
-
-
-def _parse_list_page(event: Message | CallbackQuery) -> int:
-    if not isinstance(event, CallbackQuery) or not event.data:
-        return 0
-    parts = event.data.split(":")
-    if len(parts) > 2:
-        parsed = parse_callback_int(parts[2])
-        return parsed if parsed is not None else 0
-    return 0
 
 
 def _render_service_card(s: Service) -> tuple[str, InlineKeyboardMarkup]:
@@ -98,7 +74,7 @@ async def handle_services_admin(event: Message | CallbackQuery, state: FSMContex
     if isinstance(event, CallbackQuery):
         await event.answer()
 
-    async with _open_session() as session:
+    async with get_session() as session:
         services = await get_all_services(session, include_inactive=True, order_by_price=True)
 
     text = (
@@ -107,7 +83,7 @@ async def handle_services_admin(event: Message | CallbackQuery, state: FSMContex
         " ├ [✓] — услуга активна и доступна клиентам\n"
         " └ [✗] — услуга скрыта из каталога"
     )
-    kb = admin_services_keyboard(services, page=_parse_list_page(event))
+    kb = admin_services_keyboard(services, page=parse_list_page(event))
 
     if isinstance(event, CallbackQuery):
         await safe_edit_text(event.message, text, reply_markup=kb)
@@ -129,7 +105,7 @@ async def cb_service_card(call: CallbackQuery, state: FSMContext) -> None:
         return
     await state.clear()
 
-    async with _open_session() as session:
+    async with get_session() as session:
         s = await get_service_by_id(session, service_id)
 
     if not s:
@@ -155,7 +131,7 @@ async def cb_service_toggle(call: CallbackQuery) -> None:
         await call.answer("Некорректные данные", show_alert=True)
         return
     if len(parts) < 3:
-        async with _open_session() as session:
+        async with get_session() as session:
             s = await get_service_by_id(session, service_id)
         if not s:
             await call.answer("Услуга не найдена", show_alert=True)
@@ -168,7 +144,7 @@ async def cb_service_toggle(call: CallbackQuery) -> None:
         await call.answer("Некорректные данные", show_alert=True)
         return
     target_active = parts[2] == "1"
-    async with _open_session() as session:
+    async with get_session() as session:
         try:
             s = await toggle_service_active(
                 session,
@@ -200,7 +176,7 @@ async def cb_service_price_prompt(call: CallbackQuery, state: FSMContext) -> Non
     if service_id is None:
         await call.answer("Некорректные данные", show_alert=True)
         return
-    async with _open_session() as session:
+    async with get_session() as session:
         s = await get_service_by_id(session, service_id)
 
     if not s:
@@ -279,7 +255,7 @@ async def handle_input_service_price(message: Message, state: FSMContext) -> Non
         await message.answer("Сессия ввода цены истекла. Пожалуйста, выберите услугу заново.", reply_markup=kb)
         return
 
-    async with _open_session() as session:
+    async with get_session() as session:
         try:
             s = await update_service_price(session, service_id, new_price, message.from_user.id)
             await state.clear()

@@ -5,13 +5,13 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
-from core.booking_service import create_booking
 from core.config import get_salon_now
 from core.models import Booking, BookingMessage, Master
 from notifiers.booking_notifier import (
     notify_booking_created,
 )
 from notifiers.telegram_transport import sync_booking_messages
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio
@@ -261,7 +261,7 @@ async def test_circular_reassign_notifies_returning_master(db_session, monkeypat
     import json
     from datetime import datetime, timezone
 
-    from core.booking_assignment_service import admin_reassign_booking
+    from core.booking_reassign_service import admin_reassign_booking
     from core.config import settings
     from core.models import NotificationOutbox
     from notifiers.outbox_worker import process_notification_outbox

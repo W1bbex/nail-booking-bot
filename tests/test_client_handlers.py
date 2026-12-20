@@ -11,10 +11,10 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_service import create_booking
 from core.config import get_salon_now, settings
 from core.models import Booking, Master, build_booking_version_token
 from handlers import client as client_handler
+from tests.booking_helpers import create_booking
 
 
 class FakeFSMState:

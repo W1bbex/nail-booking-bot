@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import re
-import sys
-from typing import Any
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
-from core.booking_assignment_service import admin_reassign_booking
+from core.booking_reassign_service import admin_reassign_booking
 from core.booking_service import (
     cancel_booking,
     complete_booking,
@@ -18,12 +16,13 @@ from core.booking_service import (
     get_booking_with_relations,
 )
 from core.catalog_service import get_all_masters
-from core.config import settings
 from core.database import get_session
 from core.logger import setup_logger
 from handlers.telegram_utils import (
+    check_admin,
     is_private_chat_event,
     message_sync_skip_keys,
+    parse_admin_booking_callback,
     parse_callback_int,
     safe_edit_text,
 )
@@ -45,22 +44,6 @@ from ui.keyboards import (
 logger = setup_logger("handlers.admin")
 admin_bookings_router = Router(name="admin_bookings")
 
-_DEFAULT_GET_SESSION = get_session
-
-
-def _open_session() -> Any:
-    """Resolve get_session while honoring monkeypatches applied to handlers.admin."""
-    facade = sys.modules.get("handlers.admin")
-    if facade is not None:
-        facade_get_session = getattr(facade, "get_session", _DEFAULT_GET_SESSION)
-        if facade_get_session is not _DEFAULT_GET_SESSION:
-            return facade_get_session()
-    return get_session()
-
-
-def check_admin(user_id: int) -> bool:
-    return settings.is_admin(user_id)
-
 
 @admin_bookings_router.message(F.text.regexp(r"^/booking_(\d+)(?:@\w+)?$"))
 async def handle_booking_id_cmd(message: Message, state: FSMContext | None = None) -> None:
@@ -79,7 +62,7 @@ async def handle_booking_id_cmd(message: Message, state: FSMContext | None = Non
         return
     booking_id = int(m.group(1))
 
-    async with _open_session() as session:
+    async with get_session() as session:
         b = await get_booking_with_relations(session, booking_id)
 
     if not b:
@@ -100,19 +83,11 @@ async def cb_admin_card(call: CallbackQuery) -> None:
     if not is_private_chat_event(call):
         await call.answer("Доступно только в личном чате", show_alert=True)
         return
-    if not check_admin(call.from_user.id):
-        await call.answer("Доступ ограничен", show_alert=True)
+    parsed = await parse_admin_booking_callback(call)
+    if parsed is None:
         return
-    if not call.data:
-        return
-
-    parts = call.data.split(":")
-    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
-    if booking_id is None:
-        await call.answer("Некорректные данные", show_alert=True)
-        return
-    back_target = parts[2] if len(parts) > 2 else "today"
-    async with _open_session() as session:
+    booking_id, back_target = parsed
+    async with get_session() as session:
         b = await get_booking_with_relations(session, booking_id)
 
     if not b:
@@ -133,19 +108,11 @@ async def cb_admin_card(call: CallbackQuery) -> None:
 
 @admin_bookings_router.callback_query(F.data.startswith("admin_confirm:"))
 async def cb_admin_confirm(call: CallbackQuery) -> None:
-    if not check_admin(call.from_user.id):
-        await call.answer("Доступ ограничен", show_alert=True)
+    parsed = await parse_admin_booking_callback(call)
+    if parsed is None:
         return
-    if not call.data:
-        return
-
-    parts = call.data.split(":")
-    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
-    if booking_id is None:
-        await call.answer("Некорректные данные", show_alert=True)
-        return
-    back_target = parts[2] if len(parts) > 2 else "today"
-    async with _open_session() as session:
+    booking_id, back_target = parsed
+    async with get_session() as session:
         try:
             result = await confirm_booking(session, booking_id, call.from_user.id)
             booking = result.booking
@@ -199,19 +166,12 @@ async def cb_admin_confirm(call: CallbackQuery) -> None:
 
 @admin_bookings_router.callback_query(F.data.startswith("admin_reassign:"))
 async def cb_admin_reassign_select(call: CallbackQuery) -> None:
-    if not check_admin(call.from_user.id):
-        await call.answer("Доступ ограничен", show_alert=True)
+    parsed = await parse_admin_booking_callback(call)
+    if parsed is None:
         return
-    if not call.data:
-        return
-    parts = call.data.split(":")
-    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
-    if booking_id is None:
-        await call.answer("Некорректные данные", show_alert=True)
-        return
-    back_target = parts[2] if len(parts) > 2 else "today"
+    booking_id, back_target = parsed
 
-    async with _open_session() as session:
+    async with get_session() as session:
         masters = await get_all_masters(session, include_inactive=False)
 
     kb = admin_reassign_keyboard(booking_id, masters, back_target)
@@ -234,7 +194,7 @@ async def cb_admin_assign(call: CallbackQuery) -> None:
         await call.answer("Некорректные данные", show_alert=True)
         return
     back_target = parts[3] if len(parts) > 3 else "today"
-    async with _open_session() as session:
+    async with get_session() as session:
         try:
             result = await admin_reassign_booking(session, booking_id, new_master_id, call.from_user.id)
             booking = result.booking
@@ -269,17 +229,10 @@ async def cb_admin_assign(call: CallbackQuery) -> None:
 
 @admin_bookings_router.callback_query(F.data.regexp(r"^admin_cancel:\d+(?::[^:]+)?$"))
 async def cb_admin_cancel_prompt(call: CallbackQuery) -> None:
-    if not check_admin(call.from_user.id):
-        await call.answer("Доступ ограничен", show_alert=True)
+    parsed = await parse_admin_booking_callback(call)
+    if parsed is None:
         return
-    if not call.data:
-        return
-    parts = call.data.split(":")
-    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
-    if booking_id is None:
-        await call.answer("Некорректные данные", show_alert=True)
-        return
-    back_target = parts[2] if len(parts) > 2 else "today"
+    booking_id, back_target = parsed
     await safe_edit_text(
         call.message,
         f"<b>Отменить запись #{booking_id}?</b>\n\nКлиент получит уведомление, а слот вернётся в расписание.",
@@ -290,19 +243,11 @@ async def cb_admin_cancel_prompt(call: CallbackQuery) -> None:
 
 @admin_bookings_router.callback_query(F.data.regexp(r"^admin_cancel:\d+:[^:]+:confirm$"))
 async def cb_admin_cancel(call: CallbackQuery) -> None:
-    if not check_admin(call.from_user.id):
-        await call.answer("Доступ ограничен", show_alert=True)
+    parsed = await parse_admin_booking_callback(call)
+    if parsed is None:
         return
-    if not call.data:
-        return
-
-    parts = call.data.split(":")
-    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
-    if booking_id is None:
-        await call.answer("Некорректные данные", show_alert=True)
-        return
-    back_target = parts[2] if len(parts) > 2 else "today"
-    async with _open_session() as session:
+    booking_id, back_target = parsed
+    async with get_session() as session:
         try:
             result = await cancel_booking(
                 session=session,
@@ -343,19 +288,11 @@ async def cb_admin_cancel(call: CallbackQuery) -> None:
 
 @admin_bookings_router.callback_query(F.data.startswith("admin_complete:"))
 async def cb_admin_complete(call: CallbackQuery) -> None:
-    if not check_admin(call.from_user.id):
-        await call.answer("Доступ ограничен", show_alert=True)
+    parsed = await parse_admin_booking_callback(call)
+    if parsed is None:
         return
-    if not call.data:
-        return
-
-    parts = call.data.split(":")
-    booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
-    if booking_id is None:
-        await call.answer("Некорректные данные", show_alert=True)
-        return
-    back_target = parts[2] if len(parts) > 2 else "today"
-    async with _open_session() as session:
+    booking_id, back_target = parsed
+    async with get_session() as session:
         try:
             result = await complete_booking(session, booking_id, call.from_user.id)
             booking = result.booking

@@ -14,13 +14,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import get_current_user
-from core.booking_service import cancel_booking, create_booking
+from core.booking_service import cancel_booking
 from core.config import settings
 from core.models import Master, User
 from core.security import (
     deterministic_virtual_telegram_id,
     validate_telegram_init_data,
 )
+from tests.booking_helpers import create_booking
 
 
 def generate_valid_telegram_init_data(

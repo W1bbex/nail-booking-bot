@@ -6,7 +6,6 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.admin_common import handle_admin_service_error
 from api.auth import require_admin
 from api.schemas import (
     AdminBlockResponse,
@@ -17,7 +16,6 @@ from api.schemas import (
 from core.analytics_service import calculate_schedule_stats
 from core.config import get_salon_now
 from core.database import get_db
-from core.exceptions import DomainError
 from core.models import User
 from core.schedule_service import (
     block_all_masters_time_interval,
@@ -101,17 +99,14 @@ async def api_admin_unblock(
                 detail=f"Некорректный формат expected_date: {parse_err}",
             ) from parse_err
     cleaned_token = expected_token.strip() if expected_token is not None and expected_token.strip() else None
-    try:
-        interval = await unblock_time_interval(
-            db,
-            interval_id,
-            admin_user.telegram_id,
-            expected_date=parsed_expected_date,
-            expected_token=cleaned_token,
-        )
-        return {"success": True, "id": interval.id, "message": "Интервал успешно разблокирован"}
-    except (DomainError, PermissionError, LookupError, ValueError) as e:
-        raise handle_admin_service_error(e) from e
+    interval = await unblock_time_interval(
+        db,
+        interval_id,
+        admin_user.telegram_id,
+        expected_date=parsed_expected_date,
+        expected_token=cleaned_token,
+    )
+    return {"success": True, "id": interval.id, "message": "Интервал успешно разблокирован"}
 
 
 @router.post("/block", response_model=AdminBlockResponse)
@@ -130,45 +125,42 @@ async def api_admin_block(
             detail=f"Некорректный формат даты или времени: {parse_err}",
         ) from parse_err
 
-    try:
-        if payload.master_id == 0:
-            intervals = await block_all_masters_time_interval(
-                session=db,
-                block_date=b_date,
-                start_time=st,
-                end_time=et,
-                reason=payload.reason,
-                admin_telegram_id=admin_user.telegram_id,
-            )
-            created_ids = [i.id for i in intervals]
-            return {
-                "success": True,
-                "id": created_ids[0],
-                "ids": created_ids,
-                "master_id": 0,
-                "date": b_date.strftime("%Y-%m-%d"),
-                "start_time": st.strftime("%H:%M"),
-                "end_time": et.strftime("%H:%M"),
-                "reason": payload.reason,
-            }
-
-        interval = await block_time_interval(
+    if payload.master_id == 0:
+        intervals = await block_all_masters_time_interval(
             session=db,
-            master_id=payload.master_id,
             block_date=b_date,
             start_time=st,
             end_time=et,
             reason=payload.reason,
             admin_telegram_id=admin_user.telegram_id,
         )
+        created_ids = [i.id for i in intervals]
         return {
             "success": True,
-            "id": interval.id,
-            "master_id": interval.master_id,
-            "date": interval.booking_date.strftime("%Y-%m-%d"),
-            "start_time": interval.start_time.strftime("%H:%M"),
-            "end_time": interval.end_time.strftime("%H:%M"),
-            "reason": interval.reason,
+            "id": created_ids[0],
+            "ids": created_ids,
+            "master_id": 0,
+            "date": b_date.strftime("%Y-%m-%d"),
+            "start_time": st.strftime("%H:%M"),
+            "end_time": et.strftime("%H:%M"),
+            "reason": payload.reason,
         }
-    except (DomainError, PermissionError, LookupError, ValueError) as e:
-        raise handle_admin_service_error(e) from e
+
+    interval = await block_time_interval(
+        session=db,
+        master_id=payload.master_id,
+        block_date=b_date,
+        start_time=st,
+        end_time=et,
+        reason=payload.reason,
+        admin_telegram_id=admin_user.telegram_id,
+    )
+    return {
+        "success": True,
+        "id": interval.id,
+        "master_id": interval.master_id,
+        "date": interval.booking_date.strftime("%Y-%m-%d"),
+        "start_time": interval.start_time.strftime("%H:%M"),
+        "end_time": interval.end_time.strftime("%H:%M"),
+        "reason": interval.reason,
+    }

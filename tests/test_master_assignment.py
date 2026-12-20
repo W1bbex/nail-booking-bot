@@ -4,16 +4,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_assignment_service import (
-    admin_reassign_booking,
-    claim_booking_by_master,
-    client_accept_any_master,
-    decline_booking_by_master,
-)
 from core.booking_expiration_service import process_expired_bookings
-from core.booking_service import cancel_booking, create_booking
+from core.booking_reassign_service import admin_reassign_booking, client_accept_any_master
+from core.booking_service import cancel_booking
 from core.config import get_salon_now, settings
 from core.exceptions import BookingConflictError
+from core.master_actions_service import claim_booking_by_master, decline_booking_by_master
 from core.master_binding_service import (
     bind_master_by_admin_telegram_id,
     bind_master_by_invite_token,
@@ -21,6 +17,7 @@ from core.master_binding_service import (
 )
 from core.models import Master
 from core.schedule_service import block_time_interval, get_free_active_masters
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio

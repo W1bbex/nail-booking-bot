@@ -15,7 +15,7 @@ import hmac
 import secrets
 import sqlite3
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -25,7 +25,7 @@ from core.config import settings
 from core.db_transactions import serializable_write
 from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.logger import setup_logger
-from core.models import Master, User
+from core.models import Master, User, utc_now_naive
 from core.sqlite_errors import matches_sqlite_constraint
 
 logger = setup_logger("master_binding_service")
@@ -41,11 +41,6 @@ class MasterBindInvite:
     token: str
     expires_at: datetime
     deep_link: str | None = None
-
-
-def _utc_now_naive() -> datetime:
-    """Return current UTC timestamp as naive datetime matching SQLite DateTime columns."""
-    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _hash_bind_token(raw_token: str) -> str:
@@ -84,6 +79,50 @@ def _ensure_user_master_role(
         )
 
 
+def _is_master_telegram_unique_error(exc: IntegrityError) -> bool:
+    return matches_sqlite_constraint(
+        exc,
+        sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+        "UNIQUE constraint failed: masters.telegram_id",
+    ) or "uq_masters_active_telegram_id" in str(exc)
+
+
+def _ensure_master_can_bind(
+    master: Master,
+    valid_tg_id: int,
+    *,
+    allow_rebind_same_master: bool,
+) -> None:
+    if (
+        not allow_rebind_same_master
+        and master.telegram_id is not None
+        and master.telegram_id != valid_tg_id
+    ):
+        raise BookingConflictError("Мастер уже привязан к другому Telegram-аккаунту")
+
+
+def _apply_master_binding_fields(
+    master: Master,
+    valid_tg_id: int,
+    *,
+    clear_invite: bool,
+) -> None:
+    master.telegram_id = valid_tg_id
+    if clear_invite:
+        master.bind_token_hash = None
+        master.bind_token_expires_at = None
+
+
+async def _commit_binding_or_raise(session: AsyncSession) -> None:
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        if _is_master_telegram_unique_error(exc):
+            raise BookingConflictError("Этот Telegram ID уже привязан к другому мастеру") from exc
+        raise
+
+
 async def commit_master_telegram_binding(
     session: AsyncSession,
     master: Master,
@@ -94,13 +133,7 @@ async def commit_master_telegram_binding(
 ) -> Master:
     """Atomically bind a master record to a validated Telegram user ID and promote User.role."""
     valid_tg_id = _validate_positive_telegram_id(telegram_id)
-
-    if (
-        not allow_rebind_same_master
-        and master.telegram_id is not None
-        and master.telegram_id != valid_tg_id
-    ):
-        raise BookingConflictError("Мастер уже привязан к другому Telegram-аккаунту")
+    _ensure_master_can_bind(master, valid_tg_id, allow_rebind_same_master=allow_rebind_same_master)
 
     existing_owner = (
         await session.execute(
@@ -114,32 +147,20 @@ async def commit_master_telegram_binding(
     if existing_owner is not None:
         raise BookingConflictError("Этот Telegram ID уже привязан к другому мастеру")
 
-    master.telegram_id = valid_tg_id
-    if clear_invite:
-        master.bind_token_hash = None
-        master.bind_token_expires_at = None
-
+    _apply_master_binding_fields(master, valid_tg_id, clear_invite=clear_invite)
     user = (await session.execute(select(User).where(User.telegram_id == valid_tg_id))).scalar_one_or_none()
     _ensure_user_master_role(session, user, master, valid_tg_id)
 
     master_id = master.id
     try:
-        await session.commit()
+        await _commit_binding_or_raise(session)
     except IntegrityError as exc:
-        await session.rollback()
-        if matches_sqlite_constraint(
-            exc,
-            sqlite3.SQLITE_CONSTRAINT_UNIQUE,
-            "UNIQUE constraint failed: masters.telegram_id",
-        ) or "uq_masters_active_telegram_id" in str(exc):
-            raise BookingConflictError("Этот Telegram ID уже привязан к другому мастеру") from exc
         if not matches_sqlite_constraint(
             exc,
             sqlite3.SQLITE_CONSTRAINT_UNIQUE,
             "UNIQUE constraint failed: users.telegram_id",
         ):
             raise
-
         master_ref = (
             await session.execute(
                 select(Master).where(Master.id == master_id, Master.archived_at.is_(None))
@@ -150,29 +171,10 @@ async def commit_master_telegram_binding(
         ).scalar_one_or_none()
         if master_ref is None or existing_user is None:
             raise
-        if (
-            not allow_rebind_same_master
-            and master_ref.telegram_id is not None
-            and master_ref.telegram_id != valid_tg_id
-        ):
-            raise BookingConflictError("Мастер уже привязан к другому Telegram-аккаунту") from exc
-
-        master_ref.telegram_id = valid_tg_id
-        if clear_invite:
-            master_ref.bind_token_hash = None
-            master_ref.bind_token_expires_at = None
+        _ensure_master_can_bind(master_ref, valid_tg_id, allow_rebind_same_master=allow_rebind_same_master)
+        _apply_master_binding_fields(master_ref, valid_tg_id, clear_invite=clear_invite)
         _ensure_user_master_role(session, existing_user, master_ref, valid_tg_id)
-        try:
-            await session.commit()
-        except IntegrityError as retry_exc:
-            await session.rollback()
-            if matches_sqlite_constraint(
-                retry_exc,
-                sqlite3.SQLITE_CONSTRAINT_UNIQUE,
-                "UNIQUE constraint failed: masters.telegram_id",
-            ) or "uq_masters_active_telegram_id" in str(retry_exc):
-                raise BookingConflictError("Этот Telegram ID уже привязан к другому мастеру") from retry_exc
-            raise
+        await _commit_binding_or_raise(session)
         master = master_ref
 
     logger.info(f"Master #{master.id} '{master.full_name}' bound to telegram_id {valid_tg_id}")
@@ -201,7 +203,7 @@ async def create_master_bind_invite(
             raise EntityNotFoundError("Мастер не найден")
 
         raw_token = secrets.token_urlsafe(24)
-        expires_at = _utc_now_naive() + timedelta(hours=max(1, int(ttl_hours)))
+        expires_at = utc_now_naive() + timedelta(hours=max(1, int(ttl_hours)))
         master.bind_token_hash = _hash_bind_token(raw_token)
         master.bind_token_expires_at = expires_at
         await session.commit()
@@ -247,7 +249,7 @@ async def bind_master_by_invite_token(
 
         if (
             master.bind_token_expires_at is None
-            or master.bind_token_expires_at.replace(tzinfo=None) <= _utc_now_naive()
+            or master.bind_token_expires_at.replace(tzinfo=None) <= utc_now_naive()
         ):
             master.bind_token_hash = None
             master.bind_token_expires_at = None

@@ -4,11 +4,11 @@ import pytest
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.booking_service import create_booking
 from core.config import get_salon_now, settings
 from core.models import Master
 from core.schedule_service import block_time_interval, get_masters_sorted_by_daily_load
 from core.slot_service import get_available_slots
+from tests.booking_helpers import create_booking
 
 
 @pytest.mark.asyncio
@@ -513,9 +513,9 @@ def test_update_salon_settings_replaces_dict_without_empty_window(tmp_path, monk
 async def test_slots_enforce_min_lead_time_across_midnight(db_session, monkeypatch):
     from datetime import date, datetime, time, timedelta
 
-    from core.booking_service import create_booking
     from core.config import settings
     from core.slot_service import get_available_slots
+    from tests.booking_helpers import create_booking
 
     today = date(2026, 12, 10)
     tomorrow = today + timedelta(days=1)

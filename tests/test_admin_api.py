@@ -161,8 +161,8 @@ def test_all_api_routes_declare_typed_openapi_response_schemas():
 async def test_admin_bookings_pagination(client, db_session):
     from datetime import time
 
-    from core.booking_service import create_booking
     from core.config import get_salon_now
+    from tests.booking_helpers import create_booking
 
     target_date = get_salon_now().date() + timedelta(days=5)
     for i in range(5):
