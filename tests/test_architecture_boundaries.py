@@ -100,6 +100,10 @@ def test_env_reads_confined_to_config() -> None:
                 and node.attr in {"environ", "getenv"}
             ):
                 violations.append(f"{rel}:{node.lineno} uses os.{node.attr}")
+            elif isinstance(node, ast.ImportFrom) and node.module == "os":
+                for alias in node.names:
+                    if alias.name in {"environ", "getenv"}:
+                        violations.append(f"{rel}:{node.lineno} imports os.{alias.name}")
     assert not violations, f"os.environ/getenv outside config: {violations}"
 
 

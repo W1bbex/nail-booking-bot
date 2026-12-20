@@ -337,8 +337,8 @@ async def _release_failed_outbox_entry(
     try:
         if session.in_transaction():
             await session.rollback()
-    except Exception:
-        pass
+    except Exception as rollback_err:
+        logger.warning(f"Could not roll back failed outbox entry #{entry_id}: {rollback_err}")
     if lease_until is not None:
         try:
             await sync_outbox_delivery_outcome(

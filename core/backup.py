@@ -21,7 +21,7 @@ BACKUP_DIR = DATA_DIR / "backups"
 def cleanup_old_backups(backup_dir: Path | str, max_backups: int = DEFAULT_MAX_BACKUPS) -> list[Path]:
     """
     Scans backup_dir for studio_*.db files and removes the oldest ones
-    if the total count exceeds max_backups. Prevents unbounded storage growth ("матрёшка").
+    if the total count exceeds max_backups. Prevents unbounded storage growth (nested backups).
     """
     backup_path = Path(backup_dir)
     if not backup_path.exists():

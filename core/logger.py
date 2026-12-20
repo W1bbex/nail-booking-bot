@@ -6,7 +6,6 @@ from logging.handlers import RotatingFileHandler
 from core.config import BASE_DIR
 
 LOGS_DIR = BASE_DIR / "logs"
-LOGS_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOGS_DIR / "app.log"
 
 _LOGGER_STATE: dict[str, bool] = {"configured": False}
@@ -32,6 +31,7 @@ def setup_logger(name: str = "main") -> logging.Logger:
         root_logger.addHandler(console_handler)
 
         # Rotated file handler (10MB, 5 backups)
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
         file_handler = RotatingFileHandler(
             LOG_FILE,
             maxBytes=10 * 1024 * 1024,

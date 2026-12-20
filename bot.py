@@ -164,8 +164,8 @@ def _restore_wrapped_sessions(wrapped_sessions: list[tuple[Any, Any]]) -> None:
             session.make_request = orig_make_request
             if hasattr(session, "_nail_readiness_wrapped"):
                 delattr(session, "_nail_readiness_wrapped")
-        except Exception:
-            pass
+        except Exception as err:
+            logger.debug(f"Could not restore wrapped bot session: {err}")
     wrapped_sessions.clear()
 
 
@@ -377,8 +377,10 @@ async def _shutdown_services(
     if not server_task.done():
         try:
             await asyncio.wait_for(asyncio.shield(server_task), timeout=5.0)
-        except (TimeoutError, Exception):
-            pass
+        except TimeoutError:
+            logger.warning("Timed out waiting for web server shutdown; cancelling remaining tasks.")
+        except Exception as server_err:
+            logger.warning(f"Error waiting for web server shutdown: {server_err}")
     for task in all_tasks:
         if not task.done():
             task.cancel()
