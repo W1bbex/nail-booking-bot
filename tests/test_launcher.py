@@ -68,7 +68,7 @@ def test_first_click_selects_and_second_click_activates(monkeypatch):
     monkeypatch.setattr(console_mouse, "ConsoleInput", FakeConsole)
     monkeypatch.setattr(launcher.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(launcher.sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr(launcher.os, "system", lambda _: 0)
+    monkeypatch.setattr("wizard_ui.clear", lambda: None)
     monkeypatch.setattr(launcher, "show_menu", lambda *args, **kwargs: None)
     assert launcher.choose_action() == "1"
     assert len(seen) == 3
@@ -92,7 +92,7 @@ def test_mouse_wheel_moves_selection(monkeypatch):
     monkeypatch.setattr(console_mouse, "ConsoleInput", FakeConsole)
     monkeypatch.setattr(launcher.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(launcher.sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr(launcher.os, "system", lambda _: 0)
+    monkeypatch.setattr("wizard_ui.clear", lambda: None)
     monkeypatch.setattr(launcher, "show_menu", lambda *args, **kwargs: None)
     assert launcher.choose_action() == "2"
 
@@ -392,3 +392,140 @@ def test_preview_syncs_env_port_and_regular_launch_clears_preview_env(tmp_path, 
     run_bat = (Path(__file__).resolve().parents[1] / "run.bat").read_text(encoding="utf-8")
     assert "sys.version_info >= (3, 11)" in run_bat
     assert '"py -3.12"' in run_bat
+
+
+def test_shared_choice_key_and_mouse_handlers():
+    from types import SimpleNamespace
+
+    import pytest
+
+    from wizard_ui import handle_choice_key, handle_choice_mouse
+
+    keys = ("1", "2", "3", "0")
+    assert handle_choice_key(SimpleNamespace(virtual_key=0x28), keys, 0) == (None, 1, True)
+    assert handle_choice_key(SimpleNamespace(virtual_key=0x26), keys, 0) == (None, 3, True)
+    assert handle_choice_key(SimpleNamespace(virtual_key=0x0D), keys, 1) == ("2", 1, False)
+    assert handle_choice_key(SimpleNamespace(virtual_key=0x1B), keys, 0, on_escape="0") == ("0", 0, False)
+    with pytest.raises(KeyboardInterrupt):
+        handle_choice_key(SimpleNamespace(virtual_key=0x1B), keys, 0)
+    assert handle_choice_key(SimpleNamespace(virtual_key=0, char=SimpleNamespace(unicode="3")), keys, 0) == (
+        "3",
+        0,
+        False,
+    )
+    assert handle_choice_key(SimpleNamespace(virtual_key=0, char=SimpleNamespace(unicode="x")), keys, 0) == (
+        None,
+        0,
+        False,
+    )
+
+    hit = lambda x, y: (y - 10) // 2 if 2 <= x <= 40 else None  # noqa: E731
+    # Wheel down (negative 16-bit delta) and up (positive 16-bit delta)
+    wheel_down = SimpleNamespace(flags=4, buttons=(0xFF88 << 16), position=None)
+    wheel_up = SimpleNamespace(flags=4, buttons=(0x0078 << 16), position=None)
+    assert handle_choice_mouse(wheel_down, keys, 0, None, False, hit_index=hit) == (None, 1, None, False, True)
+    assert handle_choice_mouse(wheel_up, keys, 1, None, False, hit_index=hit) == (None, 0, None, False, True)
+
+    # First click arms & moves selection; second click confirms; click outside clears arm
+    click_row_2 = SimpleNamespace(flags=0, buttons=1, position=SimpleNamespace(x=10, y=14))
+    click_outside = SimpleNamespace(flags=0, buttons=1, position=SimpleNamespace(x=80, y=14))
+    assert handle_choice_mouse(click_row_2, keys, 0, None, False, hit_index=hit) == (None, 2, 2, True, True)
+    assert handle_choice_mouse(click_row_2, keys, 2, 2, False, hit_index=hit) == ("3", 2, 2, True, False)
+    assert handle_choice_mouse(click_row_2, keys, 2, None, False, hit_index=hit) == (None, 2, 2, True, False)
+    assert handle_choice_mouse(click_outside, keys, 2, 2, False, hit_index=hit) == (None, 2, None, True, False)
+    assert handle_choice_mouse(SimpleNamespace(flags=0, buttons=0, position=None), keys, 2, 2, False, hit_index=hit) == (
+        None,
+        2,
+        2,
+        False,
+        False,
+    )
+
+
+def test_read_menu_events_handles_key_and_mouse_sequence(monkeypatch):
+    from types import SimpleNamespace
+
+    events = iter(
+        [
+            SimpleNamespace(event_type=1, event=SimpleNamespace(key=SimpleNamespace(down=True, virtual_key=0x28))),
+            SimpleNamespace(
+                event_type=2,
+                event=SimpleNamespace(
+                    mouse=SimpleNamespace(flags=0, buttons=1, position=SimpleNamespace(x=8, y=18))
+                ),
+            ),
+            SimpleNamespace(
+                event_type=2,
+                event=SimpleNamespace(
+                    mouse=SimpleNamespace(flags=0, buttons=0, position=SimpleNamespace(x=8, y=18))
+                ),
+            ),
+            SimpleNamespace(
+                event_type=2,
+                event=SimpleNamespace(
+                    mouse=SimpleNamespace(flags=0, buttons=1, position=SimpleNamespace(x=8, y=18))
+                ),
+            ),
+        ]
+    )
+
+    class FakeConsole:
+        def enable_mouse(self):
+            pass
+
+        def cursor(self):
+            return (0, 10)
+
+        def read(self):
+            return next(events)
+
+    monkeypatch.setattr("wizard_ui.clear", lambda: None)
+    monkeypatch.setattr(launcher, "show_menu", lambda *_a, **_kw: None)
+    assert launcher.read_menu_events(FakeConsole(), lambda x, y, ox, oy, _n: (y - oy - 6) // 2) == "2"
+
+
+def test_stop_process_escalates_on_timeout():
+    import subprocess
+
+    class EscalatingProc:
+        def __init__(self, fail_steps: int):
+            self.fail_steps = fail_steps
+            self.actions: list[str] = []
+
+        def poll(self):
+            return None
+
+        def send_signal(self, _sig):
+            self.actions.append("signal")
+
+        def terminate(self):
+            self.actions.append("terminate")
+
+        def kill(self):
+            self.actions.append("kill")
+
+        def wait(self, timeout=None):
+            if self.fail_steps > 0:
+                self.fail_steps -= 1
+                raise subprocess.TimeoutExpired(cmd="bot.py", timeout=timeout or 1)
+            return 0
+
+    proc = EscalatingProc(fail_steps=2)
+    launcher._stop_process(proc)
+    assert proc.actions == ["signal", "terminate", "kill"]
+
+    proc_ok = EscalatingProc(fail_steps=3)
+    launcher._stop_process(proc_ok)
+    assert proc_ok.actions == ["signal", "terminate", "kill"]
+
+
+def test_wizard_fallback_choose_renders_panel_and_reads_field(monkeypatch, capsys):
+    import wizard_ui
+
+    monkeypatch.setattr(wizard_ui.os, "name", "posix")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "2")
+    monkeypatch.setattr("launcher.enable_color", lambda: False)
+    chosen = wizard_ui.choose("Test", (("1", "One"), ("2", "Two")), ("Line one",))
+    assert chosen == "2"
+    out = capsys.readouterr().out
+    assert "Test" in out and "Line one" in out and "2. Two" in out

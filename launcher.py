@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import signal
 import subprocess
@@ -92,50 +91,6 @@ def choose_action() -> str:
         return input("  Ваш выбор: ").strip()
 
 
-def _handle_menu_key(
-    key: Any,
-    selected: int,
-) -> tuple[str | None, int, int | None, bool]:
-    if key.virtual_key in (0x26, 0x28):
-        next_sel = (selected + (-1 if key.virtual_key == 0x26 else 1)) % len(MENU_ITEMS)
-        return None, next_sel, None, True
-    if key.virtual_key == 0x0D:
-        return MENU_ITEMS[selected][0], selected, None, False
-    if key.virtual_key == 0x1B:
-        return "0", selected, None, False
-    if key.char.unicode in {item[0] for item in MENU_ITEMS}:
-        return key.char.unicode, selected, None, False
-    return None, selected, None, False
-
-
-def _handle_menu_mouse(
-    mouse: Any,
-    menu_hit: Callable[[int, int, int, int, int], int | None],
-    origin_x: int,
-    origin_y: int,
-    selected: int,
-    armed: int | None,
-    left_down: bool,
-) -> tuple[str | None, int, int | None, bool, bool]:
-    if mouse.flags == 4:
-        delta = (mouse.buttons >> 16) & 0xFFFF
-        delta = delta - 0x10000 if delta & 0x8000 else delta
-        if delta:
-            next_sel = max(0, min(len(MENU_ITEMS) - 1, selected + (-1 if delta > 0 else 1)))
-            return None, next_sel, None, left_down, True
-    pressed = bool(mouse.buttons & 1)
-    if pressed and not left_down and mouse.flags in (0, 2):
-        index = menu_hit(mouse.position.x, mouse.position.y, origin_x, origin_y, len(MENU_ITEMS))
-        if index is None:
-            return None, selected, None, pressed, False
-        if armed == index:
-            return MENU_ITEMS[index][0], selected, index, pressed, False
-        if selected != index:
-            return None, index, index, True, True
-        return None, selected, index, pressed, False
-    return None, selected, armed, pressed, False
-
-
 def read_menu_events(
     console: Any,
     menu_hit: Callable[[int, int, int, int, int], int | None],
@@ -143,29 +98,24 @@ def read_menu_events(
     armed: int | None = None,
     left_down: bool = False,
 ) -> str:
-    while True:
-        os.system("cls")
-        console.enable_mouse()
+    from wizard_ui import read_choice_events
+
+    keys = tuple(item[0] for item in MENU_ITEMS)
+
+    def _render(current: int) -> Callable[[int, int], int | None]:
         origin_x, origin_y = console.cursor()
-        show_menu(selected, interactive=True)
-        sys.stdout.flush()
-        while True:
-            event = console.read()
-            if event.event_type == 1 and event.event.key.down:
-                chosen, selected, next_armed, redraw = _handle_menu_key(event.event.key, selected)
-                if chosen is not None:
-                    return chosen
-                if redraw:
-                    armed = next_armed
-                    break
-            elif event.event_type == 2:
-                chosen, selected, armed, left_down, redraw = _handle_menu_mouse(
-                    event.event.mouse, menu_hit, origin_x, origin_y, selected, armed, left_down
-                )
-                if chosen is not None:
-                    return chosen
-                if redraw:
-                    break
+        show_menu(current, interactive=True)
+        return lambda x, y: menu_hit(x, y, origin_x, origin_y, len(keys))
+
+    return read_choice_events(
+        console,
+        keys,
+        _render,
+        on_escape="0",
+        selected=selected,
+        armed=armed,
+        left_down=left_down,
+    )
 
 
 def _stop_process(process: subprocess.Popen) -> None:

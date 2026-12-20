@@ -6,7 +6,8 @@ import os
 import shutil
 import sys
 import textwrap
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 
 def clear() -> None:
@@ -73,31 +74,36 @@ def _fallback_choose(
     return field("Выбор", options[0][0])
 
 
-def _handle_choose_key(
-    key: object,
-    options: tuple[tuple[str, str], ...],
+def handle_choice_key(
+    key: Any,
+    keys: tuple[str, ...],
     selected: int,
+    *,
+    on_escape: str | None = None,
 ) -> tuple[str | None, int, bool]:
     vk = getattr(key, "virtual_key", 0)
     if vk == 0x1B:
+        if on_escape is not None:
+            return on_escape, selected, False
         raise KeyboardInterrupt
-    if vk == 13:
-        return options[selected][0], selected, False
+    if vk == 0x0D:
+        return keys[selected], selected, False
     if vk in (0x26, 0x28):
-        return None, (selected + (-1 if vk == 0x26 else 1)) % len(options), True
+        return None, (selected + (-1 if vk == 0x26 else 1)) % len(keys), True
     char_val = getattr(getattr(key, "char", None), "unicode", "")
-    if char_val in {opt_key for opt_key, _ in options}:
+    if char_val in keys:
         return str(char_val), selected, False
     return None, selected, False
 
 
-def _handle_choose_mouse(
-    mouse: object,
-    origin_y: int,
-    options: tuple[tuple[str, str], ...],
+def handle_choice_mouse(
+    mouse: Any,
+    keys: tuple[str, ...],
     selected: int,
     armed: int | None,
     left: bool,
+    *,
+    hit_index: Callable[[int, int], int | None],
 ) -> tuple[str | None, int, int | None, bool, bool]:
     flags = getattr(mouse, "flags", 0)
     buttons = getattr(mouse, "buttons", 0)
@@ -105,17 +111,56 @@ def _handle_choose_mouse(
         raw_delta = (buttons >> 16) & 0xFFFF
         if raw_delta != 0:
             delta = -1 if raw_delta < 32768 else 1
-            return None, max(0, min(len(options) - 1, selected + delta)), None, left, True
+            return None, max(0, min(len(keys) - 1, selected + delta)), None, left, True
     pressed = bool(buttons & 1)
     pos = getattr(mouse, "position", None)
     if pressed and not left and flags in (0, 2) and pos is not None:
-        row = (pos.y - origin_y) // 2
-        if 0 <= row < len(options) and 2 <= pos.x <= 60:
-            if armed == row:
-                return options[row][0], selected, armed, pressed, False
-            return None, row, row, True, True
-        return None, selected, None, pressed, False
+        index = hit_index(pos.x, pos.y)
+        if index is None or not (0 <= index < len(keys)):
+            return None, selected, None, pressed, False
+        if armed == index:
+            return keys[index], selected, index, pressed, False
+        if selected != index:
+            return None, index, index, True, True
+        return None, selected, index, pressed, False
     return None, selected, armed, pressed, False
+
+
+def read_choice_events(
+    console: Any,
+    keys: tuple[str, ...],
+    render: Callable[[int], Callable[[int, int], int | None]],
+    *,
+    on_escape: str | None = None,
+    selected: int = 0,
+    armed: int | None = None,
+    left_down: bool = False,
+) -> str:
+    """Shared interactive console event loop for keyboard, wheel, and mouse selection."""
+    while True:
+        clear()
+        console.enable_mouse()
+        hit_index = render(selected)
+        sys.stdout.flush()
+        while True:
+            event = console.read()
+            if event.event_type == 1 and event.event.key.down:
+                chosen, selected, redraw = handle_choice_key(
+                    event.event.key, keys, selected, on_escape=on_escape
+                )
+                if chosen is not None:
+                    return chosen
+                if redraw:
+                    armed = None
+                    break
+            elif event.event_type == 2:
+                chosen, selected, armed, left_down, redraw = handle_choice_mouse(
+                    event.event.mouse, keys, selected, armed, left_down, hit_index=hit_index
+                )
+                if chosen is not None:
+                    return chosen
+                if redraw:
+                    break
 
 
 def choose(
@@ -127,35 +172,20 @@ def choose(
         return _fallback_choose(title, options, lines)
     from console_mouse import ConsoleInput
     from launcher import enable_color
-    selected, armed, left = 0, None, False
+
+    keys = tuple(opt_key for opt_key, _ in options)
     try:
         with ConsoleInput() as console:
-            while True:
-                clear()
-                console.enable_mouse()
+            def _render(current: int) -> Callable[[int, int], int | None]:
                 panel(title, lines)
-                _x, y = console.cursor()
+                _x, origin_y = console.cursor()
                 for index, (_key, label) in enumerate(options):
-                    row = f"  {'›' if index == selected else ' '}  {label}"
-                    print(f"\033[7m{row}\033[0m" if index == selected and enable_color() else row)
+                    row = f"  {'›' if index == current else ' '}  {label}"
+                    print(f"\033[7m{row}\033[0m" if index == current and enable_color() else row)
                     print()
                 print("  ↑↓ / колесо / мышь — выбор  ·  Enter — дальше  ·  Esc — назад", flush=True)
-                while True:
-                    event = console.read()
-                    if event.event_type == 1 and event.event.key.down:
-                        chosen, selected, redraw = _handle_choose_key(event.event.key, options, selected)
-                        if chosen is not None:
-                            return chosen
-                        if redraw:
-                            armed = None
-                            break
-                    elif event.event_type == 2:
-                        chosen, selected, armed, left, redraw = _handle_choose_mouse(
-                            event.event.mouse, y, options, selected, armed, left
-                        )
-                        if chosen is not None:
-                            return chosen
-                        if redraw:
-                            break
+                return lambda x, y: (y - origin_y) // 2 if 2 <= x <= 60 else None
+
+            return read_choice_events(console, keys, _render)
     except (OSError, Exception):
         return _fallback_choose(title, options, lines)
