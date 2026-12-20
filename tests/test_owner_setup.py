@@ -128,3 +128,55 @@ def test_identify_owner_does_not_confirm_pending_updates_via_offset(monkeypatch)
     assert owner_setup.identify_owner("test", "bot", expected_username="owner") == 42
     assert poll_params
     assert all("offset" not in p for p in poll_params)
+
+
+@pytest.mark.parametrize(("code", "needle"), [(409, "уже запущен"), (500, "500")])
+def test_api_call_maps_http_errors_without_leaking_token(monkeypatch, code, needle):
+    secret = "123:example_secret"
+
+    def fail(*_args, **_kwargs):
+        raise urllib.error.HTTPError("https://example.invalid/" + secret, code, "err", {}, None)
+
+    monkeypatch.setattr(owner_setup.urllib.request, "urlopen", fail)
+    with pytest.raises(owner_setup.SetupError, match=needle) as exc_info:
+        owner_setup.api_call(secret, "getMe")
+    assert secret not in str(exc_info.value)
+
+
+def test_api_call_handles_network_error_and_not_ok_payload(monkeypatch):
+    import io
+
+    def fail_net(*_args, **_kwargs):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(owner_setup.urllib.request, "urlopen", fail_net)
+    with pytest.raises(owner_setup.SetupError, match="связаться"):
+        owner_setup.api_call("123:tok", "getMe")
+
+    class FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+            return False
+
+    monkeypatch.setattr(
+        owner_setup.urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: FakeResp(b'{"ok": false}'),
+    )
+    with pytest.raises(owner_setup.SetupError, match="не выполнил"):
+        owner_setup.api_call("123:tok", "getMe")
+
+
+def test_mini_app_status_handles_non_dict_button_and_esc_polling(monkeypatch):
+    monkeypatch.setattr(owner_setup, "api_call", lambda *_a: ["bad"])
+    assert "не сообщил" in owner_setup.mini_app_status("tok", {})[1]
+
+    if sys.platform == "win32":
+        keys = iter(["\x00", "P", "\x1b"])
+        monkeypatch.setattr("msvcrt.kbhit", lambda: True)
+        monkeypatch.setattr("msvcrt.getwch", lambda: next(keys))
+        assert owner_setup._poll_escape_pressed() is False
+        assert owner_setup._poll_escape_pressed() is True

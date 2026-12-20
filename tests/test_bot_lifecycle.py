@@ -159,3 +159,68 @@ async def test_shutdown_services_stops_tasks_closes_session_and_releases_lock(
     fake_bot.session.close.assert_awaited_once()
     fake_close_db.assert_awaited_once()
     assert released is True
+
+
+@pytest.mark.asyncio
+async def test_bot_startup_helpers_and_session_restore_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # setup_bot_commands logs warning and exits cleanly if default scope fails
+    broken_bot = SimpleNamespace(set_my_commands=AsyncMock(side_effect=RuntimeError("offline")))
+    await bot_module.setup_bot_commands(broken_bot)  # type: ignore[arg-type]
+
+    # _start_uvicorn_server initializes readiness and returns server + task
+    monkeypatch.setattr(settings, "dev_mode", True)
+    fake_serve = AsyncMock()
+    monkeypatch.setattr(bot_module.uvicorn.Server, "serve", fake_serve)
+    server, task = bot_module._start_uvicorn_server()
+    await task
+    assert server is not None
+    assert bot_module.app.state.telegram_ready is None
+    fake_serve.assert_awaited_once()
+
+    # _wrap_bot_session ignores missing/non-callable/already-wrapped sessions
+    state: dict[str, object] = {"failures": 0, "shutting_down": False, "wrapped_sessions": []}
+    target_app = SimpleNamespace(state=SimpleNamespace(telegram_ready=True))
+    bot_module._wrap_bot_session(SimpleNamespace(session=None), state, target_app, 3)
+    bad_session = SimpleNamespace(make_request=None)
+    bot_module._wrap_bot_session(SimpleNamespace(session=bad_session), state, target_app, 3)
+    assert state["wrapped_sessions"] == []
+
+    # _restore_wrapped_sessions handles read-only session objects cleanly
+    class FrozenSession:
+        @property
+        def make_request(self) -> None:
+            return None
+
+        @make_request.setter
+        def make_request(self, _val: object) -> None:
+            raise AttributeError("immutable")
+
+    wrapped = [(FrozenSession(), lambda *_a: None)]
+    bot_module._restore_wrapped_sessions(wrapped)
+    assert wrapped == []
+
+    # start_telegram_polling_with_retry aborts cleanly when stop_event fires during retry backoff
+    stop_event = asyncio.Event()
+    calls = 0
+
+    def fail_then_stop(_token: str) -> object:
+        nonlocal calls
+        calls += 1
+        stop_event.set()
+        return SimpleNamespace(
+            get_me=AsyncMock(side_effect=RuntimeError("temporary outage")),
+            session=SimpleNamespace(close=AsyncMock(side_effect=RuntimeError("close fail"))),
+        )
+
+    res = await bot_module.start_telegram_polling_with_retry(
+        target_app,
+        "123:real_token",
+        stop_event=stop_event,
+        max_attempts=3,
+        base_retry_delay=5.0,
+        bot_factory=fail_then_stop,  # type: ignore[arg-type]
+    )
+    assert res == (None, None, None)
+    assert calls == 1

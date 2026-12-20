@@ -32,6 +32,32 @@ def test_container_configuration_preserves_salon_and_admins(tmp_path):
     assert "python -m core.container_config" in (ROOT / "Dockerfile").read_text(encoding="utf-8")
 
 
+def test_container_configuration_handles_invalid_root_missing_server_and_replace_error(
+    tmp_path: Path, monkeypatch
+):
+    import pytest
+
+    module = importlib.import_module("core.container_config")
+
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError):
+        module.configure_container(bad_path)
+
+    no_server = tmp_path / "no_server.json"
+    no_server.write_text(json.dumps({"salon": {"name": "Test"}}), encoding="utf-8")
+    module.configure_container(no_server)
+    assert json.loads(no_server.read_text(encoding="utf-8"))["server"] == {"host": "0.0.0.0", "port": 8080}
+
+    def _fail_replace(_src: str, _dst: Path) -> None:
+        raise OSError("simulated replace error")
+
+    monkeypatch.setattr(module.os, "replace", _fail_replace)
+    with pytest.raises(OSError):
+        module.configure_container(no_server)
+    assert list(tmp_path.glob(".config_*.tmp")) == []
+
+
 def test_docker_compose_persists_config_on_data_volume():
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "NAIL_CONFIG_PATH: /app/data/config.json" in compose

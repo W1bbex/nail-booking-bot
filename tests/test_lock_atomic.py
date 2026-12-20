@@ -90,3 +90,68 @@ def test_single_instance_lock_windows_process_alive_check():
     assert SingleInstanceLock._is_pid_running(99999999) is False
     assert SingleInstanceLock._is_pid_running(0) is False
     assert SingleInstanceLock._is_pid_running(-5) is False
+
+
+def test_lock_acquire_is_idempotent_and_unacquired_release_is_noop(tmp_path: Path):
+    lock_file = tmp_path / "idem.lock"
+    lock = SingleInstanceLock(lock_path=lock_file)
+    lock.release()
+    assert lock.acquire() is True
+    assert lock.acquire() is True
+    lock.release()
+    assert not lock_file.exists()
+
+
+def test_lock_retries_transient_permission_error_and_handles_open_failure(tmp_path: Path, monkeypatch):
+    import core.lock as lock_mod
+
+    lock_file = tmp_path / "retry.lock"
+    real_open = os.open
+    calls = {"n": 0}
+
+    def _flaky_open(path: str, flags: int, mode: int = 0o777) -> int:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise PermissionError("transient sharing violation")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(lock_mod.os, "open", _flaky_open)
+    monkeypatch.setattr(lock_mod.time, "sleep", lambda _s: None)
+    lock = SingleInstanceLock(lock_path=lock_file)
+    assert lock.acquire() is True
+    assert calls["n"] == 2
+    lock.release()
+
+    def _broken_open(_path: str, _flags: int, _mode: int = 0o777) -> int:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(lock_mod.os, "open", _broken_open)
+    broken = SingleInstanceLock(lock_path=tmp_path / "broken.lock")
+    assert broken.acquire() is False
+
+
+def test_lock_release_without_fd_checks_disk_pid_and_handles_missing_file(tmp_path: Path):
+    lock_file = tmp_path / "disk.lock"
+    lock_file.write_text(str(os.getpid()), encoding="utf-8")
+    lock = SingleInstanceLock(lock_path=lock_file)
+    lock._acquired = True
+    lock.release()
+    assert not lock_file.exists()
+
+    lock._acquired = True
+    lock.release()
+
+
+def test_lock_acquire_cleans_up_fd_if_pid_write_fails(tmp_path: Path, monkeypatch):
+    import core.lock as lock_mod
+
+    lock_file = tmp_path / "fail_write.lock"
+    lock = SingleInstanceLock(lock_path=lock_file)
+
+    def _boom(_fd: int, _pid: int) -> None:
+        raise OSError("write failed")
+
+    monkeypatch.setattr(lock, "_record_current_pid", _boom)
+    monkeypatch.setattr(lock_mod, "_unlock_fd", lambda _fd: None)
+    assert lock.acquire() is False
+    assert lock._fd is None
