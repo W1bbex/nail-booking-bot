@@ -13,6 +13,24 @@ from core.models import Booking, User
 from core.security import canonical_phone_digits, deterministic_virtual_telegram_id, normalize_phone
 
 
+async def _allocate_virtual_telegram_id(
+    session: AsyncSession,
+    seed_phone: str,
+    target_digits: str,
+) -> int:
+    for attempt in range(1000):
+        salt = "" if attempt == 0 else str(attempt)
+        candidate_id = deterministic_virtual_telegram_id(seed_phone, salt=salt)
+        holder = (
+            await session.execute(select(User).where(User.telegram_id == candidate_id))
+        ).scalar_one_or_none()
+        if holder is None:
+            return candidate_id
+        if target_digits and canonical_phone_digits(holder.phone or "") == target_digits:
+            return holder.telegram_id
+    raise ValueError("Не удалось выделить уникальный виртуальный ID клиента")
+
+
 async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -> int:
     """Find an existing client by normalized phone or allocate a collision-free virtual ID."""
     clean_phone = (phone or "").strip()
@@ -49,19 +67,7 @@ async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -
                 if canonical_phone_digits(existing_user.phone or "") == target_digits:
                     return existing_user.telegram_id
 
-        seed_phone = norm_phone or clean_phone
-        for attempt in range(1000):
-            salt = "" if attempt == 0 else str(attempt)
-            candidate_id = deterministic_virtual_telegram_id(seed_phone, salt=salt)
-            holder = (
-                await session.execute(select(User).where(User.telegram_id == candidate_id))
-            ).scalar_one_or_none()
-            if holder is None:
-                return candidate_id
-            if target_digits and canonical_phone_digits(holder.phone or "") == target_digits:
-                return holder.telegram_id
-
-        raise ValueError("Не удалось выделить уникальный виртуальный ID клиента")
+        return await _allocate_virtual_telegram_id(session, norm_phone or clean_phone, target_digits)
     finally:
         await close_readonly_sqlite_transaction(session)
 

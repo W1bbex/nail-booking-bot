@@ -307,15 +307,12 @@ async def create_service(
     return service
 
 
-def _apply_service_field_updates(
+def _apply_service_text_fields(
     service: Service,
     *,
     category: str | None,
     name: str | None,
     description: str | None,
-    duration_minutes: int | None,
-    price: float | Decimal | None,
-    is_active: bool | None,
     clear_description: bool,
 ) -> None:
     if category is not None:
@@ -333,6 +330,26 @@ def _apply_service_field_updates(
     elif description is not None:
         clean_desc = description.strip()
         service.description = clean_desc if clean_desc else None
+
+
+def _apply_service_field_updates(
+    service: Service,
+    *,
+    category: str | None,
+    name: str | None,
+    description: str | None,
+    duration_minutes: int | None,
+    price: float | Decimal | None,
+    is_active: bool | None,
+    clear_description: bool,
+) -> None:
+    _apply_service_text_fields(
+        service,
+        category=category,
+        name=name,
+        description=description,
+        clear_description=clear_description,
+    )
     if duration_minutes is not None:
         if duration_minutes <= 0:
             raise ValueError("Длительность услуги должна быть больше 0")

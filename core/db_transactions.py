@@ -33,6 +33,35 @@ _SQLITE_READ_ONLY_PREFIXES = frozenset(
 )
 
 
+def _attach_sqlite_immediate_listeners(sync_engine: Engine) -> None:
+    @event.listens_for(sync_engine, "begin")
+    def _on_sqlite_begin(conn: Connection) -> None:
+        mode = conn.get_execution_options().get("sqlite_begin_mode")
+        effective_mode = "IMMEDIATE" if mode == "IMMEDIATE" else "DEFERRED"
+        stmt = "BEGIN IMMEDIATE" if effective_mode == "IMMEDIATE" else "BEGIN"
+        conn.exec_driver_sql(stmt)
+        conn.info["sqlite_begin_mode"] = effective_mode
+        conn.info["sqlite_tx_has_writes"] = False
+
+    @event.listens_for(sync_engine, "before_cursor_execute")
+    def _on_sqlite_before_execute(
+        conn: Connection,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: ExecutionContext | None,
+        _executemany: bool,
+    ) -> None:
+        if not conn.in_transaction():
+            return
+        stripped = statement.lstrip()
+        if not stripped:
+            return
+        first_word = stripped.split(None, 1)[0].upper()
+        if first_word not in _SQLITE_READ_ONLY_PREFIXES:
+            conn.info["sqlite_tx_has_writes"] = True
+
+
 def configure_sqlite_engine(
     sync_engine: Engine,
     *,
@@ -58,33 +87,7 @@ def configure_sqlite_engine(
         cursor.close()
 
     if enable_immediate:
-
-        @event.listens_for(sync_engine, "begin")
-        def _on_sqlite_begin(conn: Connection) -> None:
-            mode = conn.get_execution_options().get("sqlite_begin_mode")
-            effective_mode = "IMMEDIATE" if mode == "IMMEDIATE" else "DEFERRED"
-            stmt = "BEGIN IMMEDIATE" if effective_mode == "IMMEDIATE" else "BEGIN"
-            conn.exec_driver_sql(stmt)
-            conn.info["sqlite_begin_mode"] = effective_mode
-            conn.info["sqlite_tx_has_writes"] = False
-
-        @event.listens_for(sync_engine, "before_cursor_execute")
-        def _on_sqlite_before_execute(
-            conn: Connection,
-            _cursor: Any,
-            statement: str,
-            _parameters: Any,
-            _context: ExecutionContext | None,
-            _executemany: bool,
-        ) -> None:
-            if not conn.in_transaction():
-                return
-            stripped = statement.lstrip()
-            if not stripped:
-                return
-            first_word = stripped.split(None, 1)[0].upper()
-            if first_word not in _SQLITE_READ_ONLY_PREFIXES:
-                conn.info["sqlite_tx_has_writes"] = True
+        _attach_sqlite_immediate_listeners(sync_engine)
 
 
 def date_lock_key(target_date: date) -> str:

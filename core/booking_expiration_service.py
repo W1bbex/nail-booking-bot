@@ -239,94 +239,118 @@ class ExpiredNotificationDispatcher(Protocol):
     ) -> Any: ...
 
 
+async def _expire_awaiting_candidates(
+    session: AsyncSession,
+    cur_tz: str,
+    *,
+    has_bot: bool,
+) -> tuple[int, list[tuple[str, dict[str, Any]]]]:
+    now_m = get_salon_now()
+    ceiling = _wall_candidate_ceiling(now_m, cur_tz)
+    awaiting_ids = list(
+        (
+            await session.execute(
+                select(Booking.id).where(
+                    Booking.status == "awaiting_client_choice",
+                    _deadline_candidates(Booking.client_reassign_deadline, now_m, cur_tz, ceiling),
+                )
+            )
+        ).scalars().all()
+    )
+    processed = 0
+    notifications: list[tuple[str, dict[str, Any]]] = []
+    for booking_id in awaiting_ids:
+        cur_now = get_salon_now()
+        b = await get_booking_with_relations(session, booking_id, refresh=True)
+        if (
+            b is None
+            or b.status != "awaiting_client_choice"
+            or not is_deadline_expired(
+                b.client_reassign_deadline, b.deadline_tz, now_salon=cur_now
+            )
+        ):
+            continue
+        changed, notif = await _process_expired_awaiting_booking(
+            session, b, now_m=cur_now, has_bot=has_bot
+        )
+        if changed:
+            processed += 1
+        if notif is not None:
+            notifications.append(notif)
+    return processed, notifications
+
+
+async def _expire_pending_candidates(
+    session: AsyncSession,
+    cur_tz: str,
+    *,
+    has_bot: bool,
+) -> tuple[int, list[tuple[str, dict[str, Any]]]]:
+    now_m = get_salon_now()
+    ceiling = _wall_candidate_ceiling(now_m, cur_tz)
+    pending_ids = list(
+        (
+            await session.execute(
+                select(Booking.id).where(
+                    Booking.status == "pending",
+                    or_(
+                        _deadline_candidates(Booking.assignment_deadline, now_m, cur_tz, ceiling),
+                        Booking.booking_date < ceiling.date(),
+                        and_(
+                            Booking.booking_date == ceiling.date(),
+                            Booking.start_time <= ceiling.time(),
+                        ),
+                    ),
+                )
+            )
+        ).scalars().all()
+    )
+    auto_assign_enabled = bool(settings.salon.get("auto_assign_on_timeout", True))
+    processed = 0
+    notifications: list[tuple[str, dict[str, Any]]] = []
+    for booking_id in pending_ids:
+        cur_now = get_salon_now()
+        b = await get_booking_with_relations(session, booking_id, refresh=True)
+        if b is None or b.status != "pending":
+            continue
+        visit_started = is_deadline_expired(
+            datetime.combine(b.booking_date, b.start_time), None, now_salon=cur_now
+        )
+        if not visit_started and not is_deadline_expired(
+            b.assignment_deadline, b.deadline_tz, now_salon=cur_now
+        ):
+            continue
+        changed, notif = await _process_expired_pending_booking(
+            session,
+            b,
+            now_m=cur_now,
+            auto_assign_enabled=auto_assign_enabled,
+            has_bot=has_bot,
+        )
+        if changed:
+            processed += 1
+        if notif is not None:
+            notifications.append(notif)
+    return processed, notifications
+
+
 async def process_expired_bookings(
     session: AsyncSession,
     bot: Any,
     *,
     notification_dispatcher: ExpiredNotificationDispatcher | None = None,
 ) -> int:
-    processed_count = 0
-    notifications_to_send: list[tuple[str, dict[str, Any]]] = []
     has_bot = bool(bot)
-
     async with serializable_write(session, exclusive=True):
-        now_m = get_salon_now()
         cur_tz = current_salon_tz_name()
-        ceiling = _wall_candidate_ceiling(now_m, cur_tz)
-        # 1. Process awaiting_client_choice where deadline expired -> broadcast to other free masters
-        awaiting_ids = list(
-            (
-                await session.execute(
-                    select(Booking.id).where(
-                        Booking.status == "awaiting_client_choice",
-                        _deadline_candidates(Booking.client_reassign_deadline, now_m, cur_tz, ceiling),
-                    )
-                )
-            ).scalars().all()
+        awaiting_count, awaiting_notifs = await _expire_awaiting_candidates(
+            session, cur_tz, has_bot=has_bot
         )
-        for booking_id in awaiting_ids:
-            cur_now = get_salon_now()
-            b = await get_booking_with_relations(session, booking_id, refresh=True)
-            if (
-                b is None
-                or b.status != "awaiting_client_choice"
-                or not is_deadline_expired(
-                    b.client_reassign_deadline, b.deadline_tz, now_salon=cur_now
-                )
-            ):
-                continue
-            changed, notif = await _process_expired_awaiting_booking(
-                session, b, now_m=cur_now, has_bot=has_bot
-            )
-            if changed:
-                processed_count += 1
-            if notif is not None:
-                notifications_to_send.append(notif)
-
-        # 2. Process pending bookings where assignment_deadline expired or visit start time has passed
-        now_m = get_salon_now()
-        ceiling = _wall_candidate_ceiling(now_m, cur_tz)
-        pending_ids = list(
-            (
-                await session.execute(
-                    select(Booking.id).where(
-                        Booking.status == "pending",
-                        or_(
-                            _deadline_candidates(Booking.assignment_deadline, now_m, cur_tz, ceiling),
-                            Booking.booking_date < ceiling.date(),
-                            and_(
-                                Booking.booking_date == ceiling.date(),
-                                Booking.start_time <= ceiling.time(),
-                            ),
-                        ),
-                    )
-                )
-            ).scalars().all()
+        pending_count, pending_notifs = await _expire_pending_candidates(
+            session, cur_tz, has_bot=has_bot
         )
-        auto_assign_enabled = bool(settings.salon.get("auto_assign_on_timeout", True))
-        for booking_id in pending_ids:
-            cur_now = get_salon_now()
-            b = await get_booking_with_relations(session, booking_id, refresh=True)
-            if b is None or b.status != "pending":
-                continue
-            visit_started = is_deadline_expired(
-                datetime.combine(b.booking_date, b.start_time), None, now_salon=cur_now
-            )
-            if not visit_started and not is_deadline_expired(
-                b.assignment_deadline, b.deadline_tz, now_salon=cur_now
-            ):
-                continue
-            changed, notif = await _process_expired_pending_booking(
-                session,
-                b,
-                now_m=cur_now,
-                auto_assign_enabled=auto_assign_enabled,
-                has_bot=has_bot,
-            )
-            if changed:
-                processed_count += 1
-            if notif is not None:
-                notifications_to_send.append(notif)
+    processed_count = awaiting_count + pending_count
+    notifications_to_send = awaiting_notifs + pending_notifs
 
     # Network I/O is performed completely outside booking_lock to prevent blocking concurrent bookings
     if bot and notifications_to_send and notification_dispatcher is not None:

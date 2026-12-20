@@ -128,6 +128,83 @@ async def get_day_schedule(
     return bookings, blocks
 
 
+def _validate_block_request(
+    block_date: date,
+    start_time: time,
+    end_time: time,
+    admin_telegram_id: int | None,
+    now_override: datetime | None,
+) -> None:
+    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
+        raise PermissionError("Блокировка времени доступна только администраторам")
+    if start_time >= end_time:
+        raise ValueError("Время начала блокировки должно быть раньше времени окончания")
+    now_dt = now_override or get_salon_now()
+    if block_date < now_dt.date():
+        raise ValueError("Нельзя установить перерыв на прошедшую дату")
+    if block_date == now_dt.date() and end_time <= now_dt.time():
+        raise ValueError("Нельзя установить перерыв в прошедшем времени")
+
+
+async def _ensure_master_interval_free(
+    session: AsyncSession,
+    master_id: int,
+    block_date: date,
+    start_time: time,
+    end_time: time,
+    *,
+    master_name: str | None = None,
+) -> None:
+    owner_label = f"у мастера {master_name}" if master_name else "у мастера"
+    existing_block = (
+        await session.execute(
+            select(BlockedInterval).where(
+                BlockedInterval.master_id == master_id,
+                BlockedInterval.booking_date == block_date,
+                BlockedInterval.start_time < end_time,
+                BlockedInterval.end_time > start_time,
+            )
+        )
+    ).scalars().first()
+    if existing_block:
+        raise ValueError(
+            f"{owner_label.capitalize()} уже установлен перерыв на это время "
+            f"({existing_block.start_time.strftime('%H:%M')} — {existing_block.end_time.strftime('%H:%M')})"
+        )
+
+    conflict = (
+        await session.execute(
+            select(Booking).where(
+                Booking.master_id == master_id,
+                Booking.booking_date == block_date,
+                Booking.status.in_(ACTIVE_BOOKING_STATUSES),
+                Booking.start_time < end_time,
+                Booking.end_time > start_time,
+            )
+        )
+    ).scalars().first()
+    if conflict:
+        prefix = f"у мастера {master_name}" if master_name else "на это время"
+        raise ValueError(
+            f"Невозможно заблокировать интервал: {prefix} уже есть активная запись #{conflict.id} "
+            f"({conflict.client_name})"
+        )
+
+
+async def _commit_blocked_intervals(session: AsyncSession) -> None:
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        if matches_sqlite_constraint(
+            exc, sqlite3.SQLITE_CONSTRAINT_TRIGGER, "BLOCKED_INTERVAL_BOOKING_OVERLAP"
+        ):
+            raise BookingConflictError(
+                "Невозможно заблокировать интервал: на это время уже есть активная запись"
+            ) from exc
+        raise
+
+
 async def block_time_interval(
     session: AsyncSession,
     master_id: int,
@@ -138,55 +215,18 @@ async def block_time_interval(
     admin_telegram_id: int | None = None,
     now_override: datetime | None = None,
 ) -> BlockedInterval:
-    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Блокировка времени доступна только администраторам")
-
-    if start_time >= end_time:
-        raise ValueError("Время начала блокировки должно быть раньше времени окончания")
-
-    now_dt = now_override or get_salon_now()
-    if block_date < now_dt.date():
-        raise ValueError("Нельзя установить перерыв на прошедшую дату")
-    if block_date == now_dt.date() and end_time <= now_dt.time():
-        raise ValueError("Нельзя установить перерыв в прошедшем времени")
+    _validate_block_request(block_date, start_time, end_time, admin_telegram_id, now_override)
 
     async with serializable_write(session, keys=(date_lock_key(block_date),)):
-        master = (await session.execute(
-            select(Master).where(Master.id == master_id, Master.archived_at.is_(None))
-        )).scalar_one_or_none()
+        master = (
+            await session.execute(
+                select(Master).where(Master.id == master_id, Master.archived_at.is_(None))
+            )
+        ).scalar_one_or_none()
         if not master:
             raise EntityNotFoundError(f"Мастер #{master_id} не найден или деактивирован")
 
-        existing_block = (await session.execute(
-            select(BlockedInterval).where(
-                BlockedInterval.master_id == master_id,
-                BlockedInterval.booking_date == block_date,
-                BlockedInterval.start_time < end_time,
-                BlockedInterval.end_time > start_time,
-            )
-        )).scalars().first()
-
-        if existing_block:
-            raise ValueError(
-                f"У мастера уже установлен перерыв на это время "
-                f"({existing_block.start_time.strftime('%H:%M')} — {existing_block.end_time.strftime('%H:%M')})"
-            )
-
-        conflict = (await session.execute(
-            select(Booking).where(
-                Booking.master_id == master_id,
-                Booking.booking_date == block_date,
-                Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-                Booking.start_time < end_time,
-                Booking.end_time > start_time,
-            )
-        )).scalars().first()
-
-        if conflict:
-            raise ValueError(
-                f"Невозможно заблокировать интервал: на это время уже есть активная запись #{conflict.id} "
-                f"({conflict.client_name})"
-            )
+        await _ensure_master_interval_free(session, master_id, block_date, start_time, end_time)
 
         interval = BlockedInterval(
             master_id=master_id,
@@ -196,17 +236,7 @@ async def block_time_interval(
             reason=reason,
         )
         session.add(interval)
-        try:
-            await session.commit()
-        except IntegrityError as exc:
-            await session.rollback()
-            if matches_sqlite_constraint(
-                exc, sqlite3.SQLITE_CONSTRAINT_TRIGGER, "BLOCKED_INTERVAL_BOOKING_OVERLAP"
-            ):
-                raise BookingConflictError(
-                    "Невозможно заблокировать интервал: на это время уже есть активная запись"
-                ) from exc
-            raise
+        await _commit_blocked_intervals(session)
         logger.info(f"Blocked interval created for master {master_id} on {block_date}: {start_time}-{end_time}")
         return interval
 
@@ -220,17 +250,7 @@ async def block_all_masters_time_interval(
     admin_telegram_id: int | None = None,
     now_override: datetime | None = None,
 ) -> list[BlockedInterval]:
-    if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Блокировка времени доступна только администраторам")
-
-    if start_time >= end_time:
-        raise ValueError("Время начала блокировки должно быть раньше времени окончания")
-
-    now_dt = now_override or get_salon_now()
-    if block_date < now_dt.date():
-        raise ValueError("Нельзя установить перерыв на прошедшую дату")
-    if block_date == now_dt.date() and end_time <= now_dt.time():
-        raise ValueError("Нельзя установить перерыв в прошедшем времени")
+    _validate_block_request(block_date, start_time, end_time, admin_telegram_id, now_override)
 
     async with serializable_write(session, keys=(date_lock_key(block_date),)):
         masters = await get_all_masters(session, include_inactive=False)
@@ -239,58 +259,22 @@ async def block_all_masters_time_interval(
 
         # Validate all masters first to guarantee transactional atomicity
         for m in masters:
-            existing_block = (await session.execute(
-                select(BlockedInterval).where(
-                    BlockedInterval.master_id == m.id,
-                    BlockedInterval.booking_date == block_date,
-                    BlockedInterval.start_time < end_time,
-                    BlockedInterval.end_time > start_time,
-                )
-            )).scalars().first()
-            if existing_block:
-                raise ValueError(
-                    f"У мастера {m.full_name} уже установлен перерыв на это время "
-                    f"({existing_block.start_time.strftime('%H:%M')} — {existing_block.end_time.strftime('%H:%M')})"
-                )
+            await _ensure_master_interval_free(
+                session, m.id, block_date, start_time, end_time, master_name=m.full_name
+            )
 
-            conflict = (await session.execute(
-                select(Booking).where(
-                    Booking.master_id == m.id,
-                    Booking.booking_date == block_date,
-                    Booking.status.in_(ACTIVE_BOOKING_STATUSES),
-                    Booking.start_time < end_time,
-                    Booking.end_time > start_time,
-                )
-            )).scalars().first()
-            if conflict:
-                raise ValueError(
-                    f"Невозможно заблокировать интервал: у мастера {m.full_name} уже есть активная запись #{conflict.id} "
-                    f"({conflict.client_name})"
-                )
-
-        created_intervals = []
-        for m in masters:
-            interval = BlockedInterval(
+        created_intervals = [
+            BlockedInterval(
                 master_id=m.id,
                 booking_date=block_date,
                 start_time=start_time,
                 end_time=end_time,
                 reason=reason,
             )
-            session.add(interval)
-            created_intervals.append(interval)
-
-        try:
-            await session.commit()
-        except IntegrityError as exc:
-            await session.rollback()
-            if matches_sqlite_constraint(
-                exc, sqlite3.SQLITE_CONSTRAINT_TRIGGER, "BLOCKED_INTERVAL_BOOKING_OVERLAP"
-            ):
-                raise BookingConflictError(
-                    "Невозможно заблокировать интервал: на это время уже есть активная запись"
-                ) from exc
-            raise
+            for m in masters
+        ]
+        session.add_all(created_intervals)
+        await _commit_blocked_intervals(session)
         logger.info(
             f"Blocked intervals batch created for {len(created_intervals)} masters on {block_date}: {start_time}-{end_time}"
         )

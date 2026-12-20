@@ -61,33 +61,28 @@ def is_booking_declinable_now(
     return get_master_decline_block_reason(booking, now_salon=now_salon) is None
 
 
-async def _validate_master_claim(
-    session: AsyncSession,
-    booking: Booking | None,
-    master: Master | None,
+def _validate_confirmed_claim(booking: Booking, master: Master) -> MasterActionResult:
+    if booking.master_id == master.id:
+        return MasterActionResult(
+            ok=True,
+            message="Вы уже приняли эту запись",
+            booking=booking,
+            changed=False,
+        )
+    other_name = booking.master.full_name if booking.master else "другим мастером"
+    return MasterActionResult(
+        ok=False,
+        message=f"Заказ уже принят мастером {other_name}",
+        booking=booking,
+        stale_card=True,
+    )
+
+
+def _validate_pending_claim_rules(
+    booking: Booking,
+    master: Master,
     now_salon: datetime,
 ) -> MasterActionResult | None:
-    if not master:
-        return MasterActionResult(ok=False, message="Вы не зарегистрированы как мастер студии")
-    if not booking:
-        return MasterActionResult(ok=False, message="Запись не найдена", stale_card=True)
-
-    if booking.status == "confirmed":
-        if booking.master_id == master.id:
-            return MasterActionResult(
-                ok=True,
-                message="Вы уже приняли эту запись",
-                booking=booking,
-                changed=False,
-            )
-        other_name = booking.master.full_name if booking.master else "другим мастером"
-        return MasterActionResult(
-            ok=False,
-            message=f"Заказ уже принят мастером {other_name}",
-            booking=booking,
-            stale_card=True,
-        )
-
     if booking.status != "pending":
         return MasterActionResult(
             ok=False,
@@ -123,6 +118,24 @@ async def _validate_master_claim(
             booking=booking,
             stale_card=True,
         )
+    return None
+
+
+async def _validate_master_claim(
+    session: AsyncSession,
+    booking: Booking | None,
+    master: Master | None,
+    now_salon: datetime,
+) -> MasterActionResult | None:
+    if not master:
+        return MasterActionResult(ok=False, message="Вы не зарегистрированы как мастер студии")
+    if not booking:
+        return MasterActionResult(ok=False, message="Запись не найдена", stale_card=True)
+    if booking.status == "confirmed":
+        return _validate_confirmed_claim(booking, master)
+    rejection = _validate_pending_claim_rules(booking, master, now_salon)
+    if rejection is not None:
+        return rejection
 
     conflict, blocked = await find_master_slot_conflict(session, master.id, booking)
     if conflict is not None:
@@ -195,7 +208,7 @@ async def claim_booking_by_master(
                     message="У вас уже есть другая запись в это время",
                     booking=None,
                 )
-            logger.error(f"Неожиданная ошибка целостности БД при принятии записи #{booking_id} ({type(e).__name__})")
+            logger.error(f"Unexpected DB integrity error while claiming booking #{booking_id} ({type(e).__name__})")
             raise
         logger.info(f"Booking #{booking.id} claimed by master {master.full_name} (tg: {master_telegram_id})")
         return MasterActionResult(

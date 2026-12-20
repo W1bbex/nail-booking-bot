@@ -50,7 +50,7 @@ def init_delivery_tracking(skip_keys: set[Any] | None) -> tuple[set[Any], set[st
     return effective_skip, handled_keys
 
 
-@dataclass
+@dataclass(slots=True)
 class DeliveryContext:
     """Per-notification delivery state with lease/staleness checks before each Telegram call."""
 
@@ -208,6 +208,61 @@ async def _load_active_outbox_state(
     return fresh
 
 
+async def _sync_delivery_result(
+    session: AsyncSession,
+    booking_id: int,
+    event_type: str,
+    outbox_id: int | None,
+    effective_lease: datetime | None,
+    ctx: DeliveryContext,
+) -> None:
+    outcome = OutboxDeliveryOutcome(
+        errors=ctx.errors,
+        handled_keys=ctx.handled_keys,
+        permanent_errors=ctx.permanent_errors,
+        retry_after=max(ctx.retry_delays) if ctx.retry_delays else None,
+        expected_lease=effective_lease,
+    )
+    synced = await sync_outbox_delivery_outcome(
+        session,
+        booking_id,
+        event_type,
+        outcome,
+        outbox_id=outbox_id,
+    )
+    if not synced and session.in_transaction():
+        try:
+            await session.commit()
+        except SQLAlchemyError as db_err:
+            await session.rollback()
+            logger.warning(f"Failed to commit notification side effects for booking #{booking_id}: {db_err}")
+
+
+async def _prepare_delivery_target(
+    session: AsyncSession,
+    booking: Booking,
+    outbox_id: int | None,
+    skip_keys: set[Any] | None,
+    already_claimed: bool,
+    claimed_lease: datetime | None,
+) -> tuple[Booking, datetime | None, set[Any], set[str]] | None:
+    effective_lease = claimed_lease
+    if outbox_id is not None and not already_claimed and claimed_lease is None:
+        claimed, effective_lease = await claim_outbox_lease_if_needed(session, outbox_id, False)
+        if not claimed:
+            return None
+    effective_skip, handled_keys = init_delivery_tracking(skip_keys)
+    effective_booking = booking
+    if outbox_id is not None:
+        fresh_loaded = await _load_active_outbox_state(
+            session, booking.id, outbox_id, effective_lease, effective_skip, handled_keys
+        )
+        if fresh_loaded is None:
+            return None
+        effective_booking = fresh_loaded
+    return effective_booking, effective_lease, effective_skip, handled_keys
+
+
 async def run_outbox_notification(
     session: AsyncSession,
     bot: Any,
@@ -225,39 +280,19 @@ async def run_outbox_notification(
     """Execute one outbox-tracked or best-effort notification delivery with lease/staleness guards."""
     if not bot or not booking:
         return
-
-    effective_lease = claimed_lease
-    if outbox_id is not None and not already_claimed and claimed_lease is None:
-        claimed, effective_lease = await claim_outbox_lease_if_needed(session, outbox_id, False)
-        if not claimed:
-            return
-
-    effective_skip, handled_keys = init_delivery_tracking(skip_keys)
-    effective_booking = booking
-    if outbox_id is not None:
-        fresh_loaded = await _load_active_outbox_state(
-            session,
-            booking.id,
-            outbox_id,
-            effective_lease,
-            effective_skip,
-            handled_keys,
-        )
-        if fresh_loaded is None:
-            return
-        effective_booking = fresh_loaded
+    prepared = await _prepare_delivery_target(
+        session, booking, outbox_id, skip_keys, already_claimed, claimed_lease
+    )
+    if prepared is None:
+        return
+    effective_booking, effective_lease, effective_skip, handled_keys = prepared
 
     async def _stale_guard() -> bool:
         if outbox_id is None:
             return False
         return (
             await _load_active_outbox_state(
-                session,
-                booking.id,
-                outbox_id,
-                effective_lease,
-                effective_skip,
-                handled_keys,
+                session, booking.id, outbox_id, effective_lease, effective_skip, handled_keys
             )
         ) is None
 
@@ -277,24 +312,6 @@ async def run_outbox_notification(
 
     if ctx.aborted_stale:
         return
-
-    outcome = OutboxDeliveryOutcome(
-        errors=ctx.errors,
-        handled_keys=ctx.handled_keys,
-        permanent_errors=ctx.permanent_errors,
-        retry_after=max(ctx.retry_delays) if ctx.retry_delays else None,
-        expected_lease=effective_lease,
+    await _sync_delivery_result(
+        session, effective_booking.id, event_type, outbox_id, effective_lease, ctx
     )
-    synced = await sync_outbox_delivery_outcome(
-        session,
-        effective_booking.id,
-        event_type,
-        outcome,
-        outbox_id=outbox_id,
-    )
-    if not synced and session.in_transaction():
-        try:
-            await session.commit()
-        except SQLAlchemyError as db_err:
-            await session.rollback()
-            logger.warning(f"Failed to commit notification side effects for booking #{effective_booking.id}: {db_err}")

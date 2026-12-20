@@ -104,27 +104,33 @@ class SingleInstanceLock:
                     pass
             return False
 
-    def release(self) -> None:
-        if not self._acquired and self._fd is None:
-            return
-
-        matches_owner = False
+    def _matches_owner_pid(self) -> bool:
         try:
             if self._fd is not None:
                 os.lseek(self._fd, 0, os.SEEK_SET)
                 content = os.read(self._fd, 64).decode("utf-8", errors="replace").strip()
-                matches_owner = content == str(os.getpid())
-            elif self.lock_path.exists():
-                content = self.lock_path.read_text(encoding="utf-8").strip()
-                matches_owner = content == str(os.getpid())
+                return content == str(os.getpid())
+            if self.lock_path.exists():
+                return self.lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
         except OSError:
             pass
-        finally:
+        return False
+
+    def _unlink_lock_quietly(self) -> None:
+        try:
+            self.lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def release(self) -> None:
+        if not self._acquired and self._fd is None:
+            return
+
+        matches_owner = self._matches_owner_pid()
+        try:
             if sys.platform != "win32" and matches_owner:
-                try:
-                    self.lock_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                self._unlink_lock_quietly()
+        finally:
             if self._fd is not None:
                 _unlock_fd(self._fd)
                 try:
@@ -135,10 +141,7 @@ class SingleInstanceLock:
             self._acquired = False
 
         if sys.platform == "win32" and matches_owner:
-            try:
-                self.lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            self._unlink_lock_quietly()
 
     @staticmethod
     def _is_pid_running(pid: int) -> bool:
