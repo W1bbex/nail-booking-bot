@@ -354,3 +354,17 @@ async def test_external_host_header_blocks_dev_mode_without_forwarded_headers(cl
         headers={"Host": "127.0.0.1:8080", "X-Dev-User-Id": "5568814893"},
     )
     assert allowed.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_confirm_and_complete_booking_reject_non_admin_with_accurate_message(
+    db_session: AsyncSession,
+) -> None:
+    from core.booking_service import complete_booking, confirm_booking
+    from core.exceptions import DomainPermissionError
+
+    non_admin_id = 999000101
+    with pytest.raises(DomainPermissionError, match=r"^Действие разрешено только администратору$"):
+        await confirm_booking(db_session, booking_id=1, admin_telegram_id=non_admin_id)
+    with pytest.raises(DomainPermissionError, match=r"^Действие разрешено только администратору$"):
+        await complete_booking(db_session, booking_id=1, admin_telegram_id=non_admin_id)

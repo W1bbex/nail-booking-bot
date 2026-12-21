@@ -335,7 +335,7 @@ async def confirm_booking(
     sync_cards: bool = True,
 ) -> BookingMutationResult:
     if not settings.is_admin(admin_telegram_id):
-        raise DomainPermissionError("Действие разрешено только администратору или мастеру")
+        raise DomainPermissionError("Действие разрешено только администратору")
 
     async with booking_record_write(session, booking_id) as booking:
         if not booking:
@@ -385,7 +385,7 @@ async def complete_booking(
     enqueue_outbox: bool = True,
 ) -> BookingMutationResult:
     if not settings.is_admin(admin_telegram_id):
-        raise DomainPermissionError("Действие разрешено только администратору или мастеру")
+        raise DomainPermissionError("Действие разрешено только администратору")
 
     async with booking_record_write(session, booking_id) as booking:
         if not booking:
