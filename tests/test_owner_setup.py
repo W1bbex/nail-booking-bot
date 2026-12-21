@@ -180,3 +180,20 @@ def test_mini_app_status_handles_non_dict_button_and_esc_polling(monkeypatch):
         monkeypatch.setattr("msvcrt.getwch", lambda: next(keys))
         assert owner_setup._poll_escape_pressed() is False
         assert owner_setup._poll_escape_pressed() is True
+
+
+def test_extract_start_candidate_rejects_bool_update_id() -> None:
+    now = int(time.time())
+    seen: set[int] = set()
+    update = {
+        "update_id": True,
+        "message": {
+            "date": now,
+            "chat": {"type": "private", "id": 42},
+            "from": {"id": 42, "username": "owner"},
+            "text": "/start",
+        },
+    }
+    candidate = owner_setup._extract_start_candidate(update, started=now, seen_update_ids=seen)
+    assert candidate is not None
+    assert seen == set()

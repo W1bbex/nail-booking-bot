@@ -84,7 +84,7 @@ def _extract_start_candidate(
     if not isinstance(update, dict):
         return None
     update_id = update.get("update_id")
-    if isinstance(update_id, int):
+    if type(update_id) is int:
         if update_id in seen_update_ids:
             return None
         seen_update_ids.add(update_id)
