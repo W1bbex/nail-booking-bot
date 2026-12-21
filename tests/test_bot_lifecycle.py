@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -164,6 +165,7 @@ async def test_shutdown_services_stops_tasks_closes_session_and_releases_lock(
 @pytest.mark.asyncio
 async def test_bot_startup_helpers_and_session_restore_guards(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # setup_bot_commands logs warning and exits cleanly if default scope fails
     broken_bot = SimpleNamespace(set_my_commands=AsyncMock(side_effect=RuntimeError("offline")))
@@ -214,13 +216,15 @@ async def test_bot_startup_helpers_and_session_restore_guards(
             session=SimpleNamespace(close=AsyncMock(side_effect=RuntimeError("close fail"))),
         )
 
-    res = await bot_module.start_telegram_polling_with_retry(
-        target_app,
-        "123:real_token",
-        stop_event=stop_event,
-        max_attempts=3,
-        base_retry_delay=5.0,
-        bot_factory=fail_then_stop,  # type: ignore[arg-type]
-    )
+    with caplog.at_level(logging.WARNING, logger="nail_studio.main"):
+        res = await bot_module.start_telegram_polling_with_retry(
+            target_app,
+            "123:real_token",
+            stop_event=stop_event,
+            max_attempts=3,
+            base_retry_delay=5.0,
+            bot_factory=fail_then_stop,  # type: ignore[arg-type]
+        )
     assert res == (None, None, None)
     assert calls == 1
+    assert any("close fail" in rec.message for rec in caplog.records)

@@ -257,8 +257,8 @@ async def start_telegram_polling_with_retry(
             if candidate_bot is not None:
                 try:
                     await candidate_bot.session.close()
-                except Exception:
-                    pass
+                except Exception as close_err:
+                    logger.warning(f"Error closing candidate bot session: {close_err}")
             target_app.state.bot = None
             target_app.state.telegram_ready = False
             logger.error(
