@@ -29,6 +29,8 @@ def panel(title: str, lines: Sequence[object] = ()) -> None:
 
 
 def _read_win32_field(prompt: str, default: str) -> str:
+    if sys.platform != "win32":
+        raise OSError("Windows console input is supported on win32 only")
     import msvcrt
 
     from setup_wizard import clipboard_text
