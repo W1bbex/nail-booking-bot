@@ -32,7 +32,6 @@ from notifiers.outbox_staleness import (
     extract_int_list,
     extract_str_list,
     is_booking_event_stale,
-    is_outbox_event_stale,
     parse_outbox_payload,
 )
 from notifiers.outbox_store import (
@@ -44,9 +43,6 @@ from notifiers.outbox_store import (
 )
 
 logger = setup_logger("outbox_worker")
-
-# Backward-compatible alias for unit tests importing _is_outbox_event_stale directly.
-_is_outbox_event_stale = is_outbox_event_stale
 
 
 @dataclass(frozen=True, slots=True)
