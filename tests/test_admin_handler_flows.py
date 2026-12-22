@@ -327,3 +327,197 @@ async def test_admin_blocks_prompt_apply_command_and_unblock_list(
     ok_cmd = _msg(text=f"/block 1 {target_date.isoformat()} 15:00 16:00 Перерыв")
     await blocks_handler.handle_cmd_block(ok_cmd, FakeState())
     assert "заблокирован" in ok_cmd.answer.await_args.args[0].lower()
+
+
+@pytest.mark.asyncio
+async def test_admin_blocks_unblock_lifecycle_and_callback_validation(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import select
+
+    from core.models import BlockedInterval
+    from core.schedule_service import build_block_fingerprint
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [ADMIN_ID])
+    _patch_sessions(monkeypatch, db_session)
+    target_date = get_salon_now().date() + timedelta(days=3)
+
+    # Empty unblock list via message and callback
+    empty_msg = _msg(text="/unblock")
+    await blocks_handler.handle_unblock_list(empty_msg, FakeState())
+    assert "не найдено" in empty_msg.answer.await_args.args[0].lower()
+
+    denied_unblock = _msg(user_id=USER_ID, text="/unblock")
+    await blocks_handler.handle_unblock_list(denied_unblock, FakeState())
+    assert "ограничен" in denied_unblock.answer.await_args.args[0].lower()
+
+    # Non-admin & malformed callback guards on block wizard
+    for bad_call, fn in (
+        (_call("admin_blk_m:1", user_id=USER_ID), blocks_handler.cb_block_choose_master),
+        (_call("admin_blk_m:bad"), blocks_handler.cb_block_choose_master),
+        (_call(f"admin_blk_d:1:{target_date.isoformat()}", user_id=USER_ID), blocks_handler.cb_block_choose_date),
+        (_call("admin_blk_d:bad"), blocks_handler.cb_block_choose_date),
+        (_call("admin_blk_d:1:not-a-date"), blocks_handler.cb_block_choose_date),
+        (_call(f"admin_blk_set:1:{target_date.isoformat()}:1300:1400:lunch", user_id=USER_ID), blocks_handler.cb_block_apply),
+        (_call("admin_blk_set:bad"), blocks_handler.cb_block_apply),
+        (_call("admin_blk_set:1:bad-date:1300:1400:lunch"), blocks_handler.cb_block_apply),
+    ):
+        await fn(bad_call)
+        assert bad_call.answer.await_args.kwargs.get("show_alert") is True
+
+    # Create a real block and exercise /unblock, /unblock_<id>, prompt, stale token, confirm
+    create_cmd = _msg(text=f"/block 1 {target_date.isoformat()} 16:00 17:00 Обед")
+    await blocks_handler.handle_cmd_block(create_cmd, FakeState())
+    interval = (
+        await db_session.execute(
+            select(BlockedInterval).where(BlockedInterval.booking_date == target_date)
+        )
+    ).scalar_one()
+    token = build_block_fingerprint(interval)
+
+    list_call = MagicMock(spec=CallbackQuery)
+    list_call.data = "admin:unblock_list"
+    list_call.from_user = SimpleNamespace(id=ADMIN_ID, username="admin_user")
+    list_call.message = SimpleNamespace(chat=SimpleNamespace(type="private"), message_id=99, text="old", edit_text=AsyncMock())
+    list_call.answer = AsyncMock()
+    await blocks_handler.handle_unblock_list(list_call, FakeState())
+    list_call.message.edit_text.assert_awaited_once()
+
+    # /unblock_<id> denied, missing, and valid
+    await blocks_handler.handle_unblock_id_cmd(_msg(user_id=USER_ID, text=f"/unblock_{interval.id}"), FakeState())
+    missing_cmd = _msg(text="/unblock_999999")
+    await blocks_handler.handle_unblock_id_cmd(missing_cmd, FakeState())
+    assert "не найден" in missing_cmd.answer.await_args.args[0].lower()
+
+    id_cmd = _msg(text=f"/unblock_{interval.id}")
+    await blocks_handler.handle_unblock_id_cmd(id_cmd, FakeState())
+    id_cmd.answer.assert_awaited_once()
+
+    # Prompt: stale token refreshes list, valid token asks confirmation
+    stale_prompt = _call(f"admin_unblock:{interval.id}:000000000000")
+    await blocks_handler.cb_admin_unblock_prompt(stale_prompt)
+    assert "устарел" in stale_prompt.answer.await_args.args[0].lower()
+
+    ok_prompt = _call(f"admin_unblock:{interval.id}:{token}")
+    await blocks_handler.cb_admin_unblock_prompt(ok_prompt)
+    ok_prompt.message.edit_text.assert_awaited_once()
+
+    # Confirm: legacy without token rejected, stale token rejected, valid token removes block
+    legacy_confirm = _call(f"admin_unblock:{interval.id}:confirm")
+    await blocks_handler.cb_admin_unblock_item(legacy_confirm)
+    assert "устарела" in legacy_confirm.answer.await_args.args[0].lower()
+
+    stale_confirm = _call(f"admin_unblock:{interval.id}:000000000000:confirm")
+    await blocks_handler.cb_admin_unblock_item(stale_confirm)
+    assert stale_confirm.answer.await_args.kwargs.get("show_alert") is True
+
+    ok_confirm = _call(f"admin_unblock:{interval.id}:{token}:confirm")
+    await blocks_handler.cb_admin_unblock_item(ok_confirm)
+    assert await db_session.get(BlockedInterval, interval.id) is None
+
+
+@pytest.mark.asyncio
+async def test_admin_booking_reassign_cancel_and_complete_callbacks(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "admin_telegram_ids", [ADMIN_ID])
+    _patch_sessions(monkeypatch, db_session)
+    now_salon = get_salon_now()
+    future_date = now_salon.date() + timedelta(days=3)
+    past_date = now_salon.date() - timedelta(days=2)
+
+    b_reassign = (
+        await create_booking(db_session, USER_ID, "Reassign Me", "+79990001122", 1, 2, future_date, time(11, 0))
+    ).booking
+    b_cancel = (
+        await create_booking(db_session, USER_ID, "Cancel Me", "+79990001122", 1, 2, future_date, time(13, 0))
+    ).booking
+    b_past = Booking(
+        client_user_id=b_cancel.client_user_id,
+        master_id=1,
+        service_id=2,
+        booking_date=past_date,
+        start_time=time(11, 0),
+        end_time=time(12, 0),
+        price=1500.0,
+        status="confirmed",
+        client_name="Past Visit",
+        client_phone="+79990001122",
+    )
+    db_session.add(b_past)
+    await db_session.commit()
+    await db_session.refresh(b_past)
+    past_id = b_past.id
+
+    # Reassign select + assign guards + valid assign to master 2
+    sel_call = _call(f"admin_reassign:{b_reassign.id}:today")
+    await bookings_handler.cb_admin_reassign_select(sel_call)
+    sel_call.message.edit_text.assert_awaited_once()
+
+    denied_assign = _call(f"admin_assign:{b_reassign.id}:2:today", user_id=USER_ID)
+    await bookings_handler.cb_admin_assign(denied_assign)
+    assert denied_assign.answer.await_args.kwargs.get("show_alert") is True
+
+    bad_assign = _call("admin_assign:abc:def:today")
+    await bookings_handler.cb_admin_assign(bad_assign)
+    assert bad_assign.answer.await_args.kwargs.get("show_alert") is True
+
+    ok_assign = _call(f"admin_assign:{b_reassign.id}:2:today")
+    await bookings_handler.cb_admin_assign(ok_assign)
+    await db_session.refresh(b_reassign)
+    assert b_reassign.master_id == 2
+    assert b_reassign.status == "confirmed"
+
+    # Cancel prompt + confirm
+    cancel_prompt = _call(f"admin_cancel:{b_cancel.id}:today")
+    await bookings_handler.cb_admin_cancel_prompt(cancel_prompt)
+    cancel_prompt.message.edit_text.assert_awaited_once()
+
+    cancel_confirm = _call(f"admin_cancel:{b_cancel.id}:today:confirm")
+    await bookings_handler.cb_admin_cancel(cancel_confirm)
+    await db_session.refresh(b_cancel)
+    assert b_cancel.status == "cancelled_by_admin"
+
+    # Complete past confirmed visit + reject future visit
+    complete_future = _call(f"admin_complete:{b_reassign.id}:today")
+    await bookings_handler.cb_admin_complete(complete_future)
+    assert complete_future.answer.await_args.kwargs.get("show_alert") is True
+
+    complete_past = _call(f"admin_complete:{past_id}:today")
+    await bookings_handler.cb_admin_complete(complete_past)
+    await db_session.refresh(b_past)
+    assert b_past.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_admin_manual_booking_guards_and_empty_slots(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "admin_telegram_ids", [ADMIN_ID])
+    _patch_sessions(monkeypatch, db_session)
+    target_date = get_salon_now().date() + timedelta(days=4)
+
+    # Non-admin denied on command + callbacks
+    denied_msg = _msg(user_id=USER_ID, text="/manual_book")
+    await manual_handler.handle_manual_book_start(denied_msg, FakeState())
+    assert "ограничен" in denied_msg.answer.await_args.args[0].lower()
+
+    for bad_call, fn, has_state in (
+        (_call("admin_mb_m:1", user_id=USER_ID), manual_handler.cb_manual_book_master, False),
+        (_call("admin_mb_m:bad"), manual_handler.cb_manual_book_master, False),
+        (_call("admin_mb_s:1:2:0", user_id=USER_ID), manual_handler.cb_manual_book_service, False),
+        (_call("admin_mb_s:bad"), manual_handler.cb_manual_book_service, False),
+        (_call(f"admin_mb_d:1:2:{target_date.isoformat()}", user_id=USER_ID), manual_handler.cb_manual_book_date, False),
+        (_call("admin_mb_d:1:2:bad-date"), manual_handler.cb_manual_book_date, False),
+        (_call(f"admin_mb_t:1:2:{target_date.isoformat()}:1200", user_id=USER_ID), manual_handler.cb_manual_book_time, True),
+        (_call("admin_mb_t:1:2:bad-date:1200"), manual_handler.cb_manual_book_time, True),
+        (_call(f"admin_mb_t:1:99999:{target_date.isoformat()}:1200"), manual_handler.cb_manual_book_time, True),
+    ):
+        await (fn(bad_call, FakeState()) if has_state else fn(bad_call))
+        assert bad_call.answer.await_args.kwargs.get("show_alert") is True
+
+    # Empty slots branch shows retry keyboard
+    monkeypatch.setattr(manual_handler, "get_available_slots", AsyncMock(return_value=[]))
+    empty_call = _call(f"admin_mb_d:1:2:{target_date.isoformat()}")
+    await manual_handler.cb_manual_book_date(empty_call)
+    assert "нет свободных окон" in empty_call.message.edit_text.await_args.args[0].lower()

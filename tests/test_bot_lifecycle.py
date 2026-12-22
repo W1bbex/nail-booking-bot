@@ -228,3 +228,44 @@ async def test_bot_startup_helpers_and_session_restore_guards(
     assert res == (None, None, None)
     assert calls == 1
     assert any("close fail" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_main_handles_lock_conflict_early_server_exit_and_clean_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bot_module, "init_config", lambda: None)
+
+    # 1. Another instance holds the lock -> exit 0
+    monkeypatch.setattr(bot_module.lock, "acquire", lambda: False)
+    with pytest.raises(SystemExit) as lock_exit:
+        await bot_module.main()
+    assert lock_exit.value.code == 0
+
+    # 2. Server exits before DB ready -> release lock and exit 1
+    released = False
+
+    def _release() -> None:
+        nonlocal released
+        released = True
+
+    monkeypatch.setattr(bot_module.lock, "acquire", lambda: True)
+    monkeypatch.setattr(bot_module.lock, "release", _release)
+    monkeypatch.setattr(bot_module, "_start_uvicorn_server", lambda: (SimpleNamespace(should_exit=False), asyncio.create_task(asyncio.sleep(0))))
+    monkeypatch.setattr(bot_module, "wait_for_db_ready", AsyncMock(return_value=False))
+    with pytest.raises(SystemExit) as db_exit:
+        await bot_module.main()
+    assert db_exit.value.code == 1
+    assert released is True
+
+    # 3. Clean run stops cleanly on shutdown event
+    monkeypatch.setattr(bot_module, "wait_for_db_ready", AsyncMock(return_value=True))
+    monkeypatch.setattr(bot_module, "_register_shutdown_signals", lambda _loop, on_sig: on_sig())
+    monkeypatch.setattr(bot_module, "_start_bot_if_configured", AsyncMock(return_value=(None, None, None, False)))
+    monkeypatch.setattr(bot_module, "is_local_preview_enabled", lambda: True)
+    monkeypatch.setattr(bot_module, "booking_watchdog_loop", AsyncMock(return_value=None))
+    shutdown_mock = AsyncMock()
+    monkeypatch.setattr(bot_module, "_shutdown_services", shutdown_mock)
+    monkeypatch.setattr(bot_module, "_start_uvicorn_server", lambda: (SimpleNamespace(should_exit=False), asyncio.create_task(asyncio.sleep(0))))
+    await bot_module.main()
+    shutdown_mock.assert_awaited_once()

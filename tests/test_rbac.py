@@ -368,3 +368,72 @@ async def test_confirm_and_complete_booking_reject_non_admin_with_accurate_messa
         await confirm_booking(db_session, booking_id=1, admin_telegram_id=non_admin_id)
     with pytest.raises(DomainPermissionError, match=r"^Действие разрешено только администратору$"):
         await complete_booking(db_session, booking_id=1, admin_telegram_id=non_admin_id)
+
+
+@pytest.mark.asyncio
+async def test_security_init_data_edge_cases_and_role_sync(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.exceptions import AuthenticationError
+    from core.security import (
+        _extract_host_name,
+        is_proxied_external,
+        normalize_phone,
+        resolve_request_identity,
+        sync_user_admin_role,
+    )
+
+    assert _extract_host_name("   ") == ""
+    assert _extract_host_name("[::1") == "[::1"
+    assert is_proxied_external(client_host="203.0.113.10") is True
+    assert normalize_phone("   нет цифр  ") == "нет цифр"
+
+    token = "987654321:ValidLookingBotTokenSecret"
+    for bad_init, bad_tok, needle in (
+        ("", token, "Пустой initData"),
+        ("auth_date=1", "", "Отсутствует токен"),
+        ("auth_date=1", token, "Отсутствует параметр hash"),
+    ):
+        with pytest.raises(ValueError, match=needle):
+            validate_telegram_init_data(bad_init, bad_tok)
+
+    def _sign(pairs: dict[str, str]) -> str:
+        check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret_key = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
+        sig = hmac.new(secret_key, check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        return urlencode({**pairs, "hash": sig})
+
+    with pytest.raises(ValueError, match="auth_date"):
+        validate_telegram_init_data(_sign({"auth_date": "not-int"}), token)
+    with pytest.raises(ValueError, match="JSON"):
+        validate_telegram_init_data(_sign({"auth_date": str(int(time.time())), "user": "{bad"}), token)
+
+    # resolve_request_identity: dev default admin fallback + strict prod rejections
+    monkeypatch.setattr(settings, "dev_mode", True)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [7770001])
+    assert resolve_request_identity(client_host="127.0.0.1", x_dev_user_id=None)[0] == 7770001
+
+    monkeypatch.setattr(settings, "dev_mode", False)
+    monkeypatch.setattr(settings, "bot_token", token)
+    with pytest.raises(AuthenticationError, match="user|Некорректные"):
+        resolve_request_identity(x_telegram_init_data=_sign({"auth_date": str(int(time.time())), "user": "[]"}))
+    with pytest.raises(AuthenticationError, match="Telegram ID"):
+        resolve_request_identity(
+            x_telegram_init_data=_sign({"auth_date": str(int(time.time())), "user": json.dumps({"id": 0})})
+        )
+
+    # sync_user_admin_role: promotes admin and demotes revoked admin to client
+    user = User(telegram_id=888777666, full_name="Role Sync User", role="client", is_active=True)
+    db_session.add(user)
+    await db_session.commit()
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [888777666])
+    await sync_user_admin_role(db_session, user, 888777666)
+    await db_session.refresh(user)
+    assert user.role == "admin"
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [7770001])
+    await sync_user_admin_role(db_session, user, 888777666)
+    await db_session.refresh(user)
+    assert user.role == "client"
