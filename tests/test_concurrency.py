@@ -7,7 +7,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from core.booking_service import _is_active_slot_integrity_error, _mask_phone
+from core.booking_guards import is_active_slot_integrity_error, mask_phone
 from core.models import Booking
 from tests.booking_helpers import create_booking
 
@@ -113,7 +113,7 @@ async def test_unique_index_rejects_active_slot_and_allows_cancelled_slot(db_ses
     with pytest.raises(IntegrityError) as failure:
         await db_session.commit()
     assert failure.value.orig.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE
-    assert _is_active_slot_integrity_error(failure.value)
+    assert is_active_slot_integrity_error(failure.value)
     await db_session.rollback()
 
     # Once first booking is cancelled, the partial index allows re-booking the freed slot
@@ -138,7 +138,7 @@ async def test_unique_index_rejects_active_slot_and_allows_cancelled_slot(db_ses
     assert b3.id is not None
 
 def test_pii_phone_masking_in_logs():
-    masked = _mask_phone("+7 (999) 123-45-67")
+    masked = mask_phone("+7 (999) 123-45-67")
     assert "123" not in masked
     assert "45" not in masked
     assert masked == "+79***67"
@@ -431,7 +431,7 @@ async def test_create_booking_maps_client_overlap_trigger_to_conflict_error(
     async def bypass_overlap_check(*args, **kwargs):
         return existing_user
 
-    monkeypatch.setattr("core.booking_service._ensure_client_has_no_overlap", bypass_overlap_check)
+    monkeypatch.setattr("core.booking_service.ensure_client_has_no_overlap", bypass_overlap_check)
 
     with pytest.raises(BookingConflictError, match="уже есть активная запись"):
         await create_booking(

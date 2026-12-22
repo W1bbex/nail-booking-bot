@@ -239,7 +239,7 @@ async def test_timezone_change_failure_preserves_config_and_allows_idempotent_re
 
     import api.routes_admin_salon as routes_salon
     from core import config
-    from core.booking_service import _is_deadline_expired, rebase_active_deadlines_for_timezone
+    from core.booking_deadlines import is_deadline_expired, rebase_active_deadlines_for_timezone
     from core.config import settings
     from core.models import Master
     from tests.booking_helpers import create_booking
@@ -286,7 +286,7 @@ async def test_timezone_change_failure_preserves_config_and_allows_idempotent_re
     )
     assert res_fail.status_code == 500
     assert settings.salon["timezone"] == "Europe/Moscow"
-    assert _is_deadline_expired(b.assignment_deadline, b.deadline_tz) is False
+    assert is_deadline_expired(b.assignment_deadline, b.deadline_tz) is False
 
     # Retry the exact same PUT once DB recovers -> completes rebase cleanly
     monkeypatch.setattr(routes_salon, "rebase_active_deadlines_for_timezone", rebase_active_deadlines_for_timezone)
@@ -300,7 +300,7 @@ async def test_timezone_change_failure_preserves_config_and_allows_idempotent_re
     await db_session.refresh(b)
     assert b.deadline_tz == "Asia/Vladivostok"
     assert b.assignment_deadline == datetime(2026, 11, 20, 22, 30)
-    assert _is_deadline_expired(b.assignment_deadline, b.deadline_tz) is False
+    assert is_deadline_expired(b.assignment_deadline, b.deadline_tz) is False
 
 
 @pytest.mark.asyncio
@@ -338,7 +338,7 @@ async def test_midnight_overflow_reports_working_hours_not_dst(db_session, monke
 
 @pytest.mark.asyncio
 async def test_timezone_rebase_preserves_second_fall_back_occurrence(db_session, monkeypatch):
-    from core.booking_service import _is_deadline_expired, rebase_active_deadlines_for_timezone
+    from core.booking_deadlines import is_deadline_expired, rebase_active_deadlines_for_timezone
 
     monkeypatch.setattr(settings, "salon", {**settings.salon, "timezone": "Europe/Moscow"})
     monkeypatch.setattr(config, "datetime", FrozenDateTime)
@@ -355,8 +355,8 @@ async def test_timezone_rebase_preserves_second_fall_back_occurrence(db_session,
     await db_session.refresh(booking)
     monkeypatch.setattr(settings, "salon", {**settings.salon, "timezone": "Europe/Berlin"})
     for now in (datetime(2026, 10, 25, 2, 45), datetime(2026, 10, 25, 2, 29, fold=1)):
-        assert not _is_deadline_expired(booking.assignment_deadline, booking.deadline_tz, now)
-    assert _is_deadline_expired(
+        assert not is_deadline_expired(booking.assignment_deadline, booking.deadline_tz, now)
+    assert is_deadline_expired(
         booking.assignment_deadline, booking.deadline_tz, datetime(2026, 10, 25, 2, 30, fold=1),
     )
 
@@ -365,7 +365,7 @@ async def test_timezone_rebase_preserves_second_fall_back_occurrence(db_session,
 async def test_decline_reassign_window_last_ten_elapsed_minutes_in_second_fold(db_session, monkeypatch):
     from sqlalchemy import select
 
-    from core.booking_service import _is_deadline_expired
+    from core.booking_deadlines import is_deadline_expired
     from core.master_actions_service import decline_booking_by_master
     from core.models import Master
 
@@ -386,10 +386,10 @@ async def test_decline_reassign_window_last_ten_elapsed_minutes_in_second_fold(d
     assert result.ok
     await db_session.refresh(booking)
     assert booking.status == "awaiting_client_choice"
-    assert not _is_deadline_expired(
+    assert not is_deadline_expired(
         booking.client_reassign_deadline, booking.deadline_tz, datetime(2026, 10, 25, 2, 14, fold=1)
     )
-    assert _is_deadline_expired(
+    assert is_deadline_expired(
         booking.client_reassign_deadline, booking.deadline_tz, datetime(2026, 10, 25, 2, 15, fold=1)
     )
 

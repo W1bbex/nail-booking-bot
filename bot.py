@@ -141,7 +141,8 @@ def _wrap_bot_session(
     if not callable(orig_make_request) or getattr(session, "_nail_readiness_wrapped", False):
         return
 
-    async def _tracked_make_request(req_bot: Any, method: Any, timeout: int | None = None) -> Any:
+    # Mirror aiogram session.make_request signature, which accepts timeout explicitly.
+    async def _tracked_make_request(req_bot: Any, method: Any, timeout: int | None = None) -> Any:  # noqa: ASYNC109
         is_get_updates = getattr(method, "__api_method__", None) == "getUpdates"
         try:
             result = await orig_make_request(req_bot, method, timeout=timeout)

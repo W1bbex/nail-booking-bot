@@ -72,8 +72,6 @@ max-complexity = 12
 "setup_wizard.py" = ["T201"]
 "wizard_ui.py" = ["T201"]
 "tests/**/*.py" = ["T201", "C901", "ASYNC109", "ASYNC240", "UP017", "UP035"]
-# Ratchet: pre-existing legacy debt (shrink-only)
-"bot.py" = ["ASYNC109"]
 
 [tool.mypy]
 python_version = "3.11"

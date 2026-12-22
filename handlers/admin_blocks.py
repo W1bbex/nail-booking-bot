@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, time, timedelta
+from typing import TYPE_CHECKING
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -32,6 +33,9 @@ from ui.keyboards_admin import (
     admin_unblock_confirmation_keyboard,
     admin_unblock_list_keyboard,
 )
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = setup_logger("handlers.admin_blocks")
 admin_blocks_router = Router(name="admin_blocks")
@@ -282,9 +286,9 @@ async def handle_cmd_block(message: Message, state: FSMContext | None = None) ->
         await message.answer("Не удалось заблокировать интервал. Проверьте параметры и повторите попытку.")
 
 
-async def _build_unblock_list_view(session: object, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+async def _build_unblock_list_view(session: AsyncSession, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     today = get_salon_now().date()
-    active_blocks = await get_blocked_intervals(session, min_date=today)  # type: ignore[arg-type]
+    active_blocks = await get_blocked_intervals(session, min_date=today)
     if not active_blocks:
         return (
             "<b>БЛОКИРОВКИ РАСПИСАНИЯ</b>\n\n"

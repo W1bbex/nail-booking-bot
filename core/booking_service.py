@@ -12,7 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.booking_deadlines import (
     calculate_assignment_deadline,
     format_utc_iso,
-    is_deadline_expired,
     next_confirmed_at,
     rebase_active_deadlines_for_timezone,
 )
@@ -26,7 +25,6 @@ from core.booking_guards import (
     find_idempotent_replay,
     get_booking_with_relations,
     get_or_update_client_user,
-    is_active_slot_integrity_error,
     load_active_service,
     mask_phone,
     normalize_client_contact,
@@ -51,12 +49,6 @@ from core.slot_service import resolve_booking_interval_end
 from core.sqlite_errors import sqlite_error_name, translate_booking_integrity_error
 
 logger = setup_logger("booking_service")
-
-# Compatibility aliases for existing test monkeypatches and imports.
-_is_deadline_expired = is_deadline_expired
-_is_active_slot_integrity_error = is_active_slot_integrity_error
-_mask_phone = mask_phone
-_ensure_client_has_no_overlap = ensure_client_has_no_overlap
 
 __all__ = [
     "BookingMutationResult",
@@ -188,7 +180,7 @@ async def create_booking_from_request(
         validate_booking_time_window(
             booking_date, start_time, end_time, ignore_lead_time=options.ignore_lead_time, now_salon=now_salon
         )
-        user = await _ensure_client_has_no_overlap(
+        user = await ensure_client_has_no_overlap(
             session, client_telegram_id, booking_date, start_time, end_time
         )
         master, is_any_master = await resolve_booking_master(
