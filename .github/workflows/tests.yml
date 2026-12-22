@@ -50,7 +50,7 @@ jobs:
 
     - name: Run test suite
       run: |
-        pytest -q --cov=api --cov=core --cov=handlers --cov=notifiers --cov=ui --cov=bot --cov=console_mouse --cov=launcher --cov=owner_setup --cov=setup_wizard --cov=wizard_ui --cov-report=term-missing:skip-covered --cov-fail-under=79 --junitxml=junit.xml
+        pytest -q --cov=api --cov=core --cov=handlers --cov=notifiers --cov=ui --cov=bot --cov=console_mouse --cov=launcher --cov=owner_setup --cov=setup_wizard --cov=wizard_ui --cov-report=term-missing:skip-covered --cov-fail-under=85 --junitxml=junit.xml
 
     - name: Update test badge in Gist
       if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'

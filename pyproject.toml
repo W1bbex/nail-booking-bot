@@ -87,6 +87,7 @@ strict_equality = true
 
 [tool.coverage.run]
 branch = true
+concurrency = ["greenlet", "thread"]
 omit = ["*/__main__.py", "alembic/*"]
 
 [tool.coverage.report]

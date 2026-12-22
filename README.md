@@ -74,7 +74,7 @@
 ```powershell
 ruff check .
 mypy core api handlers notifiers ui bot.py console_mouse.py launcher.py owner_setup.py setup_wizard.py wizard_ui.py
-pytest --cov=api --cov=core --cov=handlers --cov=notifiers --cov=ui --cov=bot --cov=console_mouse --cov=launcher --cov=owner_setup --cov=setup_wizard --cov=wizard_ui --cov-fail-under=82
+pytest --cov=api --cov=core --cov=handlers --cov=notifiers --cov=ui --cov=bot --cov=console_mouse --cov=launcher --cov=owner_setup --cov=setup_wizard --cov=wizard_ui --cov-fail-under=85
 ```
 
 Тесты проверяют подбор слотов, исключение блокировок и обедов, ролевую модель (HMAC `initData` и запрет доступа к 21 админской операции для клиента и мастера), конкурентную защиту от двойной брони, транзакционный outbox и архитектурные границы.
