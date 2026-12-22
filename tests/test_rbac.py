@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlencode
 
 import pytest
+from fastapi import Request
 from httpx import AsyncClient
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -22,6 +23,10 @@ from core.security import (
     validate_telegram_init_data,
 )
 from tests.booking_helpers import create_booking
+
+
+def _make_request() -> Request:
+    return Request({"type": "http", "headers": []})
 
 
 def generate_valid_telegram_init_data(
@@ -144,7 +149,7 @@ async def test_master_role_not_overwritten_by_get_current_user(db_session: Async
     db_session.add(master_user)
     await db_session.commit()
 
-    user = await get_current_user(x_dev_user_id=str(master_tg_id), db=db_session)
+    user = await get_current_user(request=_make_request(), x_dev_user_id=str(master_tg_id), db=db_session)
     assert user.role == "master"
     assert user.telegram_id == master_tg_id
 
@@ -257,7 +262,7 @@ async def test_security_auto_register_handles_integrity_error():
 
     with patch("core.security.validate_telegram_init_data", return_value={"user": {"id": 999999, "first_name": "Concurrent"}}):
         with patch.object(settings, "bot_token", "real_bot_token"):
-            user = await get_current_user(x_telegram_init_data="fake_init_data", db=db)
+            user = await get_current_user(request=_make_request(), x_telegram_init_data="fake_init_data", db=db)
             assert user.id == 10
             assert user.telegram_id == 999999
             assert db.rollback.called
@@ -276,7 +281,7 @@ async def test_auto_register_preserves_unrelated_integrity_error(db_session, mon
     )
 
     with pytest.raises(IntegrityError, match="registration rejected"):
-        await get_current_user(x_telegram_init_data="test_init_data", db=db_session)
+        await get_current_user(request=_make_request(), x_telegram_init_data="test_init_data", db=db_session)
 
     assert not db_session.in_transaction()
 
@@ -301,6 +306,7 @@ async def test_proxy_ip_spoofing_prevented_against_dev_mode(db_session, monkeypa
 
     with pytest.raises(HTTPException) as exc_info:
         await get_current_user(
+            request=_make_request(),
             x_forwarded_for="127.0.0.1, 198.51.100.2",
             x_dev_user_id="5568814893",
             db=db_session,

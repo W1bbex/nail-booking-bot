@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, cast
+from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,17 +14,11 @@ from core.exceptions import AuthenticationError, AuthServiceUnavailableError
 from core.models import User
 from core.security import get_or_create_user, resolve_request_identity, sync_user_admin_role
 
-_NO_REQUEST: Request = cast(Request, None)
-_NO_DB: AsyncSession = cast(AsyncSession, None)
 
-
-def _extract_request_host_info(request: Request | None) -> tuple[str | None, str | None]:
-    if request is None:
-        return None, None
-    client = getattr(request, "client", None)
-    client_host = getattr(client, "host", None) if client is not None else None
-    headers = getattr(request, "headers", None)
-    host_header = headers.get("host") if headers is not None else None
+def _extract_request_host_info(request: Request) -> tuple[str | None, str | None]:
+    client = request.client
+    client_host = client.host if client is not None else None
+    host_header = request.headers.get("host")
     return (
         str(client_host) if client_host is not None else None,
         str(host_header) if host_header is not None else None,
@@ -32,12 +26,12 @@ def _extract_request_host_info(request: Request | None) -> tuple[str | None, str
 
 
 async def get_current_user(
-    request: Request = _NO_REQUEST,
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db)],
     x_telegram_init_data: Annotated[str | None, Header(alias="X-Telegram-Init-Data")] = None,
     x_dev_user_id: Annotated[str | None, Header(alias="X-Dev-User-Id")] = None,
     x_forwarded_for: Annotated[str | None, Header(alias="X-Forwarded-For")] = None,
     x_real_ip: Annotated[str | None, Header(alias="X-Real-IP")] = None,
-    db: Annotated[AsyncSession, Depends(get_db)] = _NO_DB,
 ) -> User:
     client_host, host_header = _extract_request_host_info(request)
     try:
