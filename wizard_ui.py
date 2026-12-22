@@ -28,13 +28,7 @@ def panel(title: str, lines: Sequence[object] = ()) -> None:
     print("  └" + "─" * width + "┘")
 
 
-def field(label: str, default: str = "") -> str:
-    prompt = f"  {label}" + (f" [{default}]" if default else "") + ": "
-    if sys.platform != "win32" or not sys.stdin.isatty() or not sys.stdout.isatty():
-        value = input(prompt).strip()
-        if value == "\x1b":
-            raise KeyboardInterrupt
-        return value or default
+def _read_win32_field(prompt: str, default: str) -> str:
     import msvcrt
 
     from setup_wizard import clipboard_text
@@ -61,6 +55,16 @@ def field(label: str, default: str = "") -> str:
         visible = "".join(chars)[-available:]
         print("\r" + prompt + visible + " " * max(0, length - len(visible)), end="", flush=True)
         length = len(visible)
+
+
+def field(label: str, default: str = "") -> str:
+    prompt = f"  {label}" + (f" [{default}]" if default else "") + ": "
+    if sys.platform != "win32" or not sys.stdin.isatty() or not sys.stdout.isatty():
+        value = input(prompt).strip()
+        if value == "\x1b":
+            raise KeyboardInterrupt
+        return value or default
+    return _read_win32_field(prompt, default)
 
 
 def _fallback_choose(

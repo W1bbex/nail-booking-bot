@@ -201,30 +201,16 @@ async def create_booking_from_request(
 
         now_utc = datetime.now(UTC)
         booking = build_booking_entity(
-            user=user,
-            master=master,
-            service=service,
-            booking_date=request.booking_date,
-            start_time=request.start_time,
-            end_time=end_time,
-            is_any_master=is_any_master,
-            auto_confirm=options.auto_confirm,
-            clean_name=clean_name,
-            clean_phone=clean_phone,
-            clean_comment=clean_comment,
-            now_salon=now_salon,
-            now_utc=now_utc,
+            user=user, master=master, service=service,
+            booking_date=request.booking_date, start_time=request.start_time, end_time=end_time,
+            is_any_master=is_any_master, auto_confirm=options.auto_confirm,
+            clean_name=clean_name, clean_phone=clean_phone, clean_comment=clean_comment,
+            now_salon=now_salon, now_utc=now_utc,
         )
         outbox_entry = await _persist_booking_and_outbox(
-            session,
-            booking,
-            request,
-            options,
-            master_id=master.id,
-            master_name=master.full_name,
-            end_time=end_time,
-            now_utc=now_utc,
-            existing_idem=existing_idem,
+            session, booking, request, options,
+            master_id=master.id, master_name=master.full_name, end_time=end_time,
+            now_utc=now_utc, existing_idem=existing_idem,
         )
         logger.info(
             f"Booking created #{booking.id}: user_id={user.id} (phone={mask_phone(clean_phone)}) -> "

@@ -144,6 +144,40 @@ def _validate_admin_reassign_window(booking: Booking, current: datetime) -> None
         raise ValueError("Нельзя переназначить визит после времени его окончания")
 
 
+async def _commit_admin_reassign(
+    session: AsyncSession,
+    booking: Booking,
+    master_id: int,
+    master_name: str,
+    confirmed_at: datetime,
+    *,
+    enqueue_outbox: bool,
+) -> NotificationOutbox | None:
+    outbox_entry: NotificationOutbox | None = None
+    try:
+        if enqueue_outbox:
+            outbox_entry = add_outbox_event(
+                session,
+                "booking_reassigned",
+                booking.id,
+                {"master_id": master_id, "confirmed_at": format_utc_iso(confirmed_at), "sync_cards": True},
+            )
+        await session.commit()
+        return outbox_entry
+    except IntegrityError as e:
+        await session.rollback()
+        conflict = translate_booking_integrity_error(
+            e,
+            slot_conflict_message=f"Мастер {master_name} уже занят в это время",
+        )
+        if conflict is not None:
+            raise conflict from e
+        logger.error(
+            f"Unexpected DB integrity error while reassigning booking #{booking.id} ({type(e).__name__})"
+        )
+        raise
+
+
 async def admin_reassign_booking(
     session: AsyncSession,
     booking_id: int,
@@ -193,34 +227,11 @@ async def admin_reassign_booking(
         booking.assignment_deadline = None
         booking.deadline_tz = None
 
-        outbox_entry: NotificationOutbox | None = None
-        try:
-            if enqueue_outbox:
-                outbox_entry = add_outbox_event(
-                    session,
-                    "booking_reassigned",
-                    booking.id,
-                    {
-                        "master_id": master.id,
-                        "confirmed_at": format_utc_iso(confirmed_at),
-                        "sync_cards": True,
-                    },
-                )
-            await session.commit()
-        except IntegrityError as e:
-            await session.rollback()
-            conflict = translate_booking_integrity_error(
-                e,
-                slot_conflict_message=f"Мастер {master_name} уже занят в это время",
-            )
-            if conflict is not None:
-                raise conflict from e
-            logger.error(
-                f"Unexpected DB integrity error while reassigning booking #{booking_id} ({type(e).__name__})"
-            )
-            raise
+        outbox_entry = await _commit_admin_reassign(
+            session, booking, master.id, master_name, confirmed_at, enqueue_outbox=enqueue_outbox
+        )
         logger.info(
-            f"Booking #{booking.id} manually reassigned to master {master.full_name} by admin {admin_telegram_id}"
+            f"Booking #{booking.id} manually reassigned to master {master_name} by admin {admin_telegram_id}"
         )
         return BookingMutationResult(
             booking=booking,
@@ -388,19 +399,10 @@ async def client_reassign_booking_from_request(
             session, booking.client_user, client_telegram_id, clean_name, clean_phone
         )
         _apply_client_reassign_fields(
-            booking,
-            user=user,
-            service=service,
-            master=master,
-            is_any_master=is_any_master,
-            booking_date=booking_date,
-            start_time=start_time,
-            end_time=end_time,
-            same_slot=same_slot,
-            declined_ids=declined_ids,
-            clean_name=clean_name,
-            clean_phone=clean_phone,
-            clean_comment=clean_comment,
+            booking, user=user, service=service, master=master, is_any_master=is_any_master,
+            booking_date=booking_date, start_time=start_time, end_time=end_time,
+            same_slot=same_slot, declined_ids=declined_ids,
+            clean_name=clean_name, clean_phone=clean_phone, clean_comment=clean_comment,
             now_salon=current,
         )
         outbox_entry = await _commit_client_reassign(

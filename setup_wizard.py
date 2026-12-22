@@ -386,28 +386,18 @@ def _merge_admin_ids(raw_existing_admins: object, admin: int) -> list[int]:
 
 
 def _persist_live_configuration(
-    env_path: Path,
-    config_path: Path,
-    *,
-    token: str,
-    admin: int,
-    url: str,
-    config: dict[str, Any],
-    initial_cfg_exists: bool,
-    initial_cfg_raw: str | None,
+    env_path: Path, config_path: Path, *, token: str, admin: int, url: str,
+    config: dict[str, Any], initial_cfg_exists: bool, initial_cfg_raw: str | None,
 ) -> bool:
     from wizard_ui import field, panel
 
     current_cfg_exists = config_path.is_file()
     current_cfg_raw = config_path.read_text(encoding="utf-8") if current_cfg_exists else None
     if current_cfg_exists != initial_cfg_exists or current_cfg_raw != initial_cfg_raw:
-        panel(
-            "Обнаружен конфликт изменений",
-            (
-                "Конфигурация изменилась во время работы мастера настройки.",
-                "Повторите настройку заново, чтобы не затереть чужие изменения.",
-            ),
-        )
+        panel("Обнаружен конфликт изменений", (
+            "Конфигурация изменилась во время работы мастера настройки.",
+            "Повторите настройку заново, чтобы не затереть чужие изменения.",
+        ))
         field("Enter — назад")
         return False
 
@@ -423,10 +413,7 @@ def _persist_live_configuration(
     try:
         _atomic_write_text(config_path, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
     except BaseException:
-        if had_env:
-            _atomic_write_text(env_path, prev_env)
-        else:
-            env_path.unlink(missing_ok=True)
+        _atomic_write_text(env_path, prev_env) if had_env else env_path.unlink(missing_ok=True)
         if initial_cfg_exists and initial_cfg_raw is not None:
             _atomic_write_text(config_path, initial_cfg_raw)
         elif not initial_cfg_exists:
@@ -435,8 +422,31 @@ def _persist_live_configuration(
     return True
 
 
+def _complete_live_setup(
+    env_path: Path, config_path: Path, *, token: str, bot: dict[str, Any], bot_label: str,
+    config: dict[str, Any], initial_cfg_exists: bool, initial_cfg_raw: str | None,
+) -> bool:
+    from wizard_ui import clear, panel
+
+    owner = _prompt_owner_admin_id(token, bot, bot_label)
+    if owner is None:
+        return False
+    admin, owner_label = owner
+    url = _prompt_public_app_url(bot_label, owner_label)
+    if url is None:
+        return False
+    if not _persist_live_configuration(
+        env_path, config_path, token=token, admin=admin, url=url,
+        config=config, initial_cfg_exists=initial_cfg_exists, initial_cfg_raw=initial_cfg_raw,
+    ):
+        return False
+    clear()
+    panel("ГОТОВО · настройки сохранены", (bot_label, f"Владелец: {owner_label}", f"Приложение: {url}/miniapp/"))
+    return True
+
+
 def _configure(root: Path, *, telegram_only: bool) -> bool:
-    from wizard_ui import choose, clear, field, panel
+    from wizard_ui import choose, field, panel
 
     env_path = root / ".env"
     config_path = _resolve_live_config_path(root, env_path)
@@ -464,30 +474,10 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
         field("Enter — назад")
         return False
     try:
-        owner = _prompt_owner_admin_id(token, bot, bot_label)
-        if owner is None:
-            return False
-        admin, owner_label = owner
-
-        url = _prompt_public_app_url(bot_label, owner_label)
-        if url is None:
-            return False
-
-        if not _persist_live_configuration(
-            env_path,
-            config_path,
-            token=token,
-            admin=admin,
-            url=url,
-            config=config,
-            initial_cfg_exists=initial_cfg_exists,
-            initial_cfg_raw=initial_cfg_raw,
-        ):
-            return False
-
-        clear()
-        panel("ГОТОВО · настройки сохранены", (bot_label, f"Владелец: {owner_label}", f"Приложение: {url}/miniapp/"))
-        return True
+        return _complete_live_setup(
+            env_path, config_path, token=token, bot=bot, bot_label=bot_label,
+            config=config, initial_cfg_exists=initial_cfg_exists, initial_cfg_raw=initial_cfg_raw,
+        )
     except SetupError as exc:
         panel("Не удалось продолжить", (str(exc),))
         field("Enter — назад")
