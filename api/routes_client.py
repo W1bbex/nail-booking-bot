@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 from aiogram import Bot
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -53,7 +53,7 @@ router = APIRouter(prefix="/api", tags=["client"])
 
 
 @router.get("/salon", response_model=SalonInfoResponse)
-async def get_salon_info() -> dict:
+async def get_salon_info() -> dict[str, object]:
     return {
         "salon": dict(settings.salon),
         "booking_rules": dict(settings.booking),
@@ -68,7 +68,7 @@ async def get_salon_info() -> dict:
 async def get_me(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> dict:
+) -> dict[str, object]:
     master = await get_master_by_telegram_id(db, current_user.telegram_id)
     return {
         "telegram_id": current_user.telegram_id,
@@ -82,7 +82,7 @@ async def get_me(
 
 
 @router.get("/services", response_model=list[ClientServiceItem])
-async def list_services(db: Annotated[AsyncSession, Depends(get_db)]) -> list[dict]:
+async def list_services(db: Annotated[AsyncSession, Depends(get_db)]) -> list[dict[str, object]]:
     services = await get_all_services(db, include_inactive=False, order_by_price=True)
     return [
         {
@@ -98,7 +98,7 @@ async def list_services(db: Annotated[AsyncSession, Depends(get_db)]) -> list[di
 
 
 @router.get("/masters", response_model=list[ClientMasterItem])
-async def list_masters(db: Annotated[AsyncSession, Depends(get_db)]) -> list[dict]:
+async def list_masters(db: Annotated[AsyncSession, Depends(get_db)]) -> list[dict[str, object]]:
     masters = await get_all_masters(db, include_inactive=False)
     return [
         {
@@ -122,7 +122,7 @@ async def list_available_slots(
     reassign_booking_id: Annotated[int | None, Query(gt=0)] = None,
     x_telegram_init_data: Annotated[str | None, Header(alias="X-Telegram-Init-Data")] = None,
     x_dev_user_id: Annotated[str | None, Header(alias="X-Dev-User-Id")] = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     try:
         target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
     except ValueError as e:
@@ -229,7 +229,7 @@ async def api_create_booking(
     db: Annotated[AsyncSession, Depends(get_db)],
     bot: Annotated[Bot | None, Depends(get_bot)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", max_length=128)] = None,
-) -> dict:
+) -> dict[str, object]:
     clean_idem_key = idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
     idem_hash = None
     if clean_idem_key:
@@ -297,7 +297,7 @@ async def api_reassign_booking(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
     bot: Annotated[Bot | None, Depends(get_bot)],
-) -> dict:
+) -> dict[str, object]:
     result = await client_reassign_booking_from_request(
         db,
         booking_id,
@@ -346,7 +346,7 @@ async def api_reassign_booking(
 async def list_my_bookings(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> list[dict]:
+) -> list[dict[str, object]]:
     bookings = await list_client_bookings(db, current_user.id)
     now_salon = get_salon_now()
     items = []
@@ -379,7 +379,7 @@ async def api_cancel_booking(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
     bot: Annotated[Bot | None, Depends(get_bot)],
-) -> dict:
+) -> dict[str, object]:
     actor_role = "admin" if settings.is_admin(current_user.telegram_id) else "client"
     result = await cancel_booking(
         session=db,

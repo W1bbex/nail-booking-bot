@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from core.config import settings
 from core.models import build_booking_version_token
 from ui.icons import ICONS
+
+if TYPE_CHECKING:
+    from core.models import Booking
 
 
 def client_main_keyboard(is_admin: bool = False, webapp_url: str | None = None) -> InlineKeyboardMarkup:
@@ -64,7 +70,7 @@ def client_main_keyboard(is_admin: bool = False, webapp_url: str | None = None) 
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def client_my_bookings_keyboard(bookings: list) -> InlineKeyboardMarkup:
+def client_my_bookings_keyboard(bookings: Sequence[Booking]) -> InlineKeyboardMarkup:
     rows = []
     # Add cancel buttons for active upcoming appointments (capped for mobile ergonomics)
     active = [b for b in bookings if b.status in ("pending", "confirmed", "awaiting_client_choice")][:10]

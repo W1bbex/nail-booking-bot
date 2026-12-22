@@ -72,7 +72,7 @@ async def list_admin_bookings(
     status_filter: Annotated[str | None, Query(alias="status")] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
-) -> list[dict]:
+) -> list[dict[str, object]]:
     bookings = await list_bookings(db, status_filter=status_filter, limit=limit, offset=offset)
     return [
         {
@@ -101,7 +101,7 @@ async def api_admin_confirm(
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
     bot: Annotated[Bot | None, Depends(get_bot)],
-) -> dict:
+) -> dict[str, object]:
     result = await confirm_booking(db, booking_id, admin_user.telegram_id, sync_cards=True)
 
     booking = result.booking
@@ -128,7 +128,7 @@ async def api_admin_cancel(
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
     bot: Annotated[Bot | None, Depends(get_bot)],
-) -> dict:
+) -> dict[str, object]:
     result = await cancel_booking(
         db,
         booking_id,
@@ -169,7 +169,7 @@ async def api_admin_complete(
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
     bot: Annotated[Bot | None, Depends(get_bot)],
-) -> dict:
+) -> dict[str, object]:
     result = await complete_booking(db, booking_id, admin_user.telegram_id)
 
     booking = result.booking
@@ -196,7 +196,7 @@ async def api_admin_manual_booking(
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
     bot: Annotated[Bot | None, Depends(get_bot)],
-) -> dict:
+) -> dict[str, object]:
     clean_phone = payload.client_phone
     norm_phone = normalize_phone(clean_phone)
     clean_name = payload.client_name

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
@@ -10,6 +11,9 @@ from core.schedule_service import build_block_fingerprint
 from ui.formatters import format_money
 from ui.icons import ICONS
 from ui.keyboards_common import build_pagination_row
+
+if TYPE_CHECKING:
+    from core.models import BlockedInterval, Master, Service
 
 
 def admin_cancel_confirmation_keyboard(booking_id: int, back_target: str = "today") -> InlineKeyboardMarkup:
@@ -222,7 +226,9 @@ def admin_booking_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def admin_reassign_keyboard(booking_id: int, masters: list, back_target: str = "today") -> InlineKeyboardMarkup:
+def admin_reassign_keyboard(
+    booking_id: int, masters: Sequence[Master], back_target: str = "today"
+) -> InlineKeyboardMarkup:
     rows = []
     for m in masters:
         rows.append([
@@ -275,7 +281,7 @@ def admin_notification_keyboard(booking_id: int, client_telegram_id: int | None 
 
 
 def admin_unblock_list_keyboard(
-    blocks: list, page: int = 0, page_size: int = 20
+    blocks: Sequence[BlockedInterval], page: int = 0, page_size: int = 20
 ) -> InlineKeyboardMarkup:
     total_pages = max(1, (len(blocks) + page_size - 1) // page_size)
     cur_page = max(0, min(page, total_pages - 1))
@@ -307,7 +313,7 @@ def admin_unblock_list_keyboard(
 
 
 def admin_services_keyboard(
-    services: list, page: int = 0, page_size: int = 20
+    services: Sequence[Service], page: int = 0, page_size: int = 20
 ) -> InlineKeyboardMarkup:
     total_pages = max(1, (len(services) + page_size - 1) // page_size)
     cur_page = max(0, min(page, total_pages - 1))

@@ -50,7 +50,7 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 async def list_admin_services(
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> list[dict]:
+) -> list[dict[str, object]]:
     services = await get_all_services(db, include_inactive=True)
     return [
         {
@@ -72,7 +72,7 @@ async def api_admin_toggle_service(
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
     payload: Annotated[ToggleActiveRequest | None, Body()] = None,
-) -> dict:
+) -> dict[str, object]:
     service = await toggle_service_active(
         db,
         service_id,
@@ -92,7 +92,7 @@ async def api_admin_create_service(
     payload: ServiceCreateRequest,
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> dict:
+) -> dict[str, object]:
     service = await create_service(
         session=db,
         category=payload.category,
@@ -121,7 +121,7 @@ async def api_admin_update_service(
     payload: ServiceUpdateRequest,
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> dict:
+) -> dict[str, object]:
     service = await update_service(
         session=db,
         service_id=service_id,
@@ -151,7 +151,7 @@ async def api_admin_delete_service(
     service_id: int,
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> dict:
+) -> dict[str, object]:
     service = await delete_service(db, service_id, admin_user.telegram_id)
     return {
         "success": True,
@@ -167,7 +167,7 @@ async def api_admin_update_service_price(
     payload: UpdatePriceRequest,
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> dict:
+) -> dict[str, object]:
     service = await update_service_price(db, service_id, payload.price, admin_user.telegram_id)
     return {
         "success": True,
@@ -181,7 +181,7 @@ async def api_admin_update_service_price(
 async def list_admin_masters(
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> list[dict]:
+) -> list[dict[str, object]]:
     masters = await get_all_masters(db, include_inactive=True)
     return [
         {
@@ -202,7 +202,7 @@ async def api_admin_create_master(
     payload: MasterCreateRequest,
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> dict:
+) -> dict[str, object]:
     master = await create_master(
         session=db,
         full_name=payload.full_name,
@@ -231,7 +231,7 @@ async def api_admin_update_master(
     payload: MasterUpdateRequest,
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> dict:
+) -> dict[str, object]:
     master = await update_master(
         session=db,
         master_id=master_id,
@@ -262,7 +262,7 @@ async def api_admin_create_master_invite(
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
     bot: Annotated[Bot | None, Depends(get_bot)],
-) -> dict:
+) -> dict[str, object]:
     bot_username: str | None = None
     if bot is not None:
         try:
@@ -292,7 +292,7 @@ async def api_admin_toggle_master(
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
     payload: Annotated[ToggleActiveRequest | None, Body()] = None,
-) -> dict:
+) -> dict[str, object]:
     master = await toggle_master_active(
         db,
         master_id,
@@ -312,7 +312,7 @@ async def api_admin_delete_master(
     master_id: int,
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> dict:
+) -> dict[str, object]:
     master = await delete_master(db, master_id, admin_user.telegram_id)
     return {
         "success": True,

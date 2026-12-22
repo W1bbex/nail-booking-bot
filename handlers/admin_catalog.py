@@ -11,7 +11,6 @@ from handlers.admin_blocks import (
     cb_block_choose_date,
     cb_block_choose_master,
     cb_block_prompt,
-    check_admin,
     handle_cmd_block,
     handle_unblock_id_cmd,
     handle_unblock_list,
@@ -25,6 +24,7 @@ from handlers.admin_services import (
     handle_input_service_price,
     handle_services_admin,
 )
+from handlers.telegram_utils import check_admin
 
 __all__ = [
     "CatalogAdminStates",

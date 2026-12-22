@@ -34,7 +34,7 @@ async def get_admin_schedule(
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
     date_str: Annotated[str | None, Query(alias="date")] = None,
-) -> dict:
+) -> dict[str, object]:
     if date_str:
         try:
             target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
@@ -88,7 +88,7 @@ async def api_admin_unblock(
     db: Annotated[AsyncSession, Depends(get_db)],
     expected_date: Annotated[str | None, Query()] = None,
     expected_token: Annotated[str | None, Query()] = None,
-) -> dict:
+) -> dict[str, object]:
     parsed_expected_date = None
     if expected_date is not None and expected_date.strip():
         try:
@@ -114,7 +114,7 @@ async def api_admin_block(
     payload: BlockIntervalRequest,
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> dict:
+) -> dict[str, object]:
     try:
         b_date = parse_strict_date(payload.date)
         st = parse_strict_time(payload.start_time)

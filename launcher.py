@@ -118,7 +118,7 @@ def read_menu_events(
     )
 
 
-def _stop_process(process: subprocess.Popen) -> None:
+def _stop_process(process: subprocess.Popen[bytes]) -> None:
     if process.poll() is not None:
         return
     try:
@@ -174,7 +174,7 @@ def _load_server_config_section(config_path: Path) -> dict[str, Any]:
     return server
 
 
-def _wait_preview_health(process: subprocess.Popen, address: str) -> None:
+def _wait_preview_health(process: subprocess.Popen[bytes], address: str) -> None:
     for _ in range(60):
         if process.poll() is not None:
             print("\n  Процесс бота завершился до запуска. Проверьте сообщение об ошибке выше.")

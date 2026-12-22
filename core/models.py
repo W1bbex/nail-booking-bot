@@ -349,7 +349,7 @@ for _idx, _ddl_sql in enumerate(SQLITE_BOOKING_OVERLAP_TRIGGERS):
     event.listen(
         Booking.__table__,
         "after_create",
-        DDL(_ddl_sql).execute_if(dialect="sqlite"),
+        DDL(_ddl_sql).execute_if(dialect="sqlite"),  # type: ignore[no-untyped-call]
     )
 
 
@@ -420,7 +420,7 @@ for _ddl_sql in SQLITE_CROSS_TABLE_OVERLAP_TRIGGERS:
     event.listen(
         Base.metadata,
         "after_create",
-        DDL(_ddl_sql).execute_if(dialect="sqlite"),
+        DDL(_ddl_sql).execute_if(dialect="sqlite"),  # type: ignore[no-untyped-call]
     )
 
 

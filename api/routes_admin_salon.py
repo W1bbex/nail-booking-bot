@@ -28,7 +28,7 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 @router.get("/salon", response_model=AdminSalonGetResponse)
 async def api_admin_get_salon(
     admin_user: Annotated[User, Depends(require_admin)],
-) -> dict:
+) -> dict[str, object]:
     salon_copy = dict(settings.salon)
     rules_copy = dict(settings.booking)
     return {
@@ -43,7 +43,7 @@ async def api_admin_update_salon(
     payload: SalonSettingsUpdateRequest,
     admin_user: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> dict:
+) -> dict[str, object]:
     update_data = {k: v for k, v in payload.model_dump().items() if v is not None}
     meaningful_keys = {k for k in update_data if k != "expected_version"}
     if not meaningful_keys:

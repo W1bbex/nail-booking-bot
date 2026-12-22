@@ -5,7 +5,8 @@ import sys
 import time
 from pathlib import Path
 
-from core.logger import BASE_DIR, setup_logger
+from core.config import BASE_DIR
+from core.logger import setup_logger
 
 LOCK_FILE = BASE_DIR / "bot.lock"
 logger = setup_logger("core.lock")

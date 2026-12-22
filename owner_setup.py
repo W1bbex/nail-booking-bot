@@ -9,13 +9,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
+from typing import Any
 
 
 class SetupError(Exception):
     pass
 
 
-def api_call(token: str, method: str, params: dict | None = None) -> dict:
+def api_call(token: str, method: str, params: dict[str, Any] | None = None) -> Any:
     url = f"https://api.telegram.org/bot{token}/{method}"
     body = urllib.parse.urlencode(params or {}).encode("utf-8")
     try:
@@ -34,7 +35,7 @@ def api_call(token: str, method: str, params: dict | None = None) -> dict:
     return result.get("result")
 
 
-def mini_app_status(token: str, bot: dict) -> tuple[str, str]:
+def mini_app_status(token: str, bot: dict[str, Any]) -> tuple[str, str]:
     """Report only the configuration states exposed by the Bot API."""
     main = bot.get("has_main_web_app")
     if main is True:
@@ -80,7 +81,7 @@ def _extract_start_candidate(
     *,
     started: int,
     seen_update_ids: set[int],
-) -> tuple[dict, dict, dict] | None:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
     if not isinstance(update, dict):
         return None
     update_id = update.get("update_id")
@@ -106,9 +107,9 @@ def _extract_start_candidate(
 
 def _confirm_owner_candidate(
     token: str,
-    message: dict,
-    chat: dict,
-    user: dict,
+    message: dict[str, Any],
+    chat: dict[str, Any],
+    user: dict[str, Any],
     *,
     expected_username: str | None,
 ) -> int | None:
@@ -144,7 +145,7 @@ def identify_owner(token: str, username: str, *, timeout: float = 180, expected_
     from wizard_ui import clear, panel
 
     webhook = api_call(token, "getWebhookInfo")
-    if webhook.get("url"):
+    if isinstance(webhook, dict) and webhook.get("url"):
         raise SetupError("У бота включён webhook. Для настройки нужен свободный тестовый бот; webhook не изменён.")
 
     clear()
