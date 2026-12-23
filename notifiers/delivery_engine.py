@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -34,6 +35,8 @@ from notifiers.telegram_transport import (
 )
 
 logger = setup_logger("booking_notifier")
+# Keep total delivery attempt strictly shorter than OUTBOX_LEASE_SECONDS (90s)
+OUTBOX_DELIVERY_TIMEOUT_SECONDS = 60.0
 
 
 def parse_declined_ids(booking: Booking, exclude_ids: list[int] | None = None) -> list[int]:
@@ -286,13 +289,14 @@ async def run_outbox_notification(
     if prepared is None:
         return
     effective_booking, effective_lease, effective_skip, handled_keys = prepared
+    effective_booking_id = int(effective_booking.id)
 
     async def _stale_guard() -> bool:
         if outbox_id is None:
             return False
         return (
             await _load_active_outbox_state(
-                session, booking.id, outbox_id, effective_lease, effective_skip, handled_keys
+                session, effective_booking_id, outbox_id, effective_lease, effective_skip, handled_keys
             )
         ) is None
 
@@ -305,7 +309,13 @@ async def run_outbox_notification(
         stale_guard=_stale_guard if outbox_id is not None else None,
     )
     try:
-        await deliver(ctx)
+        await asyncio.wait_for(deliver(ctx), timeout=OUTBOX_DELIVERY_TIMEOUT_SECONDS)
+    except TimeoutError:
+        ctx.errors.append(f"timeout:delivery exceeded {OUTBOX_DELIVERY_TIMEOUT_SECONDS}s")
+        logger.log(
+            error_level,
+            f"{error_label}: delivery timed out after {OUTBOX_DELIVERY_TIMEOUT_SECONDS}s",
+        )
     except Exception as err:
         ctx.errors.append(f"unexpected:{err}")
         logger.log(error_level, f"{error_label}: {err}", exc_info=(error_level >= logging.ERROR))
@@ -313,5 +323,5 @@ async def run_outbox_notification(
     if ctx.aborted_stale:
         return
     await _sync_delivery_result(
-        session, effective_booking.id, event_type, outbox_id, effective_lease, ctx
+        session, effective_booking_id, event_type, outbox_id, effective_lease, ctx
     )

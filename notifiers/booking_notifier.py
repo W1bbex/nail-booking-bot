@@ -28,14 +28,8 @@ from notifiers.lifecycle_notifiers import (
 )
 from ui.dashboards import notification_booking_confirmed
 
-# Backward-compatible internal aliases preserved for existing test imports/monkeypatches.
-_DeliveryContext = DeliveryContext
-_run_outbox_notification = run_outbox_notification
-
 __all__ = [
     "DeliveryContext",
-    "_DeliveryContext",
-    "_run_outbox_notification",
     "dispatch_expired_booking_notifications",
     "init_delivery_tracking",
     "notification_booking_confirmed",

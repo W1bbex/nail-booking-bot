@@ -594,3 +594,53 @@ async def test_deleted_master_card_prunes_stale_record_and_resends_confirmation(
     )
     assert len(tracked_301) == 1
     assert tracked_301[0].message_id == 955 and tracked_301[0].kind == "master_card"
+
+
+def test_staleness_rejects_cleared_deadline_declined_ids_and_rescheduled_booking_created():
+    from datetime import date, datetime, time
+
+    from notifiers.outbox_staleness import BookingStalenessSnapshot, is_booking_event_stale
+
+    declined_payload = {
+        "flow_status": "declined_specific",
+        "booking_date": "2026-12-30",
+        "start_time": "12:00",
+        "declined_master_ids": "1",
+        "client_reassign_deadline": "2026-12-29T10:10:00.000000",
+    }
+    # Cleared deadline must be treated as stale
+    assert is_booking_event_stale(
+        "booking_declined",
+        declined_payload,
+        BookingStalenessSnapshot(
+            status="awaiting_client_choice",
+            booking_date=date(2026, 12, 30),
+            start_time=time(12, 0),
+            declined_master_ids="1",
+            client_reassign_deadline=None,
+        ),
+    ) is True
+    # Cleared declined_master_ids must be treated as stale
+    assert is_booking_event_stale(
+        "booking_declined",
+        declined_payload,
+        BookingStalenessSnapshot(
+            status="awaiting_client_choice",
+            booking_date=date(2026, 12, 30),
+            start_time=time(12, 0),
+            declined_master_ids=None,
+            client_reassign_deadline=datetime(2026, 12, 29, 10, 10),
+        ),
+    ) is True
+    # Rescheduled booking_created must be treated as stale when master/slot changed
+    assert is_booking_event_stale(
+        "booking_created",
+        {"booking_date": "2026-12-30", "start_time": "12:00", "master_id": 1},
+        BookingStalenessSnapshot(
+            status="pending",
+            booking_date=date(2026, 12, 30),
+            start_time=time(14, 0),
+            master_id=2,
+        ),
+    ) is True
+

@@ -445,3 +445,74 @@ async def test_sync_booking_messages_does_not_hold_sqlite_write_lock_during_edit
     finally:
         await asyncio.sleep(0)
         await eng.dispose()
+
+
+@pytest.mark.asyncio
+async def test_notify_admins_commits_booking_messages_before_subsequent_io(tmp_path, monkeypatch):
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from core.config import settings
+    from core.db_transactions import configure_sqlite_engine
+    from core.models import Base, Service, User
+    from notifiers.telegram_transport import notify_admins
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [9001])
+    db_file = tmp_path / "notify_commit.db"
+    eng = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    configure_sqlite_engine(eng.sync_engine, enable_wal=True, busy_timeout_ms=50, enable_immediate=True)
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sm = async_sessionmaker(eng, class_=AsyncSession, expire_on_commit=False)
+
+    try:
+        async with sm() as s_seed:
+            u = User(telegram_id=999111222, full_name="Alice", phone="+79990001122")
+            m = Master(full_name="Master One", is_active=True, telegram_id=301)
+            srv = Service(name="Gel", duration_minutes=60, price=1500, is_active=True)
+            s_seed.add_all([u, m, srv])
+            await s_seed.flush()
+            b = Booking(
+                client_user_id=u.id,
+                master_id=m.id,
+                service_id=srv.id,
+                booking_date=get_salon_now().date() + timedelta(days=5),
+                start_time=time(14, 0),
+                end_time=time(15, 0),
+                status="pending",
+                client_name="Alice",
+                client_phone="+79990001122",
+            )
+            s_seed.add(b)
+            await s_seed.commit()
+            b_id = int(b.id)
+
+        bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=555)))
+        async with sm() as s_notify:
+            errs = await notify_admins(
+                bot,
+                "Новая запись",
+                session=s_notify,
+                booking_id=b_id,
+                record_kind="admin_card",
+            )
+            assert errs == []
+            # Immediately after notify_admins returns, no write lock may remain open
+            async with sm() as s_other:
+                other_b = await s_other.get(Booking, b_id)
+                assert other_b is not None
+                other_b.comment = "Concurrent writer succeeded"
+                await s_other.commit()
+            # Rolling back s_notify must NOT discard the already-sent BookingMessage row
+            await s_notify.rollback()
+
+        async with sm() as s_check:
+            saved = list(
+                (await s_check.execute(select(BookingMessage).where(BookingMessage.booking_id == b_id))).scalars()
+            )
+            assert [r.message_id for r in saved] == [555]
+    finally:
+        await asyncio.sleep(0)
+        await eng.dispose()
+

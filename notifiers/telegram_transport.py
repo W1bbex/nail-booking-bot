@@ -114,10 +114,16 @@ async def record_booking_message(
             session.add(entry)
             await session.flush()
         if commit:
-            await session.commit()
+            # Avoid expiring caller-held Booking/relationship state on expire_on_commit=True sessions
+            prev_expire = session.sync_session.expire_on_commit
+            session.sync_session.expire_on_commit = False
+            try:
+                await session.commit()
+            finally:
+                session.sync_session.expire_on_commit = prev_expire
         return entry
     except SQLAlchemyError as db_err:
-        if commit and session.in_transaction():
+        if commit and session.in_transaction() and not session.sync_session.is_active:
             await session.rollback()
         logger.warning(
             f"Failed to persist booking message {message_id} in chat {chat_id} for booking #{booking_id}: {db_err}"
@@ -229,7 +235,7 @@ async def notify_admins(
     finally:
         if session is not None and booking_id is not None and pending_records:
             for chat_id, msg_id, rec_kind in pending_records:
-                await record_booking_message(session, booking_id, chat_id, msg_id, rec_kind)
+                await record_booking_message(session, booking_id, chat_id, msg_id, rec_kind, commit=True)
     return errors
 
 
@@ -350,7 +356,7 @@ async def broadcast_to_free_masters(
                 )
     finally:
         for chat_id, msg_id in pending_records:
-            await record_booking_message(session, booking.id, chat_id, msg_id, "master_claim")
+            await record_booking_message(session, booking.id, chat_id, msg_id, "master_claim", commit=True)
     return errors
 
 
@@ -401,6 +407,7 @@ async def notify_assigned_master(
                 booking.master.telegram_id,
                 msg_id,
                 "master_card",
+                commit=True,
             )
         return []
     except Exception as err:

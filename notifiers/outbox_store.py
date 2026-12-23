@@ -266,6 +266,16 @@ def _build_sync_update_values(
     update_values["last_error"] = "; ".join(all_errors)[:500]
 
     if not errors and permanent_errors:
+        handled_list = payload.get("handled_keys")
+        has_successful_delivery = (
+            isinstance(handled_list, list) and len(set(handled_list)) > len(stored_perm)
+        )
+        if has_successful_delivery:
+            update_values["status"] = "sent"
+            update_values["sent_at"] = now
+            update_values["next_attempt_at"] = None
+            update_values["last_error"] = f"Partial permanent errors: {'; '.join(stored_perm)}"[:500]
+            return update_values
         update_values["status"] = "failed"
         update_values["next_attempt_at"] = None
         return update_values
@@ -328,6 +338,8 @@ async def sync_outbox_delivery_outcome(
                 NotificationOutbox.next_attempt_at == exp_lease,
             ]
         )
+    else:
+        where_clauses.append(NotificationOutbox.status == "pending")
     stmt = (
         update(NotificationOutbox)
         .where(*where_clauses)

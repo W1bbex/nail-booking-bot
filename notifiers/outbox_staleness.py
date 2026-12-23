@@ -120,9 +120,11 @@ def _declined_flow_status_mismatch(flow_status: str, booking_status: str) -> boo
 
 def _deadline_matches(expected_raw: Any, actual_dt: datetime | None) -> bool:
     expected_dl = _normalize_utc_iso(expected_raw)
-    if expected_dl is not None and actual_dt is not None:
-        return expected_dl == _normalize_utc_iso(actual_dt)
-    return True
+    if expected_dl is None:
+        return True
+    if actual_dt is None:
+        return False
+    return expected_dl == _normalize_utc_iso(actual_dt)
 
 
 def _is_declined_event_stale(
@@ -151,11 +153,7 @@ def _is_declined_event_stale(
 
     if flow_status == "declined_specific":
         expected_declined = payload.get("declined_master_ids")
-        if (
-            isinstance(expected_declined, str)
-            and snapshot.declined_master_ids is not None
-            and expected_declined != (snapshot.declined_master_ids or "")
-        ):
+        if isinstance(expected_declined, str) and expected_declined != (snapshot.declined_master_ids or ""):
             return True
         if not _deadline_matches(payload.get("client_reassign_deadline"), snapshot.client_reassign_deadline):
             return True
@@ -184,6 +182,34 @@ def _is_confirmed_assignment_stale(
     return False
 
 
+def _is_booking_created_stale(
+    payload: dict[str, Any],
+    snapshot: BookingStalenessSnapshot,
+) -> bool:
+    expected_date = payload.get("booking_date")
+    if (
+        isinstance(expected_date, str)
+        and snapshot.booking_date is not None
+        and expected_date != snapshot.booking_date.isoformat()
+    ):
+        return True
+    expected_start_time = payload.get("start_time")
+    if (
+        isinstance(expected_start_time, str)
+        and snapshot.start_time is not None
+        and expected_start_time != snapshot.start_time.strftime("%H:%M")
+    ):
+        return True
+    expected_master_id = payload.get("master_id")
+    if (
+        type(expected_master_id) is int
+        and snapshot.master_id is not None
+        and expected_master_id != snapshot.master_id
+    ):
+        return True
+    return False
+
+
 def is_booking_event_stale(
     event_type: str,
     payload: dict[str, Any],
@@ -199,6 +225,8 @@ def is_booking_event_stale(
     if snapshot.status not in allowed:
         return True
 
+    if event_type == "booking_created":
+        return _is_booking_created_stale(payload, snapshot)
     if event_type in _CONFIRMED_ASSIGNMENT_EVENTS:
         return _is_confirmed_assignment_stale(payload, snapshot)
     return False

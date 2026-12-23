@@ -588,3 +588,81 @@ def test_telegram_errors_classification_and_button_stripping():
     assert stripped is not None
     assert [[btn.text for btn in row] for row in stripped.inline_keyboard] == [["Подтвердить"]]
     assert strip_tg_user_buttons(stripped) is None
+
+
+@pytest.mark.asyncio
+async def test_sync_outbox_without_outbox_id_requires_pending_status(db_session):
+    from notifiers.outbox_store import OutboxDeliveryOutcome, sync_outbox_delivery_outcome
+
+    target_date = get_salon_now().date() + timedelta(days=5)
+    created = await create_booking(
+        db_session, 999000771, "CAS Test", "+79990007771", 1, 1, target_date, time(11, 0), outbox_event_type=None
+    )
+    entry = await enqueue_notification(db_session, "booking_created", created.booking.id, {})
+    entry_id = entry.id
+
+    orig_execute = db_session.execute
+    claimed = {"done": False}
+
+    async def _claim_between_select_and_update(stmt, *args, **kwargs):
+        sql = str(stmt)
+        if not claimed["done"] and sql.lstrip().upper().startswith("UPDATE NOTIFICATION_OUTBOX"):
+            claimed["done"] = True
+            from sqlalchemy import update
+
+            await orig_execute(
+                update(NotificationOutbox)
+                .where(NotificationOutbox.id == entry_id)
+                .values(status="processing", next_attempt_at=datetime.now(timezone.utc) + timedelta(seconds=60))
+            )
+            await db_session.commit()
+        return await orig_execute(stmt, *args, **kwargs)
+
+    from unittest.mock import patch
+
+    with patch.object(db_session, "execute", side_effect=_claim_between_select_and_update):
+        ok = await sync_outbox_delivery_outcome(
+            db_session,
+            created.booking.id,
+            "booking_created",
+            OutboxDeliveryOutcome(errors=[]),
+            outbox_id=None,
+        )
+    assert ok is False
+    refreshed = await db_session.get(NotificationOutbox, entry_id)
+    assert refreshed is not None and refreshed.status == "processing"
+
+
+@pytest.mark.asyncio
+async def test_run_outbox_notification_enforces_delivery_timeout_below_lease(db_session, monkeypatch):
+    import asyncio
+
+    from notifiers import delivery_engine
+
+    monkeypatch.setattr(delivery_engine, "OUTBOX_DELIVERY_TIMEOUT_SECONDS", 0.05)
+    target_date = get_salon_now().date() + timedelta(days=5)
+    created = await create_booking(
+        db_session, 999000772, "Timeout Test", "+79990007772", 1, 1, target_date, time(13, 0), outbox_event_type=None
+    )
+    entry = await enqueue_notification(db_session, "booking_created", created.booking.id, {})
+    entry_id = int(entry.id)
+
+    async def _slow_deliver(_ctx) -> None:
+        await asyncio.sleep(5)
+
+    await delivery_engine.run_outbox_notification(
+        db_session,
+        SimpleNamespace(),
+        created.booking,
+        "booking_created",
+        _slow_deliver,
+        outbox_id=entry_id,
+        skip_keys=None,
+        already_claimed=False,
+        error_label="timeout test",
+    )
+    refreshed = await db_session.get(NotificationOutbox, entry_id)
+    assert refreshed is not None
+    assert refreshed.status == "pending"
+    assert "timeout" in (refreshed.last_error or "").lower()
+

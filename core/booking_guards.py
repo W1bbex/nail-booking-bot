@@ -467,11 +467,15 @@ def enqueue_booking_creation_records(
     """Add outbox notification and idempotency record after flushing the new booking."""
     outbox_entry: NotificationOutbox | None = None
     if outbox_event_type:
-        outbox_payload: dict[str, Any] = {"client_telegram_id": client_telegram_id}
+        outbox_payload: dict[str, Any] = {
+            "client_telegram_id": client_telegram_id,
+            "booking_date": booking.booking_date.isoformat(),
+            "start_time": booking.start_time.strftime("%H:%M"),
+            "master_id": master_id,
+        }
         if actor_admin_id is not None:
             outbox_payload["actor_admin_id"] = actor_admin_id
         if auto_confirm:
-            outbox_payload["master_id"] = master_id
             outbox_payload["confirmed_at"] = format_utc_iso(now_utc)
         outbox_entry = add_outbox_event(session, outbox_event_type, booking.id, outbox_payload)
 

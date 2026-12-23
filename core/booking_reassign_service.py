@@ -304,10 +304,17 @@ def _enqueue_client_reassign_outbox(
     booking_id: int,
     client_telegram_id: int,
     declined_ids: list[int],
+    *,
+    booking_date: date,
+    start_time: time,
+    master_id: int,
 ) -> NotificationOutbox:
     """Enqueue outbox notification for a client-reassigned booking."""
     outbox_payload: dict[str, object] = {
         "client_telegram_id": client_telegram_id,
+        "booking_date": booking_date.isoformat(),
+        "start_time": start_time.strftime("%H:%M"),
+        "master_id": master_id,
         "sync_cards": True,
         "dedup_sent": True,
     }
@@ -321,8 +328,10 @@ async def _commit_client_reassign(
     booking_id: int,
     client_telegram_id: int,
     declined_ids: list[int],
+    booking_date: date,
     start_time: time,
     end_time: time,
+    master_id: int,
     *,
     enqueue_outbox: bool,
 ) -> NotificationOutbox | None:
@@ -330,7 +339,13 @@ async def _commit_client_reassign(
     try:
         if enqueue_outbox:
             outbox_entry = _enqueue_client_reassign_outbox(
-                session, booking_id, client_telegram_id, declined_ids
+                session,
+                booking_id,
+                client_telegram_id,
+                declined_ids,
+                booking_date=booking_date,
+                start_time=start_time,
+                master_id=master_id,
             )
         await session.commit()
         return outbox_entry
@@ -406,7 +421,15 @@ async def client_reassign_booking_from_request(
             now_salon=current,
         )
         outbox_entry = await _commit_client_reassign(
-            session, booking.id, client_telegram_id, declined_ids, start_time, end_time, enqueue_outbox=enqueue_outbox
+            session,
+            booking.id,
+            client_telegram_id,
+            declined_ids,
+            booking_date,
+            start_time,
+            end_time,
+            master.id,
+            enqueue_outbox=enqueue_outbox,
         )
         logger.info(
             f"Booking #{booking.id} updated by client {client_telegram_id}: "
