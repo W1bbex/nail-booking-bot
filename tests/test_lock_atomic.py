@@ -16,9 +16,11 @@ def test_lock_acquire_and_release(tmp_path: Path):
     lock2 = SingleInstanceLock(lock_path=lock_file)
     assert lock2.acquire() is False
 
-    # Release first lock
+    # Release first lock; shared lock file stays on disk and becomes immediately acquirable
     lock.release()
-    assert not lock_file.exists()
+    assert lock_file.exists()
+    assert lock2.acquire() is True
+    lock2.release()
 
 
 def test_lock_stale_pid_recovery(tmp_path: Path):
@@ -31,7 +33,7 @@ def test_lock_stale_pid_recovery(tmp_path: Path):
     assert lock.acquire() is True
     assert lock_file.read_text(encoding="utf-8").strip() == str(os.getpid())
     lock.release()
-    assert not lock_file.exists()
+    assert lock_file.exists()
 
 
 def test_lock_does_not_release_others(tmp_path: Path):
@@ -99,7 +101,7 @@ def test_lock_acquire_is_idempotent_and_unacquired_release_is_noop(tmp_path: Pat
     assert lock.acquire() is True
     assert lock.acquire() is True
     lock.release()
-    assert not lock_file.exists()
+    assert lock_file.exists()
 
 
 def test_lock_retries_transient_permission_error_and_handles_open_failure(tmp_path: Path, monkeypatch):
@@ -136,7 +138,7 @@ def test_lock_release_without_fd_checks_disk_pid_and_handles_missing_file(tmp_pa
     lock = SingleInstanceLock(lock_path=lock_file)
     lock._acquired = True
     lock.release()
-    assert not lock_file.exists()
+    assert lock_file.exists()
 
     lock._acquired = True
     lock.release()
@@ -155,3 +157,59 @@ def test_lock_acquire_cleans_up_fd_if_pid_write_fails(tmp_path: Path, monkeypatc
     monkeypatch.setattr(lock_mod, "_unlock_fd", lambda _fd: None)
     assert lock.acquire() is False
     assert lock._fd is None
+
+
+def test_lock_release_preserves_shared_lockfile_for_os_lock_safety(tmp_path: Path):
+    lock_file = tmp_path / "shared.lock"
+    lock1 = SingleInstanceLock(lock_path=lock_file)
+    assert lock1.acquire() is True
+    stat_before = lock_file.stat()
+    lock1.release()
+    assert lock_file.exists()
+    stat_after = lock_file.stat()
+    assert stat_after.st_ino == stat_before.st_ino
+
+    # Next owner immediately acquires the same OS-locked inode cleanly
+    lock2 = SingleInstanceLock(lock_path=lock_file)
+    assert lock2.acquire() is True
+    lock2.release()
+
+
+def test_lock_two_subprocesses_never_overlap(tmp_path: Path):
+    import subprocess
+    import sys
+
+    lock_file = tmp_path / "mp.lock"
+    active_dir = tmp_path / "active"
+    active_dir.mkdir()
+    worker_code = (
+        "import os, sys, time; from pathlib import Path; "
+        "from core.lock import SingleInstanceLock; "
+        "lock = SingleInstanceLock(Path(sys.argv[1])); "
+        "active = Path(sys.argv[2]); "
+        "pid = str(os.getpid()); "
+        "acquired_any = False\n"
+        "for _ in range(15):\n"
+        "    if lock.acquire():\n"
+        "        acquired_any = True\n"
+        "        marker = active / pid\n"
+        "        peers = [p.name for p in active.iterdir()]\n"
+        "        if peers:\n"
+        "            lock.release(); sys.exit(99)\n"
+        "        marker.write_text(pid, encoding='utf-8')\n"
+        "        time.sleep(0.03)\n"
+        "        marker.unlink(missing_ok=True)\n"
+        "        lock.release()\n"
+        "    time.sleep(0.01)\n"
+        "sys.exit(0 if acquired_any else 2)\n"
+    )
+    root = Path(__file__).resolve().parent.parent
+    procs = [
+        subprocess.Popen([sys.executable, "-c", worker_code, str(lock_file), str(active_dir)], cwd=str(root))
+        for _ in range(3)
+    ]
+    rcs = [p.wait(timeout=20) for p in procs]
+    assert 99 not in rcs, f"Concurrent lock overlap detected: {rcs}"
+    assert 0 in rcs, f"No subprocess acquired the lock: {rcs}"
+
+
