@@ -81,6 +81,8 @@ def validate_telegram_init_data(init_data: str, bot_token: str) -> dict[str, Any
     secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
     calculated_hash = hmac.new(secret_key, check_string.encode("utf-8"), hashlib.sha256).hexdigest()
 
+    if not isinstance(received_hash, str) or not received_hash.isascii():
+        raise ValueError("Подпись Telegram initData не прошла проверку подлинности")
     if not hmac.compare_digest(calculated_hash, received_hash):
         raise ValueError("Подпись Telegram initData не прошла проверку подлинности")
 
@@ -122,7 +124,8 @@ def resolve_request_identity(
     if settings.dev_mode and not is_external and (not init_data_str or init_data_str.startswith("dev")):
         if x_dev_user_id and x_dev_user_id.isascii() and x_dev_user_id.isdigit():
             telegram_id = int(x_dev_user_id)
-            return telegram_id, f"Тестовый пользователь #{telegram_id}"
+            if telegram_id > 0:
+                return telegram_id, f"Тестовый пользователь #{telegram_id}"
         telegram_id = settings.admin_telegram_ids[0] if settings.admin_telegram_ids else 999000111
         return telegram_id, "Тестовый администратор (Dev)"
 
@@ -142,9 +145,12 @@ def resolve_request_identity(
         first = tg_user.get("first_name") or ""
         last = tg_user.get("last_name") or ""
         full_name = f"{first} {last}".strip() or "Telegram пользователь"
-    except Exception as exc:
+    except ValueError as exc:
         logger.warning(f"Auth failed: {exc}")
         raise AuthenticationError(f"Ошибка проверки Telegram авторизации: {exc}") from exc
+    except Exception as exc:
+        logger.warning(f"Auth failed unexpectedly ({type(exc).__name__}): {exc}")
+        raise AuthenticationError("Ошибка проверки Telegram авторизации") from exc
 
     if not telegram_id:
         raise AuthenticationError("Не удалось определить Telegram ID")
@@ -202,7 +208,7 @@ async def sync_user_admin_role(db: AsyncSession, user: User, telegram_id: int) -
 def canonical_phone_digits(phone: str) -> str:
     """Extracts digits and normalizes Russian national 11-digit '8...' numbers to '7...'."""
     raw = (phone or "").strip()
-    digits = "".join(ch for ch in raw if ch.isdigit())
+    digits = "".join(ch for ch in raw if ch.isascii() and ch.isdigit())
     if not raw.startswith("+") and len(digits) == 11 and digits.startswith("8"):
         return "7" + digits[1:]
     return digits

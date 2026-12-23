@@ -443,3 +443,23 @@ async def test_security_init_data_edge_cases_and_role_sync(
     await sync_user_admin_role(db_session, user, 888777666)
     await db_session.refresh(user)
     assert user.role == "client"
+
+
+def test_validate_init_data_rejects_non_ascii_hash_without_type_error(monkeypatch):
+    from core.config import settings
+    from core.exceptions import AuthenticationError
+    from core.security import resolve_request_identity, validate_telegram_init_data
+
+    token = "987654321:ValidLookingBotTokenSecret"
+    non_ascii_init = f"auth_date={int(time.time())}&hash=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82"
+
+    with pytest.raises(ValueError, match="подлинности"):
+        validate_telegram_init_data(non_ascii_init, token)
+
+    monkeypatch.setattr(settings, "dev_mode", False)
+    monkeypatch.setattr(settings, "bot_token", token)
+    with pytest.raises(AuthenticationError) as exc_info:
+        resolve_request_identity(x_telegram_init_data=non_ascii_init)
+    assert "TypeError" not in str(exc_info.value)
+    assert "non-ASCII" not in str(exc_info.value)
+

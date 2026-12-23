@@ -122,6 +122,8 @@ async def list_available_slots(
     reassign_booking_id: Annotated[int | None, Query(gt=0)] = None,
     x_telegram_init_data: Annotated[str | None, Header(alias="X-Telegram-Init-Data")] = None,
     x_dev_user_id: Annotated[str | None, Header(alias="X-Dev-User-Id")] = None,
+    x_forwarded_for: Annotated[str | None, Header(alias="X-Forwarded-For")] = None,
+    x_real_ip: Annotated[str | None, Header(alias="X-Real-IP")] = None,
 ) -> list[dict[str, Any]]:
     try:
         target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
@@ -135,6 +137,8 @@ async def list_available_slots(
             request=request,
             x_telegram_init_data=x_telegram_init_data,
             x_dev_user_id=x_dev_user_id,
+            x_forwarded_for=x_forwarded_for,
+            x_real_ip=x_real_ip,
             db=db,
         )
         booking = await get_booking_with_relations(db, reassign_booking_id)

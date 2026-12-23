@@ -148,3 +148,39 @@ async def test_client_reassign_endpoint_status_mapping(
     )
     assert ok.status_code == 200
     assert ok.json()["master"]["id"] == second_master_id
+
+
+@pytest.mark.asyncio
+async def test_slots_reassign_rejects_proxied_external_headers_in_dev_mode(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "bot_token", "987654321:RealLookingBotTokenSecret")
+    target_date = (get_salon_now().date() + timedelta(days=5)).isoformat()
+    booking = (
+        await create_booking(
+            db_session,
+            999000302,
+            "Proxy Client",
+            "+79990008844",
+            1,
+            2,
+            get_salon_now().date() + timedelta(days=5),
+            time(12, 0),
+        )
+    ).booking
+    booking.status = "awaiting_client_choice"
+    booking.client_reassign_deadline = get_salon_now() + timedelta(minutes=30)
+    await db_session.commit()
+
+    for headers in (
+        {"X-Dev-User-Id": "999000302", "X-Forwarded-For": "203.0.113.10"},
+        {"X-Dev-User-Id": "999000302", "X-Real-IP": "203.0.113.10"},
+    ):
+        resp = await client.get(
+            f"/api/slots?master_id=1&service_id=2&date={target_date}&reassign_booking_id={booking.id}",
+            headers=headers,
+        )
+        assert resp.status_code == 401
+
