@@ -75,15 +75,37 @@ def upgrade() -> None:
         """
     )
     for master_id, tg_id in to_clear:
-        conn.execute(
-            sa.text(
-                """
-                INSERT OR REPLACE INTO _alembic_d7f1a4e82c19_cleared_master_tg (master_id, telegram_id)
-                VALUES (:master_id, :telegram_id)
-                """
-            ),
-            {"master_id": master_id, "telegram_id": tg_id},
-        )
+        if conn.dialect.name == "sqlite":
+            conn.execute(
+                sa.text(
+                    """
+                    INSERT OR REPLACE INTO _alembic_d7f1a4e82c19_cleared_master_tg (master_id, telegram_id)
+                    VALUES (:master_id, :telegram_id)
+                    """
+                ),
+                {"master_id": master_id, "telegram_id": tg_id},
+            )
+        else:
+            updated = conn.execute(
+                sa.text(
+                    """
+                    UPDATE _alembic_d7f1a4e82c19_cleared_master_tg
+                    SET telegram_id = :telegram_id
+                    WHERE master_id = :master_id
+                    """
+                ),
+                {"master_id": master_id, "telegram_id": tg_id},
+            )
+            if updated.rowcount == 0:
+                conn.execute(
+                    sa.text(
+                        """
+                        INSERT INTO _alembic_d7f1a4e82c19_cleared_master_tg (master_id, telegram_id)
+                        VALUES (:master_id, :telegram_id)
+                        """
+                    ),
+                    {"master_id": master_id, "telegram_id": tg_id},
+                )
         conn.execute(
             sa.text("UPDATE masters SET telegram_id = NULL WHERE id = :master_id"),
             {"master_id": master_id},
@@ -102,12 +124,8 @@ def downgrade() -> None:
     """Drop partial unique index and restore any cleared Master.telegram_id bindings."""
     op.execute("DROP INDEX IF EXISTS uq_masters_active_telegram_id")
     conn = op.get_bind()
-    table_exists = conn.execute(
-        sa.text(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_alembic_d7f1a4e82c19_cleared_master_tg'"
-        )
-    ).fetchone()
-    if table_exists is not None:
+    table_exists = sa.inspect(conn).has_table("_alembic_d7f1a4e82c19_cleared_master_tg")
+    if table_exists:
         saved_rows = conn.execute(
             sa.text("SELECT master_id, telegram_id FROM _alembic_d7f1a4e82c19_cleared_master_tg")
         ).fetchall()
