@@ -49,10 +49,20 @@ def _run_alembic_upgrade(database_url: str | None = None) -> None:
 
 
 async def init_db() -> None:
+    import core.config as core_config
     from core.backup import backup_sqlite_database
 
     if settings.db_path.is_file() and settings.db_path.stat().st_size > 0:
-        backup_file = await asyncio.to_thread(backup_sqlite_database, db_path=settings.db_path)
+        backup_dir = (
+            core_config.DATA_DIR / "preview_backups"
+            if core_config.is_local_preview_enabled()
+            else None
+        )
+        backup_file = await asyncio.to_thread(
+            backup_sqlite_database,
+            db_path=settings.db_path,
+            backup_dir=backup_dir,
+        )
         if backup_file is None:
             logger.warning("Pre-migration safety backup skipped or failed; proceeding with Alembic upgrade.")
 
@@ -78,7 +88,11 @@ async def init_db() -> None:
                     id=m_data.get("id"),
                     full_name=m_data["full_name"],
                     specialization=m_data.get("specialization", ""),
-                    experience_years=m_data.get("experience_years", 3),
+                    experience_years=(
+                        m_data["experience_years"]
+                        if m_data.get("experience_years") is not None
+                        else 3
+                    ),
                     is_active=m_data.get("is_active", True),
                     telegram_username=tg_username,
                     telegram_id=tg_id,

@@ -337,3 +337,72 @@ def test_corrupted_backup_fails_quick_check_and_lock_prefers_os_lock(tmp_path: P
         assert lock.acquire() is True
     finally:
         lock.release()
+
+
+def test_secret_redacting_filter_masks_bot_token_query_key_and_proxy_creds():
+    import logging
+
+    from core.logger import _SecretRedactingFilter
+
+    flt = _SecretRedactingFilter()
+    rec = logging.LogRecord(
+        name="test",
+        level=logging.ERROR,
+        pathname="x.py",
+        lineno=1,
+        msg="POST https://api.telegram.org/bot123456:AAsecretToken_xyz/getMe?api_key=MYKEY via http://user:pass@proxy:8080",
+        args=(),
+        exc_info=None,
+    )
+    assert flt.filter(rec) is True
+    rendered = rec.getMessage()
+    assert "AAsecretToken_xyz" not in rendered
+    assert "MYKEY" not in rendered
+    assert "user:pass" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_init_db_isolates_preview_backups_from_production_dir(tmp_path: Path, monkeypatch):
+    import core.config as core_config
+    import core.database as core_db
+
+    prod_backup_dir = tmp_path / "data" / "backups"
+    prod_backup_dir.mkdir(parents=True)
+    prod_snap = prod_backup_dir / "studio_20260101_000000_aaaaaa.db"
+    prod_snap.write_bytes(b"prod-backup")
+    preview_db = tmp_path / "data" / "preview.db"
+    preview_db.write_bytes(b"SQLite format 3\x00" + b"0" * 100)
+
+    captured: dict[str, object] = {}
+
+    def _fake_backup(*, db_path=None, backup_dir=None, max_backups=7):
+        captured["db_path"] = db_path
+        captured["backup_dir"] = backup_dir
+        return tmp_path / "fake.db"
+
+    import core.backup as core_backup
+
+    monkeypatch.setenv("NAIL_LOCAL_PREVIEW", "1")
+    monkeypatch.setattr(core_config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(core_config.settings, "db_path", preview_db)
+    monkeypatch.setattr(core_backup, "backup_sqlite_database", _fake_backup)
+    monkeypatch.setattr(core_db, "_run_alembic_upgrade", lambda _url: None)
+    monkeypatch.setattr(core_config.settings, "initial_masters", [])
+    monkeypatch.setattr(core_config.settings, "initial_services", [])
+
+    # Patch async_session_maker to skip seeding queries
+    from unittest.mock import AsyncMock, MagicMock
+
+    fake_res = MagicMock()
+    fake_res.scalar_one_or_none.return_value = object()
+    fake_session = AsyncMock()
+    fake_session.execute = AsyncMock(return_value=fake_res)
+    fake_cm = AsyncMock()
+    fake_cm.__aenter__.return_value = fake_session
+    fake_cm.__aexit__.return_value = False
+    monkeypatch.setattr(core_db, "async_session_maker", lambda: fake_cm)
+
+    await core_db.init_db()
+    assert captured.get("backup_dir") is None or Path(str(captured["backup_dir"])) != prod_backup_dir
+    assert captured.get("backup_dir") is not None
+

@@ -5,6 +5,7 @@ import logging
 import os
 import sys
 import tempfile
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
@@ -113,14 +114,18 @@ def ensure_persisted_config(config_path: Path, seed_path: Path = BUNDLED_CONFIG_
     if config_path.parent:
         config_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=config_path.parent, prefix=".config_", suffix=".tmp")
+    replaced = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(seed_path.read_text(encoding="utf-8"))
         os.replace(tmp_name, config_path)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+        replaced = True
+    finally:
+        if not replaced and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
     return config_path
 
 
@@ -206,14 +211,48 @@ def _validate_booking_hours(booking: dict[str, Any]) -> None:
         )
 
 
-def _parse_admin_ids(raw_admin_ids: Any) -> list[int]:
+def parse_server_port(
+    raw_port: object,
+    default: int = 8080,
+    *,
+    label: str = "server.port",
+) -> int:
+    """Strictly validate a TCP port (rejects bool, float, non-ASCII digits, and out-of-range values)."""
+    if raw_port is None:
+        return default
+    if isinstance(raw_port, bool):
+        raise ValueError(f"Порт {label} должен быть целым числом")
+    if type(raw_port) is int:
+        port = raw_port
+    elif isinstance(raw_port, str):
+        cleaned = raw_port.strip()
+        if not cleaned or not cleaned.isascii() or not cleaned.isdigit():
+            raise ValueError(f"Некорректный порт {label}={raw_port!r}")
+        port = int(cleaned)
+    else:
+        raise ValueError(f"Порт {label} должен быть целым числом")
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Порт {label}={port} должен быть в диапазоне 1..65535")
+    return port
+
+
+def parse_admin_ids(raw_admin_ids: Any) -> list[int]:
+    """Return strictly positive unique-safe integer Telegram admin IDs."""
     if not isinstance(raw_admin_ids, list):
         return []
     parsed_admins: list[int] = []
     for item in raw_admin_ids:
-        try:
-            parsed_admins.append(int(item))
-        except (ValueError, TypeError):
+        if type(item) is int and item > 0:
+            parsed_admins.append(item)
+        elif isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned and cleaned.isascii() and cleaned.isdigit():
+                val = int(cleaned)
+                if val > 0:
+                    parsed_admins.append(val)
+                    continue
+            logger.warning(f"Ignoring invalid admin telegram ID: {item}")
+        else:
             logger.warning(f"Ignoring invalid admin telegram ID: {item}")
     return parsed_admins
 
@@ -221,25 +260,14 @@ def _parse_admin_ids(raw_admin_ids: Any) -> list[int]:
 def _resolve_server_binding(server: dict[str, Any], *, is_preview: bool) -> tuple[str, int, str]:
     raw_host = server.get("host")
     host = raw_host.strip() if isinstance(raw_host, str) and raw_host.strip() else "127.0.0.1"
-    try:
-        raw_port = server.get("port")
-        port = int(raw_port) if raw_port is not None and not isinstance(raw_port, bool) else 8080
-    except (ValueError, TypeError):
-        logger.warning("Invalid server port in config.json, defaulting to 8080")
-        port = 8080
+    port = parse_server_port(server.get("port"), default=8080, label="server.port")
 
     env_host = os.getenv("NAIL_SERVER_HOST", "").strip()
     if env_host:
         host = env_host
     env_port_raw = os.getenv("NAIL_SERVER_PORT", "").strip()
     if env_port_raw:
-        try:
-            env_port = int(env_port_raw)
-        except ValueError as port_exc:
-            raise ValueError(f"Некорректный порт NAIL_SERVER_PORT={env_port_raw!r}") from port_exc
-        if not (1 <= env_port <= 65535):
-            raise ValueError(f"Порт NAIL_SERVER_PORT={env_port} должен быть в диапазоне 1..65535")
-        port = env_port
+        port = parse_server_port(env_port_raw, label="NAIL_SERVER_PORT")
 
     raw_pub = server.get("public_url")
     public_url = (
@@ -257,9 +285,70 @@ def _resolve_server_binding(server: dict[str, Any], *, is_preview: bool) -> tupl
     if is_preview:
         host = "127.0.0.1"
         public_url = f"http://127.0.0.1:{port}"
-    if is_preview and host not in ("127.0.0.1", "::1", "localhost"):
-        raise ValueError("dev_mode разрешён только на локальном интерфейсе")
     return host, port, public_url
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedSettingsData:
+    """Validated configuration DTO produced without process exit side effects."""
+
+    salon: dict[str, Any]
+    server: dict[str, Any]
+    booking: dict[str, Any]
+    admin_telegram_ids: list[int]
+    initial_masters: list[dict[str, Any]]
+    initial_services: list[dict[str, Any]]
+    dev_mode: bool
+    host: str
+    port: int
+    public_url: str
+    allowed_origins: list[str]
+
+
+def parse_config_data(raw_config: Any, *, is_preview: bool) -> ParsedSettingsData:
+    """Validate raw configuration mapping and return a typed DTO or raise ValueError."""
+    if not isinstance(raw_config, dict):
+        raise ValueError("Корневой элемент конфигурации должен быть JSON-объектом")
+
+    raw_salon = raw_config.get("salon")
+    salon: dict[str, Any] = raw_salon if isinstance(raw_salon, dict) else {}
+    get_salon_timezone(salon.get("timezone") or "Europe/Moscow")
+
+    raw_server = raw_config.get("server")
+    server: dict[str, Any] = raw_server if isinstance(raw_server, dict) else {}
+    raw_booking = raw_config.get("booking")
+    booking: dict[str, Any] = raw_booking if isinstance(raw_booking, dict) else {}
+    _validate_booking_hours(booking)
+
+    admin_ids = parse_admin_ids(raw_config.get("admin_telegram_ids", []))
+    raw_masters = raw_config.get("initial_masters")
+    initial_masters: list[dict[str, Any]] = raw_masters if isinstance(raw_masters, list) else []
+    raw_services = raw_config.get("initial_services")
+    initial_services: list[dict[str, Any]] = raw_services if isinstance(raw_services, list) else []
+
+    host, port, public_url = _resolve_server_binding(server, is_preview=is_preview)
+    if is_preview and PREVIEW_ADMIN_TELEGRAM_ID not in admin_ids:
+        admin_ids = [*admin_ids, PREVIEW_ADMIN_TELEGRAM_ID]
+    allowed_origins = _build_allowed_origins(
+        server,
+        host=host,
+        port=port,
+        public_url=public_url,
+        dev_mode=is_preview,
+    )
+    return ParsedSettingsData(
+        salon=salon,
+        server=server,
+        booking=booking,
+        admin_telegram_ids=admin_ids,
+        initial_masters=initial_masters,
+        initial_services=initial_services,
+        dev_mode=is_preview,
+        host=host,
+        port=port,
+        public_url=public_url,
+        allowed_origins=allowed_origins,
+    )
 
 
 def _build_allowed_origins(
@@ -331,42 +420,23 @@ class Settings:
         try:
             with open(target_path, encoding="utf-8") as f:
                 raw_config: Any = json.load(f)
-            if not isinstance(raw_config, dict):
-                raise ValueError("Корневой элемент конфигурации должен быть JSON-объектом")
-
-            raw_salon = raw_config.get("salon")
-            self.salon: dict[str, Any] = raw_salon if isinstance(raw_salon, dict) else {}
-            get_salon_timezone(self.salon.get("timezone") or "Europe/Moscow")
-
-            raw_server = raw_config.get("server")
-            self.server: dict[str, Any] = raw_server if isinstance(raw_server, dict) else {}
-            raw_booking = raw_config.get("booking")
-            self.booking: dict[str, Any] = raw_booking if isinstance(raw_booking, dict) else {}
-            _validate_booking_hours(self.booking)
-
-            self.admin_telegram_ids: list[int] = _parse_admin_ids(raw_config.get("admin_telegram_ids", []))
-            raw_masters = raw_config.get("initial_masters")
-            self.initial_masters: list[dict[str, Any]] = raw_masters if isinstance(raw_masters, list) else []
-            raw_services = raw_config.get("initial_services")
-            self.initial_services: list[dict[str, Any]] = raw_services if isinstance(raw_services, list) else []
-
             is_preview = is_local_preview_enabled()
-            self.dev_mode: bool = is_preview
-            self.host, self.port, self.public_url = _resolve_server_binding(
-                self.server, is_preview=is_preview
-            )
-            if is_preview and PREVIEW_ADMIN_TELEGRAM_ID not in self.admin_telegram_ids:
-                self.admin_telegram_ids = [*self.admin_telegram_ids, PREVIEW_ADMIN_TELEGRAM_ID]
-            self.allowed_origins: list[str] = _build_allowed_origins(
-                self.server,
-                host=self.host,
-                port=self.port,
-                public_url=self.public_url,
-                dev_mode=self.dev_mode,
-            )
+            parsed = parse_config_data(raw_config, is_preview=is_preview)
         except Exception as e:
             logger.critical(f"Failed to load or validate configuration from {target_path}: {e}")
             sys.exit(1)
+
+        self.salon = parsed.salon
+        self.server = parsed.server
+        self.booking = parsed.booking
+        self.admin_telegram_ids = parsed.admin_telegram_ids
+        self.initial_masters = parsed.initial_masters
+        self.initial_services = parsed.initial_services
+        self.dev_mode = parsed.dev_mode
+        self.host = parsed.host
+        self.port = parsed.port
+        self.public_url = parsed.public_url
+        self.allowed_origins = parsed.allowed_origins
 
         effective_db_path = (DATA_DIR / "preview.db") if is_preview else DB_PATH
         self.db_path: Path = effective_db_path

@@ -376,3 +376,52 @@ def test_atomic_write_text_cleans_up_temp_file_on_keyboard_interrupt(tmp_path, m
 
     assert not env_path.exists()
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_setup_wizard_falls_back_to_config_example_json_on_clean_clone(tmp_path, monkeypatch):
+    example_cfg = {
+        "server": {"host": "127.0.0.1", "port": 8080},
+        "salon": {"name": "Example Studio", "timezone": "Europe/Moscow"},
+        "booking": {"work_start_hour": 10, "work_end_hour": 21},
+        "admin_telegram_ids": [],
+        "initial_masters": [{"full_name": "Мастер 1"}],
+        "initial_services": [{"name": "Услуга 1", "price": 1500, "duration_minutes": 60}],
+    }
+    (tmp_path / "config.example.json").write_text(json.dumps(example_cfg), encoding="utf-8")
+    monkeypatch.delenv("NAIL_CONFIG_PATH", raising=False)
+    monkeypatch.setattr("wizard_ui.choose", lambda *args, **kwargs: "2")
+    monkeypatch.setattr("wizard_ui.field", lambda *args, **kwargs: "https://example.org")
+    monkeypatch.setattr("wizard_ui.clear", lambda: None)
+    monkeypatch.setattr("wizard_ui.panel", lambda *args, **kwargs: None)
+    monkeypatch.setattr("setup_wizard.read_token", lambda: "123456:abcdef")
+    monkeypatch.setattr("setup_wizard.api_call", lambda *args: {"is_bot": True, "username": "example_bot"})
+    monkeypatch.setattr("setup_wizard.mini_app_status", lambda *args: ("Main App: статус", "Menu Button: статус"))
+    monkeypatch.setattr("setup_wizard._prompt_owner_admin_id", lambda *args: (42, "42"))
+
+    assert configure(tmp_path, telegram_only=True) is True
+    saved = json.loads((tmp_path / "data" / "config.json").read_text(encoding="utf-8"))
+    assert saved["salon"]["name"] == "Example Studio"
+    assert saved["initial_masters"] == [{"full_name": "Мастер 1"}]
+    assert saved["initial_services"] == [{"name": "Услуга 1", "price": 1500, "duration_minutes": 60}]
+
+
+def test_setup_wizard_handles_non_dict_getme_response(tmp_path, monkeypatch):
+    monkeypatch.setattr("setup_wizard.read_token", lambda: "123456:abcdef")
+    monkeypatch.setattr("setup_wizard.api_call", lambda *args: ["not-a-dict"])
+    errors: list[str] = []
+    calls = {"n": 0}
+
+    def _read_tok():
+        calls["n"] += 1
+        return "123456:abcdef" if calls["n"] == 1 else None
+
+    monkeypatch.setattr("setup_wizard.read_token", _read_tok)
+    monkeypatch.setattr("setup_wizard.show_error", errors.append)
+    monkeypatch.setattr("wizard_ui.clear", lambda: None)
+    monkeypatch.setattr("wizard_ui.panel", lambda *args, **kwargs: None)
+
+    import setup_wizard
+
+    assert setup_wizard._prompt_and_verify_bot_token() is None
+    assert errors
+

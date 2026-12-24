@@ -335,12 +335,12 @@ def test_legacy_dev_mode_config_and_env_ignored_without_local_preview(tmp_path: 
 def test_config_helper_parsers_and_allowed_origins():
     from core.config import (
         _build_allowed_origins,
-        _parse_admin_ids,
         _validate_booking_hours,
+        parse_admin_ids,
     )
 
-    assert _parse_admin_ids([101, "202", "bad", None, 303]) == [101, 202, 303]
-    assert _parse_admin_ids("not-a-list") == []
+    assert parse_admin_ids([101, "202", "bad", None, 303]) == [101, 202, 303]
+    assert parse_admin_ids("not-a-list") == []
 
     _validate_booking_hours({"work_start_hour": 0, "work_end_hour": 23})
     for bad in (
@@ -365,3 +365,21 @@ def test_config_helper_parsers_and_allowed_origins():
         "https://studio.example.com",
         "https://web.telegram.org",
     ]
+
+
+def test_parse_server_port_and_admin_ids_strict_validation():
+    from core.config import parse_admin_ids, parse_config_data, parse_server_port
+
+    assert parse_server_port(None) == 8080
+    assert parse_server_port(8443) == 8443
+    assert parse_server_port("9000") == 9000
+    for bad_port in (0, -1, 65536, 8080.9, True, False, "abc", ""):
+        with pytest.raises(ValueError):
+            parse_server_port(bad_port)
+
+    assert parse_admin_ids([101, "202", True, False, 123.9, 0, -1, "²", "bad", None, 303]) == [101, 202, 303]
+
+    # Pure config parser raises ValueError instead of calling sys.exit
+    with pytest.raises(ValueError):
+        parse_config_data({"server": {"port": 99999}}, is_preview=False)
+

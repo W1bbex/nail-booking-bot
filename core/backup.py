@@ -4,18 +4,31 @@ import asyncio
 import os
 import sqlite3
 import tempfile
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from core.config import DATA_DIR, DB_PATH
+import core.config as core_config
 from core.logger import setup_logger
 
 logger = setup_logger("backup")
 
 DEFAULT_MAX_BACKUPS = 7
-BACKUP_DIR = DATA_DIR / "backups"
+BACKUP_DIR = core_config.DATA_DIR / "backups"
+# Shared lock so graceful shutdown waits for an in-flight backup worker thread before close_db()
+BACKUP_IO_LOCK = threading.Lock()
+
+
+def _default_db_path() -> Path:
+    return Path(core_config.settings.db_path) if core_config.settings._loaded else core_config.DB_PATH
+
+
+def _default_backup_dir() -> Path:
+    if core_config.is_local_preview_enabled():
+        return core_config.DATA_DIR / "preview_backups"
+    return core_config.DATA_DIR / "backups"
 
 
 def cleanup_old_backups(backup_dir: Path | str, max_backups: int = DEFAULT_MAX_BACKUPS) -> list[Path]:
@@ -23,6 +36,8 @@ def cleanup_old_backups(backup_dir: Path | str, max_backups: int = DEFAULT_MAX_B
     Scans backup_dir for studio_*.db files and removes the oldest ones
     if the total count exceeds max_backups. Prevents unbounded storage growth (nested backups).
     """
+    if max_backups < 1:
+        raise ValueError("max_backups должен быть не меньше 1")
     backup_path = Path(backup_dir)
     if not backup_path.exists():
         return []
@@ -63,63 +78,64 @@ def backup_sqlite_database(
     without blocking WAL writers or risking page corruption.
     Enforces strict retention limit (max_backups).
     """
-    src_file = Path(db_path) if db_path else DB_PATH
-    dest_dir = Path(backup_dir) if backup_dir else BACKUP_DIR
+    src_file = Path(db_path) if db_path else _default_db_path()
+    dest_dir = Path(backup_dir) if backup_dir else _default_backup_dir()
 
     if not src_file.is_file() or src_file.stat().st_size == 0:
         logger.debug(f"Source database does not exist or is empty: {src_file}")
         return None
 
     tmp_path: Path | None = None
-    try:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        dest_file = dest_dir / f"studio_{timestamp}_{uuid.uuid4().hex[:6]}.db"
-
-        fd, tmp_name = tempfile.mkstemp(dir=dest_dir, prefix=".studio_", suffix=".tmp")
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-
-        # sqlite3 native online backup into unique temp file, verify integrity, then atomic replace
-        src_conn = sqlite3.connect(f"{src_file.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
+    with BACKUP_IO_LOCK:
         try:
-            dst_conn = sqlite3.connect(str(tmp_path), timeout=30.0)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            dest_file = dest_dir / f"studio_{timestamp}_{uuid.uuid4().hex[:6]}.db"
+
+            fd, tmp_name = tempfile.mkstemp(dir=dest_dir, prefix=".studio_", suffix=".tmp")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+
+            # sqlite3 native online backup into unique temp file, verify integrity, then atomic replace
+            src_conn = sqlite3.connect(f"{src_file.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
             try:
-                src_conn.backup(dst_conn)
-                quick_row = dst_conn.execute("PRAGMA quick_check(1)").fetchone()
-                if not quick_row or str(quick_row[0]).strip().lower() != "ok":
-                    raise sqlite3.DatabaseError(f"Backup failed PRAGMA quick_check: {quick_row}")
+                dst_conn = sqlite3.connect(str(tmp_path), timeout=30.0)
+                try:
+                    src_conn.backup(dst_conn)
+                    quick_row = dst_conn.execute("PRAGMA quick_check(1)").fetchone()
+                    if not quick_row or str(quick_row[0]).strip().lower() != "ok":
+                        raise sqlite3.DatabaseError(f"Backup failed PRAGMA quick_check: {quick_row}")
+                finally:
+                    dst_conn.close()
             finally:
-                dst_conn.close()
-        finally:
-            src_conn.close()
+                src_conn.close()
 
-        os.replace(tmp_path, dest_file)
-        logger.info(
-            f"Database backup created: {dest_file.name} "
-            f"({dest_file.stat().st_size / 1024:.1f} KB)"
-        )
-    except Exception as e:
-        logger.error(f"Failed to create database backup: {e}", exc_info=True)
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        return None
+            os.replace(tmp_path, dest_file)
+            logger.info(
+                f"Database backup created: {dest_file.name} "
+                f"({dest_file.stat().st_size / 1024:.1f} KB)"
+            )
+        except Exception as e:
+            logger.error(f"Failed to create database backup: {e}", exc_info=True)
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            return None
 
-    try:
-        cleanup_old_backups(dest_dir, max_backups=max_backups)
-    except Exception as rot_err:
-        logger.warning(f"Database backup {dest_file.name} saved, but rotation failed: {rot_err}")
-    return dest_file
+        try:
+            cleanup_old_backups(dest_dir, max_backups=max_backups)
+        except Exception as rot_err:
+            logger.warning(f"Database backup {dest_file.name} saved, but rotation failed: {rot_err}")
+        return dest_file
 
 
 def get_backup_stats(backup_dir: Path | str | None = None) -> dict[str, Any]:
     """
     Returns summary info about stored backups.
     """
-    dest_dir = Path(backup_dir) if backup_dir else BACKUP_DIR
+    dest_dir = Path(backup_dir) if backup_dir else _default_backup_dir()
     if not dest_dir.exists():
         return {"count": 0, "total_kb": 0.0, "latest": None, "backups": []}
 

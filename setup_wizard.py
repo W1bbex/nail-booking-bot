@@ -144,15 +144,9 @@ def read_token() -> str | None:
 
 def parse_server_port(raw_port: object, default: int = 8080) -> int:
     """Validate and return TCP port from server configuration."""
-    if raw_port is None:
-        return default
-    if isinstance(raw_port, bool):
-        raise ValueError("Порт сервера должен быть целым числом")
-    if isinstance(raw_port, (int, str)):
-        port = int(raw_port)
-        if 1 <= port <= 65535:
-            return port
-    raise ValueError("Порт сервера должен быть в диапазоне от 1 до 65535")
+    from core.config import parse_server_port as _parse_server_port
+
+    return _parse_server_port(raw_port, default=default)
 
 
 def normalize_app_url(value: str) -> str:
@@ -211,6 +205,8 @@ def _resolve_live_config_path(root: Path, env_path: Path) -> Path:
         resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
         if resolved.name != "preview_config.json" and resolved != (root / "config.json").resolve():
             return resolved
+        if resolved == (root / "config.json").resolve():
+            print("  Внимание: NAIL_CONFIG_PATH указывает на корневой config.json; мастер сохранит настройки в data/config.json.")
     return root / "data" / "config.json"
 
 
@@ -297,7 +293,7 @@ def _prompt_and_verify_bot_token() -> tuple[str, dict[str, Any]] | None:
         try:
             print("  Проверяем…", flush=True)
             bot = api_call(token, "getMe")
-            if not bot.get("is_bot") or not bot.get("username"):
+            if not isinstance(bot, dict) or not bot.get("is_bot") or not bot.get("username"):
                 raise SetupError("Не удалось определить бота.")
             return token, bot
         except SetupError as exc:
@@ -371,15 +367,12 @@ def _prompt_public_app_url(bot_label: str, owner_label: str) -> str | None:
 
 
 def _merge_admin_ids(raw_existing_admins: object, admin: int) -> list[int]:
+    from core.config import parse_admin_ids
+
     existing_admins: list[int] = []
-    if isinstance(raw_existing_admins, list):
-        for item in raw_existing_admins:
-            try:
-                parsed_id = int(item)
-            except (ValueError, TypeError):
-                continue
-            if parsed_id > 0 and parsed_id not in existing_admins:
-                existing_admins.append(parsed_id)
+    for parsed_id in parse_admin_ids(raw_existing_admins):
+        if parsed_id not in existing_admins:
+            existing_admins.append(parsed_id)
     if admin in existing_admins:
         return [admin] + [a for a in existing_admins if a != admin]
     return [admin]
@@ -450,7 +443,10 @@ def _configure(root: Path, *, telegram_only: bool) -> bool:
 
     env_path = root / ".env"
     config_path = _resolve_live_config_path(root, env_path)
-    loaded = _load_wizard_config(config_path, root / "config.json")
+    template_path = root / "config.json"
+    if not template_path.is_file() and (root / "config.example.json").is_file():
+        template_path = root / "config.example.json"
+    loaded = _load_wizard_config(config_path, template_path)
     if loaded is None:
         return False
     config, server, initial_cfg_exists, initial_cfg_raw = loaded
