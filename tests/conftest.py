@@ -123,6 +123,11 @@ def setup_test_settings():
     old_admins = list(settings.admin_telegram_ids)
     old_salon = dict(settings.salon)
     old_booking = dict(settings.booking)
+    old_token = settings.bot_token
+    old_db_url = settings.database_url
+    old_masters = list(settings.initial_masters)
+    old_services = list(settings.initial_services)
+    old_origins = list(settings.allowed_origins)
     settings.dev_mode = True
     for test_admin_id in (5568814893, 999000199):
         if test_admin_id not in settings.admin_telegram_ids:
@@ -137,6 +142,11 @@ def setup_test_settings():
     settings.admin_telegram_ids = old_admins
     settings.salon = old_salon
     settings.booking = old_booking
+    settings.bot_token = old_token
+    settings.database_url = old_db_url
+    settings.initial_masters = old_masters
+    settings.initial_services = old_services
+    settings.allowed_origins = old_origins
 
 
 @pytest_asyncio.fixture(scope="function")

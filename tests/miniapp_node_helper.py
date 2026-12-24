@@ -40,7 +40,9 @@ def _run_miniapp_node(
 
     core_js = "\n".join((MINIAPP_DIR / name).read_text(encoding="utf-8") for name in CORE_SCRIPTS)
     app_js = (MINIAPP_DIR / "app.js").read_text(encoding="utf-8")
-    app_core = app_js.split("// Start application on DOM content loaded", 1)[0]
+    delimiter = "// Start application on DOM content loaded"
+    assert delimiter in app_js, f"Expected delimiter {delimiter!r} in miniapp/app.js"
+    app_core = app_js.split(delimiter, 1)[0]
     module_js = "\n".join(
         (MINIAPP_DIR / name).read_text(encoding="utf-8")
         for name in ordered_modules
@@ -53,6 +55,7 @@ def _run_miniapp_node(
         capture_output=True,
         text=True,
         encoding="utf-8",
+        timeout=15,
     )
     assert res.returncode == 0, res.stderr
     return json.loads(res.stdout.strip())

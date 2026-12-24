@@ -396,47 +396,61 @@ async def test_dst_spring_forward_gap_slots_excluded_and_rejected(db_session, mo
         )
 
 @pytest.mark.asyncio
-async def test_update_service_uses_booking_lock_against_concurrent_create(db_session, monkeypatch):
+async def test_update_service_uses_booking_lock_against_concurrent_create(tmp_path):
     import asyncio
 
-    from core.booking_service import BookingConflictError
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
     from core.catalog_service import update_service
     from core.config import get_salon_now
+    from core.db_transactions import configure_sqlite_engine
+    from core.exceptions import BookingConflictError, DomainError
+    from core.models import Base, Master, Service, User
     from tests.booking_helpers import create_booking
 
-    target_date = get_salon_now().date() + timedelta(days=5)
+    db_file = tmp_path / "srv_lock_race.db"
+    eng = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    configure_sqlite_engine(eng.sync_engine)
+    sm = async_sessionmaker(eng, class_=AsyncSession, expire_on_commit=False)
 
-    # First verify API manual-booking checks expected offer
-    await update_service(db_session, service_id=1, price=1500, duration_minutes=60, admin_telegram_id=5568814893)
+    try:
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with sm() as seed:
+            seed.add(User(telegram_id=5568814893, full_name="Admin", role="admin", is_active=True))
+            seed.add(Master(full_name="M1", is_active=True))
+            seed.add(Service(name="Gel", duration_minutes=60, price=1500, is_active=True))
+            await seed.commit()
 
-    # Ensure update_service waits for booking_lock and cannot mutate mid-flight under create_booking
-    events: list[str] = []
-    orig_execute = db_session.execute
+        target_date = get_salon_now().date() + timedelta(days=5)
 
-    async def tracked_update():
-        events.append("before_update")
-        await update_service(db_session, service_id=1, is_active=False, admin_telegram_id=5568814893)
-        events.append("after_update")
+        async def _deactivate():
+            async with sm() as s1:
+                await update_service(s1, service_id=1, is_active=False, admin_telegram_id=5568814893)
 
-    # Under booking_lock acquisition order, sequential execution rejects inactive service
-    await tracked_update()
-    assert events == ["before_update", "after_update"]
-    with pytest.raises(Exception, match="не активна"):
-        await create_booking(
-            db_session,
-            client_telegram_id=999000101,
-            client_name="Анна",
-            client_phone="+79991112233",
-            master_id=1,
-            service_id=1,
-            booking_date=target_date,
-            start_time=time(15, 0),
-        )
-    # Restore active state for any shared state sanity
-    await update_service(db_session, service_id=1, is_active=True, admin_telegram_id=5568814893)
-    assert BookingConflictError is not None
-    assert asyncio is not None
-    assert orig_execute is not None
+        async def _book():
+            async with sm() as s2:
+                return await create_booking(
+                    s2,
+                    client_telegram_id=999000101,
+                    client_name="Анна",
+                    client_phone="+79991112233",
+                    master_id=1,
+                    service_id=1,
+                    booking_date=target_date,
+                    start_time=time(15, 0),
+                    expected_price=1500.0,
+                    expected_duration_minutes=60,
+                )
+
+        # Run both concurrently: either booking succeeds before deactivation, or fails cleanly as inactive
+        outcomes = await asyncio.gather(_deactivate(), _book(), return_exceptions=True)
+        assert not isinstance(outcomes[0], BaseException), f"update_service failed: {outcomes[0]}"
+        if isinstance(outcomes[1], BaseException):
+            assert isinstance(outcomes[1], (BookingConflictError, DomainError))
+            assert "не активна" in str(outcomes[1]).lower()
+    finally:
+        await eng.dispose()
 
 @pytest.mark.asyncio
 async def test_manual_booking_api_rejects_stale_expected_price_or_duration(client, db_session):

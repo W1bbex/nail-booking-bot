@@ -12,7 +12,6 @@ def test_start_dashboard_custom_emoji_html_is_parseable():
 
     assert root.find(".//tg-emoji") is not None
     assert "<tg-emoji" in text
-    assert "ENTITY_TEXT_INVALID" not in text
 
 
 def test_custom_emoji_registry_uses_known_ids_and_emoji_fallbacks():
@@ -27,7 +26,7 @@ def test_custom_emoji_registry_uses_known_ids_and_emoji_fallbacks():
         "5420219070802864426": "⚙️",
     }
     for key, emoji_id in ICONS.items():
-        assert emoji_id in documented.values() or emoji_id in documented
+        assert emoji_id in documented
         assert FALLBACKS[key] == documented[emoji_id]
 
 

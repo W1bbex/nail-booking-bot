@@ -36,8 +36,10 @@ ENV_READ_ALLOWLIST: frozenset[str] = frozenset({"core/config.py"})
 
 FORBIDDEN_LAYER_IMPORTS: dict[str, tuple[str, ...]] = {
     "core": ("api", "handlers", "ui", "notifiers", "fastapi", "starlette", "aiogram", "uvicorn"),
-    "ui": ("api", "handlers", "notifiers", "sqlalchemy", "sqlite3", "aiosqlite"),
-    "notifiers": ("api", "handlers"),
+    "ui": ("api", "handlers", "notifiers", "sqlalchemy", "sqlite3", "aiosqlite", "core.database"),
+    "notifiers": ("api", "handlers", "fastapi", "starlette", "uvicorn"),
+    "handlers": ("api", "sqlite3", "aiosqlite", "fastapi", "starlette", "uvicorn"),
+    "api": ("handlers", "ui"),
 }
 
 
@@ -54,22 +56,39 @@ def _iter_prod_files() -> list[Path]:
     return sorted(set(files))
 
 
+def _is_private_ident(name: str) -> bool:
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+
 def test_no_cross_module_private_imports() -> None:
     violations: list[str] = []
     for path in _iter_prod_files():
+        rel = path.relative_to(ROOT).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
-            if not isinstance(node, ast.ImportFrom):
-                continue
-            mod = node.module or ""
-            top = mod.split(".", 1)[0]
-            if node.level == 0 and top not in INTERNAL_PACKAGES:
-                continue
-            for alias in node.names:
-                name = alias.name
-                if name.startswith("_") and not (name.startswith("__") and name.endswith("__")):
-                    violations.append(f"{path.relative_to(ROOT).as_posix()}:{node.lineno} imports {name}")
-    assert not violations, f"Cross-module private imports found: {violations}"
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                top = mod.split(".", 1)[0]
+                if node.level == 0 and top not in INTERNAL_PACKAGES:
+                    continue
+                if any(_is_private_ident(seg) for seg in mod.split(".") if seg):
+                    violations.append(f"{rel}:{node.lineno} imports from private module {mod}")
+                for alias in node.names:
+                    if _is_private_ident(alias.name):
+                        violations.append(f"{rel}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if (
+                    isinstance(func, ast.Name)
+                    and func.id == "__import__"
+                ) or (
+                    isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "importlib"
+                    and func.attr == "import_module"
+                ):
+                    violations.append(f"{rel}:{node.lineno} uses dynamic import")
+    assert not violations, f"Cross-module private or dynamic imports found: {violations}"
 
 
 def test_no_disallowed_print_calls() -> None:
@@ -143,8 +162,15 @@ def test_layer_import_boundaries() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                names = [node.module]
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    names = [node.module]
+                elif node.level > 0:
+                    pkg_parts = path.relative_to(ROOT).parts[:-node.level]
+                    base = ".".join(pkg_parts)
+                    names = [f"{base}.{a.name}" if base else a.name for a in node.names]
+                else:
+                    continue
             else:
                 continue
             for name in names:

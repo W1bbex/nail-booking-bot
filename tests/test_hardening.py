@@ -82,7 +82,7 @@ async def test_booking_horizon_validation(db_session: AsyncSession):
 
 
 @pytest.mark.asyncio
-async def test_booking_price_snapshot_immutability(db_session: AsyncSession):
+async def test_booking_price_snapshot_immutability(db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch):
     """
     Verify booking captures service.price at creation time,
     and subsequent service price changes do NOT mutate the booking's price.
@@ -110,13 +110,9 @@ async def test_booking_price_snapshot_immutability(db_session: AsyncSession):
 
     # Admin changes service price from 2400 to 3500
     new_price = 3500.0
-    settings.admin_telegram_ids.append(999)
-    try:
-        updated_service = await update_service_price(db_session, service_id=1, new_price=new_price, admin_telegram_id=999)
-        assert updated_service.price == new_price
-    finally:
-        if 999 in settings.admin_telegram_ids:
-            settings.admin_telegram_ids.remove(999)
+    monkeypatch.setattr(settings, "admin_telegram_ids", [*settings.admin_telegram_ids, 999])
+    updated_service = await update_service_price(db_session, service_id=1, new_price=new_price, admin_telegram_id=999)
+    assert updated_service.price == new_price
 
     # Reload booking from DB and ensure booking.price is STILL initial_price
     reloaded_booking = (await db_session.execute(select(Booking).where(Booking.id == booking.id))).scalar_one()
@@ -198,10 +194,10 @@ async def test_backup_handles_mkdir_mkstemp_oserror_and_loop_keeps_running(tmp_p
     def failing_mkdir(self, *args, **kwargs):
         raise PermissionError("Read-only backup mount")
 
-    monkeypatch.setattr(Path, "mkdir", failing_mkdir)
-    assert backup_sqlite_database(db_file, tmp_path / "ro_backups") is None
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "mkdir", failing_mkdir)
+        assert backup_sqlite_database(db_file, tmp_path / "ro_backups") is None
 
-    monkeypatch.undo()
     monkeypatch.setattr(
         backup_mod.tempfile,
         "mkstemp",
@@ -268,9 +264,9 @@ def test_backup_preserves_data_under_hash_directory_and_isolates_rotation_errors
             raise FileNotFoundError("vanished during rotation")
         return real_stat(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "stat", flaky_stat)
-    cleanup_old_backups(backup_dir, max_backups=1)
-    monkeypatch.undo()
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "stat", flaky_stat)
+        cleanup_old_backups(backup_dir, max_backups=1)
 
     # Rotation failure after snapshot creation must still return saved snapshot path
     monkeypatch.setattr(

@@ -164,6 +164,7 @@ async def test_expired_bookings_releases_lock_before_network_io(db_session: Asyn
         client_name="Timeout Client",
         client_phone="+79991112233",
         assignment_deadline=datetime.now(timezone.utc) - timedelta(minutes=10),
+        deadline_tz="UTC",
     )
     db_session.add(b)
     await db_session.commit()
@@ -211,6 +212,7 @@ async def test_expired_bookings_logs_notification_errors(db_session: AsyncSessio
         client_name="Error Client",
         client_phone="+79991112233",
         assignment_deadline=datetime.now(timezone.utc) - timedelta(minutes=10),
+        deadline_tz="UTC",
     )
     db_session.add(b)
     await db_session.commit()
