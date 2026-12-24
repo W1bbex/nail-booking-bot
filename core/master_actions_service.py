@@ -18,7 +18,7 @@ from core.booking_deadlines import (
 )
 from core.booking_guards import add_outbox_event, find_master_slot_conflict
 from core.booking_service import MasterActionResult
-from core.config import get_salon_now
+from core.config import get_salon_now, salon_local_to_utc
 from core.db_transactions import booking_record_write
 from core.logger import setup_logger
 from core.models import (
@@ -337,9 +337,12 @@ async def _decline_specific_master(
     enqueue_outbox: bool,
     now_salon: datetime,
 ) -> MasterActionResult:
-    # Give client 10 minutes to choose another option or wait for auto-broadcast
+    # Give client 10 minutes to choose another option or wait for auto-broadcast, capped at visit start
     booking.status = "awaiting_client_choice"
-    booking.client_reassign_deadline, booking.deadline_tz = store_elapsed_deadline(now_salon, 10)
+    visit_start_utc = salon_local_to_utc(booking.booking_date, booking.start_time)
+    booking.client_reassign_deadline, booking.deadline_tz = store_elapsed_deadline(
+        now_salon, 10, latest=visit_start_utc
+    )
     outbox_entry = (
         add_outbox_event(
             session,

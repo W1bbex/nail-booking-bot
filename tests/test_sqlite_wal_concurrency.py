@@ -545,3 +545,91 @@ async def test_unblock_and_manual_client_resolver_do_not_leave_deferred_tx(tmp_p
             assert immediate_conns == [["BEGIN IMMEDIATE"]]
     finally:
         await file_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_process_expired_bookings_uses_begin_immediate_for_every_booking(tmp_path):
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from core.booking_expiration_service import process_expired_bookings
+    from core.config import get_salon_now
+    from core.db_transactions import configure_sqlite_engine
+    from core.models import Base, Booking, Master, Service, User
+
+    db_file = tmp_path / "exp_immediate.db"
+    file_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    configure_sqlite_engine(file_engine.sync_engine)
+    session_factory = async_sessionmaker(file_engine, expire_on_commit=False)
+
+    begins: list[str] = []
+
+    @event.listens_for(file_engine.sync_engine, "before_cursor_execute")
+    def _track_begin(_conn, _cur, stmt, _params, _ctx, _many):
+        upper = stmt.strip().upper()
+        if upper in ("BEGIN", "BEGIN IMMEDIATE"):
+            begins.append(upper)
+
+    try:
+        async with file_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with session_factory() as seed:
+            u = User(telegram_id=999111333, full_name="Exp Client", phone="+79991113333")
+            m = Master(full_name="M1", is_active=True)
+            s = Service(name="S1", duration_minutes=60, price=1000, is_active=True)
+            seed.add_all([u, m, s])
+            await seed.flush()
+            past_dl = get_salon_now() - timedelta(minutes=10)
+            target_d = get_salon_now().date() + timedelta(days=3)
+            seed.add_all([
+                Booking(
+                    client_user_id=u.id, master_id=m.id, service_id=s.id,
+                    booking_date=target_d, start_time=time(10, 0), end_time=time(11, 0),
+                    status="pending", assignment_deadline=past_dl,
+                    client_name="C1", client_phone="+79991113333",
+                ),
+                Booking(
+                    client_user_id=u.id, master_id=m.id, service_id=s.id,
+                    booking_date=target_d, start_time=time(12, 0), end_time=time(13, 0),
+                    status="pending", assignment_deadline=past_dl,
+                    client_name="C2", client_phone="+79991113333",
+                ),
+            ])
+            await seed.commit()
+
+        async with session_factory() as session:
+            begins.clear()
+            processed = await process_expired_bookings(session, bot=None)
+            assert processed == 2
+            # Every mutation transaction must start with BEGIN IMMEDIATE (no DEFERRED fallback)
+            assert begins.count("BEGIN IMMEDIATE") >= 2
+    finally:
+        await file_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_serializable_write_logs_warning_when_staying_deferred_after_cte(tmp_path, caplog):
+    import logging
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from core.db_transactions import configure_sqlite_engine, serializable_write
+    from core.models import Base
+
+    db_file = tmp_path / "cte_deferred.db"
+    file_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    configure_sqlite_engine(file_engine.sync_engine)
+    session_factory = async_sessionmaker(file_engine, expire_on_commit=False)
+
+    try:
+        async with file_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with session_factory() as session:
+            await session.execute(text("WITH x AS (SELECT 1 AS v) SELECT v FROM x"))
+            with caplog.at_level(logging.WARNING, logger="nail_studio.db_transactions"):
+                async with serializable_write(session, keys=("cte-key",)):
+                    pass
+            assert any("DEFERRED" in rec.getMessage() for rec in caplog.records)
+    finally:
+        await file_engine.dispose()
+

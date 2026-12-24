@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from datetime import date
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy.sql.elements import ColumnElement
 
 from core.db_transactions import close_readonly_sqlite_transaction
 from core.models import Booking, User
@@ -56,10 +57,19 @@ async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -
                     return existing_client.telegram_id
 
         if target_digits:
+            stripped_phone: ColumnElement[str] = func.replace(User.phone, " ", "")
+            for ch in ("-", "(", ")", "+", "\u00a0"):
+                stripped_phone = func.replace(stripped_phone, ch, "")
+            suffix = target_digits[-10:] if len(target_digits) >= 10 else target_digits
+            pattern = f"%{suffix}" if len(target_digits) >= 10 else suffix
             users_with_phone = (
                 await session.execute(
                     select(User)
-                    .where(User.telegram_id < 0, User.phone.is_not(None))
+                    .where(
+                        User.telegram_id < 0,
+                        User.phone.is_not(None),
+                        stripped_phone.like(pattern),
+                    )
                     .order_by(User.id.asc())
                 )
             ).scalars().all()

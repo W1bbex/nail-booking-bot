@@ -31,7 +31,7 @@ from core.booking_guards import (
     resolve_booking_master,
     validate_booking_time_window,
 )
-from core.config import get_salon_now, settings
+from core.config import get_salon_now, salon_local_to_utc, settings
 from core.db_transactions import (
     booking_record_write,
     date_lock_key,
@@ -237,9 +237,10 @@ def get_client_cancel_block_reason(
         return f"Нельзя отменить запись в статусе '{booking.status}'"
 
     allow_hours = int(settings.booking.get("allow_client_cancel_hours", 2))
-    booking_dt = datetime.combine(booking.booking_date, booking.start_time)
+    slot_utc = salon_local_to_utc(booking.booking_date, booking.start_time)
     current = now_salon or get_salon_now()
-    if (booking_dt - current) < timedelta(hours=allow_hours):
+    now_utc = salon_local_to_utc(current.date(), current.time(), fold=current.fold)
+    if (slot_utc - now_utc) < timedelta(hours=allow_hours):
         return f"Самостоятельная отмена записи возможна не позднее чем за {allow_hours} ч. до визита"
     return None
 

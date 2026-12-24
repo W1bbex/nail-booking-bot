@@ -239,3 +239,64 @@ def test_alembic_master_bind_token_migration_upgrade_and_downgrade(tmp_path: Pat
         assert "bind_token_expires_at" not in cols_after
     finally:
         conn.close()
+
+
+@pytest.mark.asyncio
+async def test_create_master_preserves_master_on_concurrent_user_insert(tmp_path: Path, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from core.catalog_service import create_master
+    from core.db_transactions import configure_sqlite_engine
+    from core.models import Base
+
+    db_file = tmp_path / "create_master_race.db"
+    eng = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    configure_sqlite_engine(eng.sync_engine)
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sm = async_sessionmaker(eng, class_=AsyncSession, expire_on_commit=False)
+
+    try:
+        async with sm() as seed:
+            seed.add(User(telegram_id=5568814893, full_name="Admin", role="admin", is_active=True))
+            # Pre-seed peer user so the savepoint flush hits a real committed UNIQUE constraint
+            seed.add(User(telegram_id=888999001, full_name="Peer", role="client", is_active=True))
+            await seed.commit()
+
+        raced = {"hidden_once": False}
+
+        async with sm() as s:
+            orig_execute = s.execute
+
+            async def _hide_peer_user_once(stmt, *args, **kwargs):
+                res = await orig_execute(stmt, *args, **kwargs)
+                if not raced["hidden_once"] and "FROM users" in str(stmt) and "telegram_id" in str(stmt):
+                    raced["hidden_once"] = True
+                    from unittest.mock import MagicMock
+
+                    fake = MagicMock()
+                    fake.scalar_one_or_none.return_value = None
+                    return fake
+                return res
+
+            monkeypatch.setattr(s, "execute", _hide_peer_user_once)
+            created = await create_master(
+                s,
+                full_name="Гонка Мастер",
+                specialization="Маникюр",
+                telegram_id=888999001,
+                admin_telegram_id=5568814893,
+            )
+            assert created.telegram_id == 888999001
+            assert raced["hidden_once"] is True
+
+        async with sm() as check:
+            masters = list((await check.execute(select(Master))).scalars())
+            assert len(masters) == 1
+            assert masters[0].full_name == "Гонка Мастер"
+            assert masters[0].telegram_id == 888999001
+            u = (await check.execute(select(User).where(User.telegram_id == 888999001))).scalar_one()
+            assert u.role == "master"
+    finally:
+        await eng.dispose()
+

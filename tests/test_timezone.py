@@ -132,9 +132,9 @@ def test_miniapp_date_helpers_follow_salon_timezone():
         "const moscowToday = getLocalDateString(instant);\n"
         "console.log(JSON.stringify({ today, tomorrow, moscowToday }));\n"
     )
-    env = {"TZ": "America/New_York", "PATH": ""}
     import os
-    env.update(os.environ)
+
+    env = os.environ.copy()
     env["TZ"] = "America/New_York"
 
     res = subprocess.run(
@@ -454,3 +454,38 @@ async def test_watchdog_bounds_fall_back_candidates(db_session, monkeypatch, sta
     assert {call.args[1].id for call in process.await_args_list} == expected_due
     loaded = {call.args[1] for call in reload_booking.await_args_list}
     assert expected_due <= loaded <= expected_due | {not_due.id}
+
+
+def test_get_client_cancel_block_reason_uses_utc_across_dst(monkeypatch):
+    from core.booking_service import get_client_cancel_block_reason
+    from core.config import settings
+    from core.models import Booking
+
+    monkeypatch.setitem(settings.salon, "timezone", "Europe/Berlin")
+    monkeypatch.setitem(settings.booking, "allow_client_cancel_hours", 2)
+
+    # Spring forward 2026-03-29: 01:30 CET (00:30 UTC) -> 04:00 CEST (02:00 UTC) = 1.5 real hours
+    spring_booking = Booking(
+        booking_date=date(2026, 3, 29),
+        start_time=time(4, 0),
+        end_time=time(5, 0),
+        status="confirmed",
+    )
+    assert (
+        get_client_cancel_block_reason(spring_booking, now_salon=datetime(2026, 3, 29, 1, 30))
+        is not None
+    )
+
+    # Fall back 2026-10-25: 01:30 CEST (23:30 UTC prev day) -> 03:30 CET (02:30 UTC) = 3.0 real hours
+    monkeypatch.setitem(settings.booking, "allow_client_cancel_hours", 3)
+    fall_booking = Booking(
+        booking_date=date(2026, 10, 25),
+        start_time=time(3, 30),
+        end_time=time(4, 30),
+        status="confirmed",
+    )
+    assert (
+        get_client_cancel_block_reason(fall_booking, now_salon=datetime(2026, 10, 25, 1, 30))
+        is None
+    )
+

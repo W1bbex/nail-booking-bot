@@ -43,7 +43,7 @@ def format_utc_iso(value: datetime) -> str:
 
 
 def parse_declined_master_ids(raw: str | None) -> list[int]:
-    return [int(x) for x in (raw or "").split(",") if x.strip().isdigit()]
+    return [int(x) for x in (raw or "").split(",") if x.strip().isascii() and x.strip().isdigit()]
 
 
 def is_deadline_expired(

@@ -285,6 +285,11 @@ async def _begin_immediate_if_sqlite(session: AsyncSession, *, max_attempts: int
 
     if session.in_transaction():
         if not await close_readonly_sqlite_transaction(session):
+            conn = await session.connection()
+            if conn.info.get("sqlite_begin_mode") != "IMMEDIATE":
+                logger.warning(
+                    "SQLite transaction remains in DEFERRED mode because an active or unverified statement ran before serializable_write"
+                )
             return
 
     for attempt in range(max_attempts):

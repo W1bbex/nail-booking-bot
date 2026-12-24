@@ -514,3 +514,43 @@ async def test_claim_booking_by_master_rejects_started_pending_booking(db_sessio
     await db_session.refresh(broadcast)
     assert direct.status == "pending"
     assert broadcast.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_decline_specific_master_caps_reassign_deadline_at_visit_start(
+    db_session: AsyncSession, monkeypatch
+):
+    from core import master_actions_service
+    from core.models import Booking
+
+    now_m = get_salon_now().replace(second=0, microsecond=0)
+    # Schedule visit 5 minutes from now (less than 10-minute client choice window)
+    visit_dt = now_m + timedelta(minutes=5)
+    m1 = await db_session.get(Master, 1)
+    assert m1 is not None
+    m1.telegram_id = 777001
+    booking = Booking(
+        client_user_id=1,
+        master_id=1,
+        service_id=1,
+        booking_date=visit_dt.date(),
+        start_time=visit_dt.time(),
+        end_time=(visit_dt + timedelta(hours=1)).time(),
+        status="pending",
+        is_any_master=False,
+        client_name="Short Lead",
+        client_phone="+79990001122",
+    )
+    db_session.add(booking)
+    await db_session.commit()
+
+    monkeypatch.setattr(master_actions_service, "get_salon_now", lambda: now_m)
+    res = await master_actions_service.decline_booking_by_master(
+        db_session, booking.id, m1.telegram_id
+    )
+    assert res.ok is True
+    await db_session.refresh(booking)
+    assert booking.status == "awaiting_client_choice"
+    assert booking.client_reassign_deadline is not None
+    assert booking.client_reassign_deadline <= visit_dt
+

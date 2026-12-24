@@ -149,11 +149,11 @@ async def commit_master_telegram_binding(
 
     _apply_master_binding_fields(master, valid_tg_id, clear_invite=clear_invite)
     user = (await session.execute(select(User).where(User.telegram_id == valid_tg_id))).scalar_one_or_none()
-    _ensure_user_master_role(session, user, master, valid_tg_id)
-
-    master_id = master.id
     try:
-        await _commit_binding_or_raise(session)
+        # Isolate user creation in a savepoint so a concurrent users.telegram_id insert never rolls back an uncommitted Master row
+        async with session.begin_nested():
+            _ensure_user_master_role(session, user, master, valid_tg_id)
+            await session.flush()
     except IntegrityError as exc:
         if not matches_sqlite_constraint(
             exc,
@@ -161,21 +161,14 @@ async def commit_master_telegram_binding(
             "UNIQUE constraint failed: users.telegram_id",
         ):
             raise
-        master_ref = (
-            await session.execute(
-                select(Master).where(Master.id == master_id, Master.archived_at.is_(None))
-            )
-        ).scalar_one_or_none()
         existing_user = (
             await session.execute(select(User).where(User.telegram_id == valid_tg_id))
         ).scalar_one_or_none()
-        if master_ref is None or existing_user is None:
+        if existing_user is None:
             raise
-        _ensure_master_can_bind(master_ref, valid_tg_id, allow_rebind_same_master=allow_rebind_same_master)
-        _apply_master_binding_fields(master_ref, valid_tg_id, clear_invite=clear_invite)
-        _ensure_user_master_role(session, existing_user, master_ref, valid_tg_id)
-        await _commit_binding_or_raise(session)
-        master = master_ref
+        _ensure_user_master_role(session, existing_user, master, valid_tg_id)
+
+    await _commit_binding_or_raise(session)
 
     logger.info(f"Master #{master.id} '{master.full_name}' bound to telegram_id {valid_tg_id}")
     return master

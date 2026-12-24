@@ -260,23 +260,24 @@ async def _expire_awaiting_candidates(
     processed = 0
     notifications: list[tuple[str, dict[str, Any]]] = []
     for booking_id in awaiting_ids:
-        cur_now = get_salon_now()
-        b = await get_booking_with_relations(session, booking_id, refresh=True)
-        if (
-            b is None
-            or b.status != "awaiting_client_choice"
-            or not is_deadline_expired(
-                b.client_reassign_deadline, b.deadline_tz, now_salon=cur_now
+        async with serializable_write(session, exclusive=True):
+            cur_now = get_salon_now()
+            b = await get_booking_with_relations(session, booking_id, refresh=True)
+            if (
+                b is None
+                or b.status != "awaiting_client_choice"
+                or not is_deadline_expired(
+                    b.client_reassign_deadline, b.deadline_tz, now_salon=cur_now
+                )
+            ):
+                continue
+            changed, notif = await _process_expired_awaiting_booking(
+                session, b, now_m=cur_now, has_bot=has_bot
             )
-        ):
-            continue
-        changed, notif = await _process_expired_awaiting_booking(
-            session, b, now_m=cur_now, has_bot=has_bot
-        )
-        if changed:
-            processed += 1
-        if notif is not None:
-            notifications.append(notif)
+            if changed:
+                processed += 1
+            if notif is not None:
+                notifications.append(notif)
     return processed, notifications
 
 
@@ -309,28 +310,29 @@ async def _expire_pending_candidates(
     processed = 0
     notifications: list[tuple[str, dict[str, Any]]] = []
     for booking_id in pending_ids:
-        cur_now = get_salon_now()
-        b = await get_booking_with_relations(session, booking_id, refresh=True)
-        if b is None or b.status != "pending":
-            continue
-        visit_started = is_deadline_expired(
-            datetime.combine(b.booking_date, b.start_time), None, now_salon=cur_now
-        )
-        if not visit_started and not is_deadline_expired(
-            b.assignment_deadline, b.deadline_tz, now_salon=cur_now
-        ):
-            continue
-        changed, notif = await _process_expired_pending_booking(
-            session,
-            b,
-            now_m=cur_now,
-            auto_assign_enabled=auto_assign_enabled,
-            has_bot=has_bot,
-        )
-        if changed:
-            processed += 1
-        if notif is not None:
-            notifications.append(notif)
+        async with serializable_write(session, exclusive=True):
+            cur_now = get_salon_now()
+            b = await get_booking_with_relations(session, booking_id, refresh=True)
+            if b is None or b.status != "pending":
+                continue
+            visit_started = is_deadline_expired(
+                datetime.combine(b.booking_date, b.start_time), None, now_salon=cur_now
+            )
+            if not visit_started and not is_deadline_expired(
+                b.assignment_deadline, b.deadline_tz, now_salon=cur_now
+            ):
+                continue
+            changed, notif = await _process_expired_pending_booking(
+                session,
+                b,
+                now_m=cur_now,
+                auto_assign_enabled=auto_assign_enabled,
+                has_bot=has_bot,
+            )
+            if changed:
+                processed += 1
+            if notif is not None:
+                notifications.append(notif)
     return processed, notifications
 
 
@@ -341,14 +343,13 @@ async def process_expired_bookings(
     notification_dispatcher: ExpiredNotificationDispatcher | None = None,
 ) -> int:
     has_bot = bool(bot)
-    async with serializable_write(session, exclusive=True):
-        cur_tz = current_salon_tz_name()
-        awaiting_count, awaiting_notifs = await _expire_awaiting_candidates(
-            session, cur_tz, has_bot=has_bot
-        )
-        pending_count, pending_notifs = await _expire_pending_candidates(
-            session, cur_tz, has_bot=has_bot
-        )
+    cur_tz = current_salon_tz_name()
+    awaiting_count, awaiting_notifs = await _expire_awaiting_candidates(
+        session, cur_tz, has_bot=has_bot
+    )
+    pending_count, pending_notifs = await _expire_pending_candidates(
+        session, cur_tz, has_bot=has_bot
+    )
     processed_count = awaiting_count + pending_count
     notifications_to_send = awaiting_notifs + pending_notifs
 

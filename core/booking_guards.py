@@ -133,7 +133,7 @@ async def find_idempotent_replay(
     ).scalar_one_or_none()
     if existing_idem is None:
         return None, None
-    if idempotency_hash and existing_idem.request_hash != idempotency_hash:
+    if existing_idem.request_hash != (idempotency_hash or ""):
         raise BookingConflictError(
             "Ключ идемпотентности уже использован с другими параметрами записи"
         )
@@ -167,7 +167,7 @@ def validate_booking_time_window(
     if slot_step <= 0:
         raise ValueError("Шаг слота (slot_step_minutes) должен быть больше 0")
     offset_minutes = (start_time.hour - start_hour) * 60 + start_time.minute
-    if offset_minutes < 0 or offset_minutes % slot_step != 0 or start_time.second != 0:
+    if offset_minutes < 0 or offset_minutes % slot_step != 0 or start_time.second != 0 or start_time.microsecond != 0:
         raise ValueError(f"Время записи должно быть кратно шагу слота ({slot_step} мин)")
 
     now_moscow = now_salon or get_salon_now()
