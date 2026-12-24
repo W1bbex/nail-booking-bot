@@ -269,3 +269,71 @@ async def test_main_handles_lock_conflict_early_server_exit_and_clean_stop(
     monkeypatch.setattr(bot_module, "_start_uvicorn_server", lambda: (SimpleNamespace(should_exit=False), asyncio.create_task(asyncio.sleep(0))))
     await bot_module.main()
     shutdown_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_start_polling_cleans_up_candidate_session_on_cancelled_error() -> None:
+    close_mock = AsyncMock()
+    started = asyncio.Event()
+
+    def _cancelling_bot_factory(_token: str):
+        async def _slow_get_me():
+            started.set()
+            await asyncio.sleep(10)
+
+        return SimpleNamespace(
+            get_me=_slow_get_me,
+            session=SimpleNamespace(close=close_mock),
+        )
+
+    fake_app = SimpleNamespace(state=SimpleNamespace(bot=None, telegram_ready=False))
+    task = asyncio.create_task(
+        bot_module.start_telegram_polling_with_retry(
+            fake_app,
+            "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
+            bot_factory=_cancelling_bot_factory,
+            dispatcher_factory=lambda: SimpleNamespace(include_router=lambda _r: None),
+            commands_setup=AsyncMock(),
+            routers=(),
+        )
+    )
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    close_mock.assert_awaited_once()
+    assert fake_app.state.bot is None
+    assert fake_app.state.telegram_ready is False
+
+
+@pytest.mark.asyncio
+async def test_main_registers_shutdown_signals_before_wait_for_db_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order: list[str] = []
+    monkeypatch.setattr(bot_module, "init_config", lambda: None)
+    monkeypatch.setattr(bot_module.lock, "acquire", lambda: True)
+    monkeypatch.setattr(bot_module.lock, "release", lambda: None)
+    monkeypatch.setattr(
+        bot_module,
+        "_start_uvicorn_server",
+        lambda: (SimpleNamespace(should_exit=False), asyncio.create_task(asyncio.sleep(0))),
+    )
+    monkeypatch.setattr(
+        bot_module,
+        "_register_shutdown_signals",
+        lambda _loop, on_sig: (order.append("signals"), on_sig()),
+    )
+
+    async def _wait_db(_srv, _ev):
+        order.append("wait_db")
+        return True
+
+    monkeypatch.setattr(bot_module, "wait_for_db_ready", _wait_db)
+    monkeypatch.setattr(bot_module, "_start_bot_if_configured", AsyncMock(return_value=(None, None, None, False)))
+    monkeypatch.setattr(bot_module, "is_local_preview_enabled", lambda: True)
+    monkeypatch.setattr(bot_module, "booking_watchdog_loop", AsyncMock(return_value=None))
+    monkeypatch.setattr(bot_module, "_shutdown_services", AsyncMock())
+    await bot_module.main()
+    assert order == ["signals", "wait_db"]
+

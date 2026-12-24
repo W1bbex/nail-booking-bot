@@ -13,7 +13,9 @@ from typing import Any
 
 
 class SetupError(Exception):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def api_call(token: str, method: str, params: dict[str, Any] | None = None) -> Any:
@@ -24,13 +26,19 @@ def api_call(token: str, method: str, params: dict[str, Any] | None = None) -> A
             result = json.load(response)
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
-            raise SetupError("Telegram отклонил токен. Откройте @BotFather → /mybots → ваш бот → API Token, скопируйте токен целиком и вставьте снова.") from None
+            raise SetupError(
+                "Telegram отклонил токен. Откройте @BotFather → /mybots → ваш бот → API Token, скопируйте токен целиком и вставьте снова.",
+                status_code=401,
+            ) from None
         if exc.code == 409:
-            raise SetupError("Бот уже запущен в другом месте. Остановите его и повторите настройку.") from None
-        raise SetupError(f"Telegram вернул ошибку {exc.code}. Попробуйте позже.") from None
+            raise SetupError(
+                "Бот уже запущен в другом месте. Остановите его и повторите настройку.",
+                status_code=409,
+            ) from None
+        raise SetupError(f"Telegram вернул ошибку {exc.code}. Попробуйте позже.", status_code=exc.code) from None
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         raise SetupError("Не удалось связаться с Telegram. Проверьте интернет и повторите попытку.") from None
-    if not result.get("ok"):
+    if not isinstance(result, dict) or not result.get("ok"):
         raise SetupError("Telegram не выполнил запрос. Попробуйте повторить настройку.")
     return result.get("result")
 
@@ -94,8 +102,10 @@ def _extract_start_candidate(
     user = message.get("from") or {}
     cmd_parts = (message.get("text") or "").split(maxsplit=1)[0:1]
     command = cmd_parts[0].split("@", 1)[0] if cmd_parts else ""
+    msg_date = message.get("date")
     if (
-        message.get("date", 0) < started
+        type(msg_date) is not int
+        or msg_date < started
         or chat.get("type") != "private"
         or user.get("is_bot")
         or not user.get("id")
@@ -141,6 +151,29 @@ def _confirm_owner_candidate(
     return None
 
 
+def _is_fatal_setup_error(exc: SetupError) -> bool:
+    return exc.status_code in (401, 409) or "отклонил токен" in str(exc) or "уже запущен" in str(exc)
+
+
+def _match_owner_from_updates(
+    token: str,
+    updates: list[Any],
+    *,
+    started: int,
+    seen_update_ids: set[int],
+    expected_username: str | None,
+) -> tuple[int | None, bool]:
+    prev_seen = len(seen_update_ids)
+    for update in updates:
+        candidate = _extract_start_candidate(update, started=started, seen_update_ids=seen_update_ids)
+        if candidate is None:
+            continue
+        owner_id = _confirm_owner_candidate(token, *candidate, expected_username=expected_username)
+        if owner_id is not None:
+            return owner_id, False
+    return None, bool(updates) and len(seen_update_ids) == prev_seen
+
+
 def identify_owner(token: str, username: str, *, timeout: float = 180, expected_username: str | None = None) -> int | None:
     from wizard_ui import clear, panel
 
@@ -160,6 +193,7 @@ def identify_owner(token: str, username: str, *, timeout: float = 180, expected_
     started = int(time.time()) - 60
     deadline = time.monotonic() + timeout
     seen_update_ids: set[int] = set()
+    warned_stale_batch = False
     while time.monotonic() < deadline:
         if _poll_escape_pressed():
             return None
@@ -167,20 +201,22 @@ def identify_owner(token: str, username: str, *, timeout: float = 180, expected_
         try:
             updates = api_call(token, "getUpdates", {"timeout": 2, "allowed_updates": '["message"]'})
         except SetupError as exc:
-            err_text = str(exc)
-            if "отклонил токен" in err_text or "уже запущен" in err_text:
+            if _is_fatal_setup_error(exc):
                 raise
             time.sleep(1)
             continue
         if not isinstance(updates, list):
             time.sleep(1)
             continue
-        for update in updates:
-            candidate = _extract_start_candidate(update, started=started, seen_update_ids=seen_update_ids)
-            if candidate is None:
-                continue
-            owner_id = _confirm_owner_candidate(token, *candidate, expected_username=expected_username)
-            if owner_id is not None:
-                return owner_id
+        owner_id, all_seen = _match_owner_from_updates(
+            token, updates, started=started, seen_update_ids=seen_update_ids, expected_username=expected_username
+        )
+        if owner_id is not None:
+            return owner_id
+        if all_seen:
+            if not warned_stale_batch and len(updates) >= 100:
+                print("  В очереди Telegram скопилось >=100 старых сообщений; подождём немного перед повтором.")
+                warned_stale_batch = True
+            time.sleep(1.5)
     print("  Время ожидания истекло. Повторите настройку, когда будете готовы.")
     return None

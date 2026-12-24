@@ -119,7 +119,7 @@ def test_identify_owner_does_not_confirm_pending_updates_via_offset(monkeypatch)
             return {}
         if method == "getUpdates":
             poll_params.append(dict(params or {}))
-            return updates if len(poll_params) == 1 else updates
+            return updates
         return {}
 
     monkeypatch.setattr(owner_setup, "api_call", api)
@@ -197,3 +197,67 @@ def test_extract_start_candidate_rejects_bool_update_id() -> None:
     candidate = owner_setup._extract_start_candidate(update, started=now, seen_update_ids=seen)
     assert candidate is not None
     assert seen == set()
+
+
+def test_setup_error_status_code_and_malformed_json_guards(monkeypatch):
+    import io
+
+    err = owner_setup.SetupError("custom auth text", status_code=401)
+    assert err.status_code == 401
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        owner_setup.urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: _FakeResp(b"[]"),
+    )
+    with pytest.raises(owner_setup.SetupError):
+        owner_setup.api_call("123:tok", "getMe")
+
+    now = int(time.time())
+    assert (
+        owner_setup._extract_start_candidate(
+            {"update_id": 99, "message": {"date": None, "chat": {"type": "private", "id": 1}, "from": {"id": 1}, "text": "/start"}},
+            started=now,
+            seen_update_ids=set(),
+        )
+        is None
+    )
+
+
+def test_identify_owner_backs_off_when_batch_only_contains_seen_updates(monkeypatch):
+    now = int(time.time())
+    stale_updates = [
+        {"update_id": i, "message": {"date": now - 500, "chat": {"type": "private", "id": 1}, "from": {"id": 1}, "text": "old"}}
+        for i in range(1, 5)
+    ]
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def _api(_token, method, _params=None):
+        if method == "getWebhookInfo":
+            return {}
+        calls["n"] += 1
+        return stale_updates
+
+    clock = {"t": 0.0}
+
+    def _monotonic():
+        clock["t"] += 0.4
+        return clock["t"]
+
+    monkeypatch.setattr(owner_setup, "api_call", _api)
+    monkeypatch.setattr(owner_setup.time, "monotonic", _monotonic)
+    monkeypatch.setattr(owner_setup.time, "sleep", sleeps.append)
+    if sys.platform == "win32":
+        monkeypatch.setattr("msvcrt.kbhit", lambda: False)
+
+    assert owner_setup.identify_owner("test", "bot", timeout=1.5) is None
+    assert sleeps, "Expected backoff sleep when all returned updates were already seen"
+

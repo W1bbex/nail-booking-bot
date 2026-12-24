@@ -182,7 +182,7 @@ def _wait_preview_health(process: subprocess.Popen[bytes], address: str) -> None
         try:
             with urllib.request.urlopen(address + "/api/health", timeout=0.5) as response:
                 health = json.load(response)
-            if health.get("service") == "nail-booking-bot" and health.get("dev_mode") is True:
+            if isinstance(health, dict) and health.get("service") == "nail-booking-bot" and health.get("dev_mode") is True:
                 webbrowser.open(address + "/miniapp/")
                 return
         except (OSError, ValueError):

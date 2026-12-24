@@ -210,6 +210,34 @@ def attach_telegram_readiness_hooks(
     return _on_polling_done
 
 
+async def _cleanup_failed_candidate_bot(
+    candidate_bot: Bot | None,
+    target_app: Any,
+    *,
+    reason: str = "",
+) -> None:
+    if candidate_bot is not None:
+        try:
+            await candidate_bot.session.close()
+        except Exception as close_err:
+            suffix = f" on {reason}" if reason else ""
+            logger.warning(f"Error closing candidate bot session{suffix}: {close_err}")
+    target_app.state.bot = None
+    target_app.state.telegram_ready = False
+
+
+async def _wait_retry_backoff(stop_event: asyncio.Event | None, delay: float) -> bool:
+    """Sleep for retry backoff or return True if stop_event fired."""
+    if stop_event is None:
+        await asyncio.sleep(delay)
+        return False
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=delay)
+        return True
+    except TimeoutError:
+        return False
+
+
 async def start_telegram_polling_with_retry(
     target_app: Any,
     bot_token: str,
@@ -253,28 +281,19 @@ async def start_telegram_polling_with_retry(
             )
             bot_task.add_done_callback(on_polling_done)
             return candidate_bot, dp, bot_task
+        except asyncio.CancelledError:
+            await _cleanup_failed_candidate_bot(candidate_bot, target_app, reason="cancel")
+            raise
         except Exception as bot_err:
             last_err = bot_err
-            if candidate_bot is not None:
-                try:
-                    await candidate_bot.session.close()
-                except Exception as close_err:
-                    logger.warning(f"Error closing candidate bot session: {close_err}")
-            target_app.state.bot = None
-            target_app.state.telegram_ready = False
+            await _cleanup_failed_candidate_bot(candidate_bot, target_app)
             logger.error(
                 f"Failed to start Telegram Bot polling (attempt {attempt}/{attempts}): {bot_err}"
             )
-            if attempt < attempts:
-                delay = base_retry_delay * (2 ** (attempt - 1))
-                if stop_event is not None:
-                    try:
-                        await asyncio.wait_for(stop_event.wait(), timeout=delay)
-                        return None, None, None
-                    except TimeoutError:
-                        pass
-                else:
-                    await asyncio.sleep(delay)
+            if attempt < attempts and await _wait_retry_backoff(
+                stop_event, base_retry_delay * (2 ** (attempt - 1))
+            ):
+                return None, None, None
 
     raise RuntimeError(
         f"Failed to start Telegram Bot polling after {attempts} attempts: {last_err}"
@@ -329,7 +348,7 @@ async def _start_bot_if_configured(
     if is_dummy_token:
         logger.warning(
             "Demo BOT_TOKEN detected in .env. "
-            "Running in standalone Local Web / Mini App mode (http://127.0.0.1:8080). "
+            f"Running in standalone Local Web / Mini App mode (http://{settings.host}:{settings.port}). "
             "To connect live Telegram, specify a real token from @BotFather in .env"
         )
         return None, None, None, False
@@ -391,6 +410,11 @@ async def _shutdown_services(
             await bot.session.close()
         except Exception as close_err:
             logger.warning(f"Error closing bot session: {close_err}")
+    from core.backup import BACKUP_IO_LOCK
+
+    # Ensure any in-flight backup worker thread finishes reading SQLite before close_db()
+    await asyncio.to_thread(BACKUP_IO_LOCK.acquire)
+    BACKUP_IO_LOCK.release()
     await close_db()
     lock.release()
 
@@ -400,6 +424,14 @@ async def main() -> None:
     if not lock.acquire():
         logger.error("Another instance of nail-booking-bot is already running. Exiting.")
         sys.exit(0)
+
+    stop_event = asyncio.Event()
+
+    def _on_shutdown_signal() -> None:
+        logger.info("Shutdown signal received. Finalizing gracefully...")
+        stop_event.set()
+
+    _register_shutdown_signals(asyncio.get_running_loop(), _on_shutdown_signal)
 
     server, server_task = _start_uvicorn_server()
     if not await wait_for_db_ready(server_task, db_ready_event):
@@ -412,14 +444,6 @@ async def main() -> None:
             logger.critical("Web server stopped before database initialization completed.")
         lock.release()
         sys.exit(1)
-
-    stop_event = asyncio.Event()
-
-    def _on_shutdown_signal() -> None:
-        logger.info("Shutdown signal received. Finalizing gracefully...")
-        stop_event.set()
-
-    _register_shutdown_signals(asyncio.get_running_loop(), _on_shutdown_signal)
 
     bot, _dp, bot_task, startup_failed = await _start_bot_if_configured(stop_event)
 
