@@ -66,7 +66,7 @@
    ```dotenv
    BOT_TOKEN=123456789:AA...
    ```
-2. Поднимите HTTPS-туннель (например, Cloudflare Tunnel или `ngrok http 8080`) и укажите адрес в `config.json` (`public_url`).
+2. Поднимите HTTPS-туннель (например, Cloudflare Tunnel или `ngrok http 8080`) и укажите адрес в `data/config.json` (`public_url`; если его нет, используется корневой `config.json` / шаблон `config.example.json`).
 3. Настройте кнопку меню у `@BotFather` командой `/setmenubutton`, указав адрес Mini App.
 
 ## Разработка и проверка

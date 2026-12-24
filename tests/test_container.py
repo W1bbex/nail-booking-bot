@@ -186,3 +186,15 @@ def test_compose_prepares_volume_permissions_and_alembic_percent_path_and_active
     finally:
         conn.close()
 
+
+def test_dockerignore_excludes_local_config_sqlite_and_test_artifacts():
+    lines = [
+        line.strip()
+        for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert "..env.*" not in lines
+    for pattern in ("config.json", "*.sqlite*", ".coverage", "tests/", ".github/"):
+        assert pattern in lines
+
+

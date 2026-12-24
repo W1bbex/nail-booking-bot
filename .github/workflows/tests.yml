@@ -44,6 +44,16 @@ jobs:
       run: |
         ruff check .
 
+    - name: Check Mini App JS syntax
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Validate Mini App scripts
+      shell: bash
+      run: |
+        for f in miniapp/*.js; do node --check "$f"; done
+
     - name: Typecheck with mypy
       run: |
         mypy core api handlers notifiers ui bot.py console_mouse.py launcher.py owner_setup.py setup_wizard.py wizard_ui.py
