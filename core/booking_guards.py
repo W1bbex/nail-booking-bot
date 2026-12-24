@@ -30,9 +30,9 @@ from core.models import (
     User,
     to_money,
 )
-from core.schedule_service import get_masters_sorted_by_daily_load
+from core.schedule_service import get_free_active_masters
 from core.security import canonical_phone_digits, normalize_phone
-from core.slot_service import DST_INTERVAL_ERROR, OUTSIDE_HOURS_ERROR, get_available_slots
+from core.slot_service import DST_INTERVAL_ERROR, OUTSIDE_HOURS_ERROR, resolve_booking_interval_end
 from core.sqlite_errors import (
     is_active_slot_integrity_error as is_active_slot_integrity_error,
 )
@@ -254,6 +254,7 @@ async def resolve_booking_master(
     booking_date: date,
     start_time: time,
     *,
+    end_time: time | None = None,
     ignore_lead_time: bool,
     exclude_master_ids: Sequence[int] | None = None,
     exclude_booking_id: int | None = None,
@@ -262,23 +263,20 @@ async def resolve_booking_master(
     is_any_master = not master_id
     excluded_set = set(exclude_master_ids or ())
     if not master_id:
-        all_masters = await get_masters_sorted_by_daily_load(session, booking_date)
-        st_str = start_time.strftime("%H:%M")
-        now_override = now_salon or get_salon_now()
-        for cand in all_masters:
-            if cand.id in excluded_set:
-                continue
-            cand_slots = await get_available_slots(
-                session=session,
-                master_id=cand.id,
-                service_id=service_id,
-                target_date=booking_date,
-                now_override=now_override,
-                ignore_lead_time=ignore_lead_time,
-                exclude_booking_id=exclude_booking_id,
-            )
-            if any(s["start_time"] == st_str for s in cand_slots):
-                return cand, True
+        eff_end_time = end_time
+        if eff_end_time is None:
+            service = await load_active_service(session, service_id)
+            eff_end_time = resolve_booking_interval_end(booking_date, start_time, service.duration_minutes)
+        free_masters = await get_free_active_masters(
+            session,
+            booking_date,
+            start_time,
+            eff_end_time,
+            exclude_ids=list(excluded_set) if excluded_set else None,
+            exclude_booking_id=exclude_booking_id,
+        )
+        if free_masters:
+            return free_masters[0], True
         raise BookingConflictError("На выбранное время нет свободных мастеров")
 
     master = (

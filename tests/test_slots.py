@@ -572,3 +572,35 @@ def test_classify_slot_conflict_precedence():
     assert _classify_slot_conflict(time(13, 0), time(14, 0), [booking], [blk], None) == "break"
     assert _classify_slot_conflict(time(15, 0), time(16, 0), [], [], {time(15, 0)}) == "booked"
     assert _classify_slot_conflict(time(16, 0), time(17, 0), [booking], [blk], {time(15, 0)}) is None
+
+
+@pytest.mark.asyncio
+async def test_any_master_booking_avoids_full_day_get_available_slots(db_session, monkeypatch):
+    from core import booking_guards
+    from core.config import get_salon_now
+    from core.schedule_service import block_time_interval
+    from tests.booking_helpers import create_booking
+
+    target_date = get_salon_now().date() + timedelta(days=4)
+    await block_time_interval(
+        db_session, master_id=1, block_date=target_date, start_time=time(12, 0), end_time=time(14, 0), reason="Обед"
+    )
+
+    def _forbidden_full_scan(*_args, **_kwargs):
+        raise AssertionError("resolve_booking_master must not call full-day get_available_slots")
+
+    if hasattr(booking_guards, "get_available_slots"):
+        monkeypatch.setattr(booking_guards, "get_available_slots", _forbidden_full_scan)
+
+    res = await create_booking(
+        db_session,
+        999000505,
+        "Любой Клиент",
+        "+79990005505",
+        master_id=0,
+        service_id=1,
+        booking_date=target_date,
+        start_time=time(12, 0),
+    )
+    assert res.booking.master_id == 2
+

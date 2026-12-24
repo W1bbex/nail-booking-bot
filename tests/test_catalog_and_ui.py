@@ -575,7 +575,8 @@ async def test_admin_unblock_cmd_with_botname_suffix(db_session, monkeypatch):
     from unittest.mock import AsyncMock, MagicMock
 
     from core.config import get_salon_now
-    from core.schedule_service import block_time_interval, build_block_fingerprint
+    from core.models import build_block_fingerprint
+    from core.schedule_service import block_time_interval
     from handlers.admin_catalog import handle_unblock_id_cmd
 
     target_date = get_salon_now().date() + timedelta(days=3)

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from core.config import settings
-from core.schedule_service import build_block_fingerprint
+from core.models import build_block_fingerprint
 from ui.formatters import format_money
 from ui.icons import ICONS
 from ui.keyboards_common import build_pagination_row

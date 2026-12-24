@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import hashlib
 import sqlite3
 from datetime import date, datetime, time
-from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -20,6 +18,7 @@ from core.models import (
     BlockedInterval,
     Booking,
     Master,
+    build_block_fingerprint,
 )
 from core.sqlite_errors import matches_sqlite_constraint
 
@@ -279,19 +278,6 @@ async def block_all_masters_time_interval(
             f"Blocked intervals batch created for {len(created_intervals)} masters on {block_date}: {start_time}-{end_time}"
         )
         return created_intervals
-
-
-def build_block_fingerprint(interval: Any) -> str:
-    """Return a compact 12-hex-char fingerprint tying an unblock action to a specific break instance."""
-    token_part = getattr(interval, "mutation_token", None) or getattr(interval, "reason", None) or ""
-    raw = (
-        f"{getattr(interval, 'master_id', 0)}|"
-        f"{interval.booking_date.isoformat()}|"
-        f"{interval.start_time.strftime('%H:%M')}|"
-        f"{interval.end_time.strftime('%H:%M')}|"
-        f"{token_part}"
-    )
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
 async def get_blocked_interval_by_id(

@@ -398,6 +398,7 @@ async def client_reassign_booking_from_request(
             request.service_id,
             booking_date,
             start_time,
+            end_time=end_time,
             ignore_lead_time=False,
             exclude_master_ids=declined_ids,
             exclude_booking_id=booking.id,

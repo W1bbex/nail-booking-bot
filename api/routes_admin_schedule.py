@@ -16,11 +16,10 @@ from api.schemas import (
 from core.analytics_service import calculate_schedule_stats
 from core.config import get_salon_now
 from core.database import get_db
-from core.models import User
+from core.models import User, build_block_fingerprint
 from core.schedule_service import (
     block_all_masters_time_interval,
     block_time_interval,
-    build_block_fingerprint,
     get_day_schedule,
     unblock_time_interval,
 )

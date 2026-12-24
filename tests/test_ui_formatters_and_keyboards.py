@@ -197,7 +197,7 @@ def test_admin_keyboards_paginate_beyond_page_size():
     assert "admin_srv:25" in callbacks_p1
     assert "admin:services:0" in callbacks_p1
 
-    from core.schedule_service import build_block_fingerprint
+    from core.models import build_block_fingerprint
 
     blocks = [
         SimpleNamespace(

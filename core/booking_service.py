@@ -189,6 +189,7 @@ async def create_booking_from_request(
             request.service_id,
             booking_date,
             start_time,
+            end_time=end_time,
             ignore_lead_time=options.ignore_lead_time,
             now_salon=now_salon,
         )

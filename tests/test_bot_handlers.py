@@ -12,8 +12,8 @@ from sqlalchemy import select
 
 from core.booking_service import cancel_booking
 from core.config import get_salon_now, settings
-from core.models import BlockedInterval, Booking, BookingMessage, Master, NotificationOutbox
-from core.schedule_service import block_time_interval, build_block_fingerprint
+from core.models import BlockedInterval, Booking, BookingMessage, Master, NotificationOutbox, build_block_fingerprint
+from core.schedule_service import block_time_interval
 from handlers import admin as admin_handler
 from handlers import admin_blocks as admin_blocks_handler
 from handlers import admin_bookings as admin_bookings_handler

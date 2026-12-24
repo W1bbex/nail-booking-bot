@@ -335,8 +335,7 @@ async def test_admin_blocks_unblock_lifecycle_and_callback_validation(
 ) -> None:
     from sqlalchemy import select
 
-    from core.models import BlockedInterval
-    from core.schedule_service import build_block_fingerprint
+    from core.models import BlockedInterval, build_block_fingerprint
 
     monkeypatch.setattr(settings, "admin_telegram_ids", [ADMIN_ID])
     _patch_sessions(monkeypatch, db_session)

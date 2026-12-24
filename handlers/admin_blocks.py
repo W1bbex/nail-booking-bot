@@ -14,9 +14,9 @@ from core.config import get_salon_now, settings
 from core.database import get_session
 from core.exceptions import BookingConflictError, EntityNotFoundError
 from core.logger import setup_logger
+from core.models import build_block_fingerprint
 from core.schedule_service import (
     block_time_interval,
-    build_block_fingerprint,
     get_blocked_interval_by_id,
     get_blocked_intervals,
     unblock_time_interval,
