@@ -21,6 +21,7 @@ from core.config import (
     salon_local_to_utc,
     settings,
 )
+from core.exceptions import DomainError
 from core.logger import setup_logger
 from core.models import (
     ACTIVE_BOOKING_STATUSES,
@@ -41,14 +42,14 @@ def resolve_booking_interval_end(target_date: date, start_time: time, minutes: i
     duration = timedelta(minutes=minutes)
     end = datetime.combine(target_date, start_time) + duration
     if minutes <= 0 or end.date() != target_date:
-        raise ValueError(OUTSIDE_HOURS_ERROR)
+        raise DomainError(OUTSIDE_HOURS_ERROR)
     for point in (start_time, end.time()):
         if not is_valid_salon_local_datetime(target_date, point):
-            raise ValueError(DST_INTERVAL_ERROR)
+            raise DomainError(DST_INTERVAL_ERROR)
         if salon_local_to_utc(target_date, point) != salon_local_to_utc(target_date, point, fold=1):
-            raise ValueError(DST_INTERVAL_ERROR)
+            raise DomainError(DST_INTERVAL_ERROR)
     if salon_local_to_utc(target_date, end.time()) - salon_local_to_utc(target_date, start_time) != duration:
-        raise ValueError(DST_INTERVAL_ERROR)
+        raise DomainError(DST_INTERVAL_ERROR)
     return end.time()
 
 
@@ -66,7 +67,7 @@ def _resolve_slot_query_context(
 ) -> datetime | None:
     step_minutes = int(settings.booking.get("slot_step_minutes", 30))
     if step_minutes <= 0:
-        raise ValueError("Шаг слота (slot_step_minutes) должен быть больше 0")
+        raise DomainError("Шаг слота (slot_step_minutes) должен быть больше 0")
 
     current_dt = now_override or get_salon_now()
     horizon_days = int(settings.booking.get("horizon_days", 14))
@@ -122,7 +123,7 @@ def _calculate_master_slots(
     end_hour = int(settings.booking.get("work_end_hour", 21))
     step_minutes = int(settings.booking.get("slot_step_minutes", 30))
     if step_minutes <= 0:
-        raise ValueError("Шаг слота (slot_step_minutes) должен быть больше 0")
+        raise DomainError("Шаг слота (slot_step_minutes) должен быть больше 0")
 
     duration_minutes = service.duration_minutes
     earliest_utc = _compute_earliest_slot_utc(current_dt, ignore_lead_time=ignore_lead_time)

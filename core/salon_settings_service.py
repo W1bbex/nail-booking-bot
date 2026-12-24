@@ -11,6 +11,7 @@ from typing import Any
 
 import core.config as core_config
 from core.config import get_salon_timezone, settings
+from core.exceptions import DomainError
 from core.logger import setup_logger
 
 logger = setup_logger("salon_settings_service")
@@ -22,7 +23,7 @@ _WORKING_HOURS_RANGE_RE = re.compile(
 )
 
 
-class SalonSettingsConflictError(ValueError):
+class SalonSettingsConflictError(DomainError):
     """Raised when salon settings were modified concurrently before a save."""
 
 
@@ -62,9 +63,9 @@ def _extract_target_booking_hours(
     start_h = cur_start if raw_start is None else raw_start
     end_h = cur_end if raw_end is None else raw_end
     if type(start_h) is not int or type(end_h) is not int:
-        raise ValueError("Часы работы должны быть целыми числами")
+        raise DomainError("Часы работы должны быть целыми числами")
     if start_h < 0 or start_h > 23 or end_h < 1 or end_h > 23 or start_h >= end_h:
-        raise ValueError("Час открытия должен быть меньше часа закрытия (0–23)")
+        raise DomainError("Час открытия должен быть меньше часа закрытия (0–23)")
     return start_h, end_h
 
 
@@ -75,7 +76,10 @@ def _prepare_salon_settings_update(
     payload = dict(salon_data)
     expected_version = payload.pop("expected_version", None)
     if "timezone" in payload:
-        get_salon_timezone(payload["timezone"])
+        try:
+            get_salon_timezone(payload["timezone"])
+        except ValueError as exc:
+            raise DomainError(str(exc)) from exc
     if expected_version is not None:
         current_version = compute_salon_settings_version(settings.salon, settings.booking)
         if str(expected_version).strip() != current_version:
@@ -98,8 +102,9 @@ def _write_salon_config_file(
     if target_path.is_file():
         with open(target_path, encoding="utf-8") as f:
             loaded = json.load(f)
-            if isinstance(loaded, dict):
-                raw_config = loaded
+            if not isinstance(loaded, dict):
+                raise ValueError("Корень config.json должен быть JSON-объектом")
+            raw_config = loaded
     raw_config["salon"] = new_salon
     if new_booking is not None:
         existing_booking = raw_config.get("booking")
@@ -156,3 +161,19 @@ def update_salon_settings(
             logger.error(f"Failed to persist salon settings to config.json: {e}")
             raise
         return dict(new_salon)
+
+
+def restore_salon_settings(
+    prev_salon: dict[str, Any],
+    prev_booking: dict[str, Any],
+    config_path: Path | None = None,
+) -> None:
+    """Restore previously saved salon and booking settings after a failed DB timezone rebase."""
+    target_path = config_path or core_config.CONFIG_PATH
+    if config_path is None and core_config.is_local_preview_enabled() and target_path.name != "preview_config.json":
+        target_path = core_config.DATA_DIR / "preview_config.json"
+    with _settings_lock:
+        _write_salon_config_file(target_path, dict(prev_salon), dict(prev_booking))
+        settings.salon = dict(prev_salon)
+        settings.booking = dict(prev_booking)
+        logger.warning("Restored previous salon settings after failed timezone deadline rebase")

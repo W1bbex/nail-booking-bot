@@ -58,22 +58,22 @@ class BookingPayloadBase(BaseModel):
 
 
 class BookingCreateRequest(BookingPayloadBase):
-    expected_price: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    expected_price: float | None = Field(default=None, ge=0.0, le=99999999.99, allow_inf_nan=False)
     expected_duration_minutes: int | None = Field(default=None, ge=15, le=360)
 
 
 class AdminManualBookingRequest(BookingPayloadBase):
     comment: str | None = Field(default="Создано администратором через Mini App", max_length=500)
-    expected_price: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    expected_price: float | None = Field(default=None, ge=0.0, le=99999999.99, allow_inf_nan=False)
     expected_duration_minutes: int | None = Field(default=None, ge=15, le=360)
 
 
 class BlockIntervalRequest(BaseModel):
-    master_id: int
+    master_id: int = Field(ge=0)
     date: str  # YYYY-MM-DD
     start_time: str  # HH:MM
     end_time: str  # HH:MM
-    reason: str | None = "Технический перерыв"
+    reason: str | None = Field(default="Технический перерыв", max_length=160)
 
 
 class ServiceCreateRequest(BaseModel):
@@ -81,21 +81,21 @@ class ServiceCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     description: str | None = None
     duration_minutes: int = Field(default=60, ge=15, le=360)
-    price: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    price: float = Field(default=0.0, ge=0.0, le=99999999.99, allow_inf_nan=False)
     is_active: bool = True
 
 
 class ServiceUpdateRequest(BaseModel):
-    category: str | None = Field(None, max_length=80)
-    name: str | None = Field(None, max_length=160)
+    category: str | None = Field(None, min_length=1, max_length=80)
+    name: str | None = Field(None, min_length=1, max_length=160)
     description: str | None = None
     duration_minutes: int | None = Field(None, ge=15, le=360)
-    price: float | None = Field(None, ge=0.0, allow_inf_nan=False)
+    price: float | None = Field(None, ge=0.0, le=99999999.99, allow_inf_nan=False)
     is_active: bool | None = None
 
 
 class UpdatePriceRequest(BaseModel):
-    price: float = Field(..., gt=0, allow_inf_nan=False)
+    price: float = Field(..., ge=0.0, le=99999999.99, allow_inf_nan=False)
 
 
 class MasterCreateRequest(BaseModel):
@@ -108,7 +108,7 @@ class MasterCreateRequest(BaseModel):
 
 
 class MasterUpdateRequest(BaseModel):
-    full_name: str | None = Field(None, max_length=120)
+    full_name: str | None = Field(None, min_length=1, max_length=120)
     specialization: str | None = Field(None, max_length=200)
     experience_years: int | None = Field(None, ge=0, le=50)
     is_active: bool | None = None

@@ -11,7 +11,12 @@ from sqlalchemy.orm import selectinload
 from core.catalog_service import get_all_masters
 from core.config import get_salon_now, settings
 from core.db_transactions import date_lock_key, serializable_write
-from core.exceptions import BookingConflictError, EntityNotFoundError
+from core.exceptions import (
+    BookingConflictError,
+    DomainError,
+    DomainPermissionError,
+    EntityNotFoundError,
+)
 from core.logger import setup_logger
 from core.models import (
     ACTIVE_BOOKING_STATUSES,
@@ -135,14 +140,14 @@ def _validate_block_request(
     now_override: datetime | None,
 ) -> None:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Блокировка времени доступна только администраторам")
+        raise DomainPermissionError("Блокировка времени доступна только администраторам")
     if start_time >= end_time:
-        raise ValueError("Время начала блокировки должно быть раньше времени окончания")
+        raise DomainError("Время начала блокировки должно быть раньше времени окончания")
     now_dt = now_override or get_salon_now()
     if block_date < now_dt.date():
-        raise ValueError("Нельзя установить перерыв на прошедшую дату")
+        raise DomainError("Нельзя установить перерыв на прошедшую дату")
     if block_date == now_dt.date() and end_time <= now_dt.time():
-        raise ValueError("Нельзя установить перерыв в прошедшем времени")
+        raise DomainError("Нельзя установить перерыв в прошедшем времени")
 
 
 async def _ensure_master_interval_free(
@@ -166,7 +171,7 @@ async def _ensure_master_interval_free(
         )
     ).scalars().first()
     if existing_block:
-        raise ValueError(
+        raise DomainError(
             f"{owner_label.capitalize()} уже установлен перерыв на это время "
             f"({existing_block.start_time.strftime('%H:%M')} — {existing_block.end_time.strftime('%H:%M')})"
         )
@@ -184,7 +189,7 @@ async def _ensure_master_interval_free(
     ).scalars().first()
     if conflict:
         prefix = f"у мастера {master_name}" if master_name else "на это время"
-        raise ValueError(
+        raise DomainError(
             f"Невозможно заблокировать интервал: {prefix} уже есть активная запись #{conflict.id} "
             f"({conflict.client_name})"
         )
@@ -219,7 +224,11 @@ async def block_time_interval(
     async with serializable_write(session, keys=(date_lock_key(block_date),)):
         master = (
             await session.execute(
-                select(Master).where(Master.id == master_id, Master.archived_at.is_(None))
+                select(Master).where(
+                    Master.id == master_id,
+                    Master.is_active.is_(True),
+                    Master.archived_at.is_(None),
+                )
             )
         ).scalar_one_or_none()
         if not master:
@@ -254,7 +263,7 @@ async def block_all_masters_time_interval(
     async with serializable_write(session, keys=(date_lock_key(block_date),)):
         masters = await get_all_masters(session, include_inactive=False)
         if not masters:
-            raise ValueError("Нет активных мастеров для блокировки времени")
+            raise DomainError("Нет активных мастеров для блокировки времени")
 
         # Validate all masters first to guarantee transactional atomicity
         for m in masters:
@@ -301,7 +310,7 @@ async def unblock_time_interval(
     expected_token: str | None = None,
 ) -> BlockedInterval:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Разблокировка времени доступна только администраторам")
+        raise DomainPermissionError("Разблокировка времени доступна только администраторам")
 
     peek_date = expected_date
     if peek_date is None:

@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.db_transactions import serializable_write
-from core.exceptions import EntityNotFoundError
+from core.exceptions import DomainError, DomainPermissionError, EntityNotFoundError
 from core.logger import setup_logger
 from core.master_binding_service import commit_master_telegram_binding
 from core.models import (
@@ -63,13 +63,13 @@ async def create_master(
     admin_telegram_id: int | None = None,
 ) -> Master:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Недостаточно прав администратора")
+        raise DomainPermissionError("Недостаточно прав администратора")
 
     clean_name = full_name.strip()
     if not clean_name:
-        raise ValueError("Имя мастера не может быть пустым")
+        raise DomainError("Имя мастера не может быть пустым")
     if experience_years < 0:
-        raise ValueError("Стаж мастера не может быть отрицательным")
+        raise DomainError("Стаж мастера не может быть отрицательным")
 
     clean_tg = telegram_username.strip().lstrip("@") if telegram_username else None
     master = Master(
@@ -109,7 +109,7 @@ async def _ensure_master_can_be_deactivated(session: AsyncSession, master: Maste
         )
     ).scalars().first()
     if pending_booking is not None:
-        raise ValueError(
+        raise DomainError(
             f"Невозможно деактивировать мастера «{master.full_name}»: есть неподтверждённая запись "
             f"#{pending_booking.id} на {pending_booking.booking_date.strftime('%d.%m.%Y')}. "
             "Сначала подтвердите, переназначьте или отмените её."
@@ -127,13 +127,13 @@ def _apply_master_text_fields(
     if full_name is not None:
         clean_name = full_name.strip()
         if not clean_name:
-            raise ValueError("Имя мастера не может быть пустым")
+            raise DomainError("Имя мастера не может быть пустым")
         master.full_name = clean_name
     if specialization is not None:
         master.specialization = specialization.strip()
     if experience_years is not None:
         if experience_years < 0:
-            raise ValueError("Стаж мастера не может быть отрицательным")
+            raise DomainError("Стаж мастера не может быть отрицательным")
         master.experience_years = int(experience_years)
     if telegram_username is not None:
         clean_tg = telegram_username.strip().lstrip("@")
@@ -154,7 +154,7 @@ async def update_master(
     clear_telegram_id: bool = False,
 ) -> Master:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Недостаточно прав администратора")
+        raise DomainPermissionError("Недостаточно прав администратора")
 
     async with serializable_write(session, exclusive=True):
         res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
@@ -202,7 +202,7 @@ async def toggle_master_active(
     target_active: bool | None = None,
 ) -> Master:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Недостаточно прав администратора")
+        raise DomainPermissionError("Недостаточно прав администратора")
 
     async with serializable_write(session, exclusive=True):
         res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
@@ -226,7 +226,7 @@ async def delete_master(
     admin_telegram_id: int | None = None,
 ) -> Master:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Удаление мастера доступно только администраторам")
+        raise DomainPermissionError("Удаление мастера доступно только администраторам")
 
     async with serializable_write(session, exclusive=True):
         res = await session.execute(select(Master).where(Master.id == master_id, Master.archived_at.is_(None)))
@@ -241,7 +241,7 @@ async def delete_master(
             )
         )).scalars().first()
         if active_booking:
-            raise ValueError(
+            raise DomainError(
                 f"Невозможно удалить мастера «{master.full_name}»: есть активная запись #{active_booking.id} "
                 f"на {active_booking.booking_date.strftime('%d.%m.%Y')}. Сначала отмените или завершите запись."
             )
@@ -278,19 +278,19 @@ async def create_service(
     admin_telegram_id: int | None = None,
 ) -> Service:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Недостаточно прав администратора")
+        raise DomainPermissionError("Недостаточно прав администратора")
 
     clean_name = name.strip()
     clean_category = category.strip()
     if not clean_name:
-        raise ValueError("Название услуги не может быть пустым")
+        raise DomainError("Название услуги не может быть пустым")
     if not clean_category:
-        raise ValueError("Категория услуги не может быть пустой")
+        raise DomainError("Категория услуги не может быть пустой")
     if duration_minutes <= 0:
-        raise ValueError("Длительность услуги должна быть больше 0 минут")
+        raise DomainError("Длительность услуги должна быть больше 0 минут")
     money_price = to_money(price)
     if money_price < 0:
-        raise ValueError("Цена услуги не может быть отрицательной")
+        raise DomainError("Цена услуги не может быть отрицательной")
 
     clean_desc = description.strip() if description is not None else None
     service = Service(
@@ -318,12 +318,12 @@ def _apply_service_text_fields(
     if category is not None:
         clean_cat = category.strip()
         if not clean_cat:
-            raise ValueError("Категория не может быть пустой")
+            raise DomainError("Категория не может быть пустой")
         service.category = clean_cat
     if name is not None:
         clean_name = name.strip()
         if not clean_name:
-            raise ValueError("Название услуги не может быть пустым")
+            raise DomainError("Название услуги не может быть пустым")
         service.name = clean_name
     if clear_description:
         service.description = None
@@ -352,12 +352,12 @@ def _apply_service_field_updates(
     )
     if duration_minutes is not None:
         if duration_minutes <= 0:
-            raise ValueError("Длительность услуги должна быть больше 0")
+            raise DomainError("Длительность услуги должна быть больше 0")
         service.duration_minutes = int(duration_minutes)
     if price is not None:
         money_price = to_money(price)
         if money_price < 0:
-            raise ValueError("Цена услуги не может быть отрицательной")
+            raise DomainError("Цена услуги не может быть отрицательной")
         service.price = money_price
     if is_active is not None:
         service.is_active = bool(is_active)
@@ -377,7 +377,7 @@ async def update_service(
     clear_description: bool = False,
 ) -> Service:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Недостаточно прав администратора")
+        raise DomainPermissionError("Недостаточно прав администратора")
 
     async with serializable_write(session, exclusive=True):
         res = await session.execute(select(Service).where(Service.id == service_id, Service.archived_at.is_(None)))
@@ -407,7 +407,7 @@ async def delete_service(
     admin_telegram_id: int | None = None,
 ) -> Service:
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Удаление услуги доступно только администраторам")
+        raise DomainPermissionError("Удаление услуги доступно только администраторам")
 
     async with serializable_write(session, exclusive=True):
         res = await session.execute(select(Service).where(Service.id == service_id, Service.archived_at.is_(None)))
@@ -422,7 +422,7 @@ async def delete_service(
             )
         )).scalars().first()
         if active_booking:
-            raise ValueError(
+            raise DomainError(
                 f"Невозможно удалить услугу «{service.name}»: есть активная запись #{active_booking.id} "
                 f"на {active_booking.booking_date.strftime('%d.%m.%Y')}. Сначала отмените или завершите запись."
             )
@@ -441,10 +441,10 @@ async def update_service_price(
     admin_telegram_id: int,
 ) -> Service:
     if not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Действие разрешено только администраторам")
+        raise DomainPermissionError("Действие разрешено только администраторам")
     money_price = to_money(new_price)
-    if money_price <= 0:
-        raise ValueError("Цена услуги должна быть больше нуля")
+    if money_price < 0:
+        raise DomainError("Цена услуги не может быть отрицательной")
 
     async with serializable_write(session, exclusive=True):
         res = await session.execute(
@@ -468,7 +468,7 @@ async def toggle_service_active(
     target_active: bool | None = None,
 ) -> Service:
     if not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Действие разрешено только администраторам")
+        raise DomainPermissionError("Действие разрешено только администраторам")
 
     async with serializable_write(session, exclusive=True):
         res = await session.execute(

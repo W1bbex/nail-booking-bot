@@ -18,7 +18,7 @@ from core.config import (
     salon_local_to_utc,
     settings,
 )
-from core.exceptions import BookingConflictError, EntityNotFoundError
+from core.exceptions import BookingConflictError, DomainError, EntityNotFoundError
 from core.models import (
     ACTIVE_BOOKING_STATUSES,
     BlockedInterval,
@@ -161,38 +161,38 @@ def validate_booking_time_window(
         or end_time <= start_time
         or end_time > work_end
     ):
-        raise ValueError(OUTSIDE_HOURS_ERROR)
+        raise DomainError(OUTSIDE_HOURS_ERROR)
 
     slot_step = int(settings.booking.get("slot_step_minutes", 30))
     if slot_step <= 0:
-        raise ValueError("Шаг слота (slot_step_minutes) должен быть больше 0")
+        raise DomainError("Шаг слота (slot_step_minutes) должен быть больше 0")
     offset_minutes = (start_time.hour - start_hour) * 60 + start_time.minute
     if offset_minutes < 0 or offset_minutes % slot_step != 0 or start_time.second != 0 or start_time.microsecond != 0:
-        raise ValueError(f"Время записи должно быть кратно шагу слота ({slot_step} мин)")
+        raise DomainError(f"Время записи должно быть кратно шагу слота ({slot_step} мин)")
 
     now_moscow = now_salon or get_salon_now()
     if not is_valid_salon_local_datetime(booking_date, start_time) or not is_valid_salon_local_datetime(
         booking_date, end_time
     ):
-        raise ValueError(DST_INTERVAL_ERROR)
+        raise DomainError(DST_INTERVAL_ERROR)
 
     slot_dt = datetime.combine(booking_date, start_time)
     if booking_date < now_moscow.date() or (booking_date == now_moscow.date() and slot_dt < now_moscow):
-        raise ValueError("Нельзя записаться на прошедшее время")
+        raise DomainError("Нельзя записаться на прошедшее время")
 
     if not ignore_lead_time:
         min_lead_minutes = int(settings.booking.get("min_lead_minutes", 30))
         slot_utc = salon_local_to_utc(booking_date, start_time)
         now_utc = salon_local_to_utc(now_moscow.date(), now_moscow.time(), fold=now_moscow.fold)
         if slot_utc < now_utc + timedelta(minutes=min_lead_minutes):
-            raise ValueError(
+            raise DomainError(
                 f"Запись возможна минимум за {min_lead_minutes} минут до визита"
             )
 
     horizon_days = int(settings.booking.get("horizon_days", 14))
     max_booking_date = now_moscow.date() + timedelta(days=horizon_days)
     if booking_date > max_booking_date:
-        raise ValueError(
+        raise DomainError(
             f"Запись доступна максимум на {horizon_days} дней вперед (до {max_booking_date.strftime('%d.%m.%Y')})"
         )
 
@@ -360,7 +360,7 @@ async def get_or_update_client_user(
         and clean_phone
         and canonical_phone_digits(user.phone) != canonical_phone_digits(clean_phone)
     ):
-        raise ValueError("Конфликт виртуального профиля клиента: номер телефона не совпадает")
+        raise DomainError("Конфликт виртуального профиля клиента: номер телефона не совпадает")
 
     # Protect admin and master profiles from being overwritten with client details
     if not settings.is_admin(user.telegram_id) and user.role not in ("admin", "master"):

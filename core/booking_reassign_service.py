@@ -30,7 +30,12 @@ from core.booking_guards import (
 from core.booking_service import BookingMutationResult, BookingRequest, MasterActionResult
 from core.config import get_salon_now, settings
 from core.db_transactions import booking_record_write
-from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
+from core.exceptions import (
+    BookingConflictError,
+    DomainError,
+    DomainPermissionError,
+    EntityNotFoundError,
+)
 from core.logger import setup_logger
 from core.models import Booking, Master, NotificationOutbox, Service, User, to_money
 from core.schedule_service import get_free_active_masters
@@ -136,12 +141,12 @@ async def client_accept_any_master(
 
 def _validate_admin_reassign_window(booking: Booking, current: datetime) -> None:
     if booking.status not in ("pending", "confirmed", "awaiting_client_choice"):
-        raise ValueError(f"Невозможно переназначить запись в статусе '{booking.status}'")
+        raise DomainError(f"Невозможно переназначить запись в статусе '{booking.status}'")
     if booking.status in ("pending", "awaiting_client_choice"):
         if datetime.combine(booking.booking_date, booking.start_time) <= current:
-            raise ValueError("Нельзя подтвердить и переназначить просроченную заявку после времени её начала")
+            raise DomainError("Нельзя подтвердить и переназначить просроченную заявку после времени её начала")
     elif datetime.combine(booking.booking_date, booking.end_time) <= current:
-        raise ValueError("Нельзя переназначить визит после времени его окончания")
+        raise DomainError("Нельзя переназначить визит после времени его окончания")
 
 
 async def _commit_admin_reassign(
@@ -249,9 +254,9 @@ def _validate_reassign_preconditions(
     if not booking.client_user or booking.client_user.telegram_id != client_telegram_id:
         raise DomainPermissionError("Вы можете изменить только свою собственную запись")
     if booking.status != "awaiting_client_choice":
-        raise ValueError("Запись больше не ожидает выбора другого мастера")
+        raise DomainError("Запись больше не ожидает выбора другого мастера")
     if is_deadline_expired(booking.client_reassign_deadline, booking.deadline_tz, now_salon=now_salon):
-        raise ValueError("Время на выбор другого мастера истекло")
+        raise DomainError("Время на выбор другого мастера истекло")
     return booking
 
 

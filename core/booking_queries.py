@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.sql.elements import ColumnElement
 
 from core.db_transactions import close_readonly_sqlite_transaction
+from core.exceptions import DomainError
 from core.models import Booking, User
 from core.security import canonical_phone_digits, deterministic_virtual_telegram_id, normalize_phone
 
@@ -29,7 +30,7 @@ async def _allocate_virtual_telegram_id(
             return candidate_id
         if target_digits and canonical_phone_digits(holder.phone or "") == target_digits:
             return holder.telegram_id
-    raise ValueError("Не удалось выделить уникальный виртуальный ID клиента")
+    raise DomainError("Не удалось выделить уникальный виртуальный ID клиента")
 
 
 async def resolve_manual_client_telegram_id(session: AsyncSession, phone: str) -> int:

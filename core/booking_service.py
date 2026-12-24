@@ -37,7 +37,12 @@ from core.db_transactions import (
     date_lock_key,
     serializable_write,
 )
-from core.exceptions import BookingConflictError, DomainPermissionError, EntityNotFoundError
+from core.exceptions import (
+    BookingConflictError,
+    DomainError,
+    DomainPermissionError,
+    EntityNotFoundError,
+)
 from core.logger import setup_logger
 from core.models import (
     ACTIVE_BOOKING_STATUSES,
@@ -260,10 +265,10 @@ async def cancel_booking(
             raise EntityNotFoundError("Запись не найдена")
 
         if booking.status in ["cancelled_by_client", "cancelled_by_admin"]:
-            raise ValueError("Запись уже была отменена ранее")
+            raise DomainError("Запись уже была отменена ранее")
 
         if booking.status == "completed":
-            raise ValueError("Нельзя отменить уже завершённый визит")
+            raise DomainError("Нельзя отменить уже завершённый визит")
 
         if expected_version is not None and build_booking_version_token(booking) != expected_version:
             raise BookingConflictError(
@@ -279,7 +284,7 @@ async def cancel_booking(
 
             cancel_block_reason = get_client_cancel_block_reason(booking)
             if cancel_block_reason is not None:
-                raise ValueError(cancel_block_reason)
+                raise DomainError(cancel_block_reason)
 
             booking.status = "cancelled_by_client"
 
@@ -325,10 +330,10 @@ async def confirm_booking(
             return BookingMutationResult(booking=booking, outbox_id=None, changed=False)
 
         if booking.status != "pending":
-            raise ValueError(f"Невозможно подтвердить запись в статусе '{booking.status}'")
+            raise DomainError(f"Невозможно подтвердить запись в статусе '{booking.status}'")
 
         if datetime.combine(booking.booking_date, booking.start_time) <= get_salon_now():
-            raise ValueError("Нельзя подтвердить просроченную запись после времени её начала")
+            raise DomainError("Нельзя подтвердить просроченную запись после времени её начала")
 
         confirmed_at = next_confirmed_at(booking.confirmed_at)
         booking.status = "confirmed"
@@ -372,10 +377,10 @@ async def complete_booking(
             raise EntityNotFoundError("Запись не найдена")
 
         if booking.status not in ("confirmed", "pending"):
-            raise ValueError(f"Невозможно завершить запись в статусе '{booking.status}'")
+            raise DomainError(f"Невозможно завершить запись в статусе '{booking.status}'")
 
         if datetime.combine(booking.booking_date, booking.start_time) > get_salon_now():
-            raise ValueError("Нельзя завершить визит раньше времени его начала")
+            raise DomainError("Нельзя завершить визит раньше времени его начала")
 
         booking.status = "completed"
         outbox_entry: NotificationOutbox | None = None

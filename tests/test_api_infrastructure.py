@@ -28,26 +28,35 @@ def test_get_bot_returns_none_when_app_state_empty():
 
 @pytest.mark.asyncio
 async def test_global_exception_handlers():
+    from core.exceptions import DomainError, DomainPermissionError
+
     test_app = FastAPI()
-    # Import exception handlers from main app
     for exc_class, handler in app.exception_handlers.items():
         test_app.add_exception_handler(exc_class, handler)
 
     @test_app.get("/test-permission-error")
     async def route_permission():
-        raise PermissionError("Доступ запрещен")
-
-    @test_app.get("/test-lookup-error")
-    async def route_lookup():
-        raise LookupError("Мастер не найден")
+        raise DomainPermissionError("Доступ запрещен")
 
     @test_app.get("/test-entity-not-found")
     async def route_not_found():
         raise EntityNotFoundError("Missing catalog entry")
 
-    @test_app.get("/test-value-error-bad-request")
-    async def route_bad_request():
-        raise ValueError("Некорректный формат времени")
+    @test_app.get("/test-domain-error")
+    async def route_domain_error():
+        raise DomainError("Некорректный формат времени")
+
+    @test_app.get("/test-raw-permission-error")
+    async def route_raw_permission():
+        raise PermissionError("/etc/secret: denied")
+
+    @test_app.get("/test-raw-lookup-error")
+    async def route_raw_lookup():
+        raise LookupError("internal_key")
+
+    @test_app.get("/test-raw-value-error")
+    async def route_raw_value():
+        raise ValueError("raw internal parse error")
 
     transport = ASGITransport(app=test_app, raise_app_exceptions=False)
     async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
@@ -55,16 +64,16 @@ async def test_global_exception_handlers():
         assert r_perm.status_code == 403
         assert r_perm.json()["detail"] == "Доступ запрещен"
 
-        r_lookup = await client.get("/test-lookup-error")
-        assert r_lookup.status_code == 404
-        assert r_lookup.json()["detail"] == "Мастер не найден"
-
         r_not_found = await client.get("/test-entity-not-found")
         assert r_not_found.status_code == 404
 
-        r_bad = await client.get("/test-value-error-bad-request")
+        r_bad = await client.get("/test-domain-error")
         assert r_bad.status_code == 400
         assert r_bad.json()["detail"] == "Некорректный формат времени"
+
+        assert (await client.get("/test-raw-permission-error")).status_code == 500
+        assert (await client.get("/test-raw-lookup-error")).status_code == 500
+        assert (await client.get("/test-raw-value-error")).status_code == 500
 
 
 def test_alembic_config_resolves():
@@ -282,3 +291,35 @@ async def test_start_telegram_polling_with_retry_recovers_and_raises_when_exhaus
         )
     assert fake_app2.state.bot is None
     assert fake_app2.state.telegram_ready is False
+
+
+@pytest.mark.asyncio
+async def test_api_does_not_leak_stdlib_permission_or_lookup_errors(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from api import routes_admin_salon
+
+    def _os_perm_error(_payload):
+        raise PermissionError("/etc/secret/config.json: Permission denied")
+
+    monkeypatch.setattr(routes_admin_salon, "update_salon_settings", _os_perm_error)
+    res_perm = await client.put(
+        "/api/admin/salon",
+        json={"phone": "+79991112233"},
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res_perm.status_code == 500
+    assert "/etc/secret" not in res_perm.text
+
+    def _internal_key_error(_payload):
+        raise KeyError("internal_secret_key")
+
+    monkeypatch.setattr(routes_admin_salon, "update_salon_settings", _internal_key_error)
+    res_key = await client.put(
+        "/api/admin/salon",
+        json={"phone": "+79991112233"},
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res_key.status_code == 500
+    assert "internal_secret_key" not in res_key.text
+

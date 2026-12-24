@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import get_current_user
-from api.dependencies import get_bot
+from api.dependencies import get_bot, run_post_commit_notification
 from api.schemas import (
     BookingActionMessageResponse,
     BookingCreateRequest,
@@ -210,8 +210,11 @@ async def _deliver_booking_created_best_effort(
     exclude_ids: list[int] | None = None,
     dedup_sent: bool = False,
 ) -> None:
-    try:
-        await notify_booking_created(
+    await run_post_commit_notification(
+        db,
+        booking_id,
+        "booking created",
+        lambda: notify_booking_created(
             db,
             bot,
             booking,
@@ -220,10 +223,8 @@ async def _deliver_booking_created_best_effort(
             exclude_ids=exclude_ids,
             dedup_sent=dedup_sent,
             outbox_id=outbox_id,
-        )
-    except Exception:
-        logger.exception("Post-commit notification failed for booking #%s", booking_id)
-        await _rollback_post_commit_work(db, booking_id)
+        ),
+    )
 
 
 @router.post("/bookings", response_model=BookingCreateResponse)
@@ -402,18 +403,17 @@ async def api_cancel_booking(
         "message": "Запись успешно отменена",
     }
     if bot:
-        try:
-            await notify_booking_cancelled(
+        await run_post_commit_notification(
+            db,
+            booking_id_val,
+            "cancel",
+            lambda: notify_booking_cancelled(
                 db,
                 bot,
                 booking,
                 actor_role=actor_role,
                 alert_admins=True,
                 outbox_id=result.outbox_id,
-            )
-        except Exception as notify_err:
-            logger.warning(
-                f"Post-commit cancellation notification error for booking #{booking_id_val}: {notify_err}"
-            )
-            await _rollback_post_commit_work(db, booking_id_val)
+            ),
+        )
     return response

@@ -459,3 +459,80 @@ async def test_admin_toggle_service_and_master_support_idempotent_target_state(c
     )
     assert res_m_2.status_code == 200
     assert res_m_2.json()["is_active"] is False
+
+
+@pytest.mark.asyncio
+async def test_admin_salon_timezone_change_does_not_rebase_db_when_config_save_fails(
+    client: AsyncClient, db_session, monkeypatch: pytest.MonkeyPatch
+):
+    from datetime import datetime, time, timedelta
+
+    from api import routes_admin_salon
+    from core.config import get_salon_now
+    from core.models import Booking
+    from tests.booking_helpers import create_booking
+
+    target_date = get_salon_now().date() + timedelta(days=4)
+    created = await create_booking(
+        db_session,
+        999000888,
+        "TZ Rollback",
+        "+79990008888",
+        1,
+        1,
+        target_date,
+        time(12, 0),
+        outbox_event_type=None,
+    )
+    booking = created.booking
+    orig_deadline = datetime.combine(target_date - timedelta(days=1), time(12, 0))
+    booking.assignment_deadline = orig_deadline
+    booking.deadline_tz = "Europe/Moscow"
+    await db_session.commit()
+
+    def _fail_save(_data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(routes_admin_salon, "update_salon_settings", _fail_save)
+    res = await client.put(
+        "/api/admin/salon",
+        json={"timezone": "Europe/Berlin"},
+        headers={"X-Dev-User-Id": "5568814893"},
+    )
+    assert res.status_code == 500
+    refreshed = await db_session.get(Booking, booking.id)
+    assert refreshed is not None
+    assert refreshed.deadline_tz == "Europe/Moscow"
+    assert refreshed.assignment_deadline == orig_deadline
+
+
+@pytest.mark.asyncio
+async def test_admin_api_schema_bounds_reject_invalid_payloads(client: AsyncClient):
+    headers = {"X-Dev-User-Id": "5568814893"}
+    bad_block = await client.post(
+        "/api/admin/block",
+        json={
+            "master_id": -1,
+            "date": "2026-12-30",
+            "start_time": "10:00",
+            "end_time": "11:00",
+            "reason": "x" * 161,
+        },
+        headers=headers,
+    )
+    assert bad_block.status_code == 422
+
+    bad_service = await client.put(
+        "/api/admin/services/1",
+        json={"name": "", "price": 100000000.0},
+        headers=headers,
+    )
+    assert bad_service.status_code == 422
+
+    bad_master = await client.put(
+        "/api/admin/masters/1",
+        json={"full_name": ""},
+        headers=headers,
+    )
+    assert bad_master.status_code == 422
+

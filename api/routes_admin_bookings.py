@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from typing import Annotated
 
 from aiogram import Bot
@@ -9,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import require_admin
 from api.dependencies import get_bot
+from api.dependencies import run_post_commit_notification as _run_post_commit_notification
 from api.schemas import (
     AdminBookingListItem,
     AdminManualBookingRequest,
@@ -26,7 +26,6 @@ from core.booking_service import (
     get_booking_with_relations,
 )
 from core.database import get_db
-from core.logger import setup_logger
 from core.models import User
 from core.security import normalize_phone
 from notifiers.booking_notifier import (
@@ -36,33 +35,7 @@ from notifiers.booking_notifier import (
     notify_manual_booking_created,
 )
 
-logger = setup_logger("api.admin.bookings")
 router = APIRouter(prefix="/api/admin", tags=["admin"])
-
-
-async def _run_post_commit_notification(
-    db: AsyncSession,
-    booking_id: int,
-    label: str,
-    deliver: Callable[[], Awaitable[None]],
-) -> None:
-    """Execute best-effort post-commit notification without failing committed HTTP responses."""
-    try:
-        await deliver()
-    except Exception:
-        logger.exception(
-            "Post-commit %s notification failed for booking #%s",
-            label,
-            booking_id,
-        )
-        if db.in_transaction():
-            try:
-                await db.rollback()
-            except Exception:
-                logger.exception(
-                    "Post-commit rollback failed for booking #%s",
-                    booking_id,
-                )
 
 
 @router.get("/bookings", response_model=list[AdminBookingListItem])

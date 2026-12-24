@@ -23,7 +23,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.db_transactions import serializable_write
-from core.exceptions import BookingConflictError, EntityNotFoundError
+from core.exceptions import (
+    BookingConflictError,
+    DomainError,
+    DomainPermissionError,
+    EntityNotFoundError,
+)
 from core.logger import setup_logger
 from core.models import Master, User, utc_now_naive
 from core.sqlite_errors import matches_sqlite_constraint
@@ -56,7 +61,7 @@ def _normalize_username(username: str | None) -> str | None:
 
 def _validate_positive_telegram_id(telegram_id: int) -> int:
     if isinstance(telegram_id, bool) or not isinstance(telegram_id, int) or telegram_id <= 0:
-        raise ValueError("Telegram ID мастера должен быть положительным целым числом")
+        raise DomainError("Telegram ID мастера должен быть положительным целым числом")
     return int(telegram_id)
 
 
@@ -169,7 +174,6 @@ async def commit_master_telegram_binding(
         _ensure_user_master_role(session, existing_user, master, valid_tg_id)
 
     await _commit_binding_or_raise(session)
-
     logger.info(f"Master #{master.id} '{master.full_name}' bound to telegram_id {valid_tg_id}")
     return master
 
@@ -184,7 +188,7 @@ async def create_master_bind_invite(
 ) -> MasterBindInvite:
     """Create a single-use SHA-256-hashed invite link for binding a master account."""
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Действие разрешено только администраторам")
+        raise DomainPermissionError("Действие разрешено только администраторам")
 
     async with serializable_write(session, exclusive=True):
         master = (
@@ -225,7 +229,7 @@ async def bind_master_by_invite_token(
     valid_tg_id = _validate_positive_telegram_id(telegram_id)
     cleaned_token = (raw_token or "").strip()
     if not cleaned_token:
-        raise ValueError("Пустой токен привязки мастера")
+        raise DomainError("Пустой токен привязки мастера")
     token_hash = _hash_bind_token(cleaned_token)
 
     async with serializable_write(session, exclusive=True):
@@ -238,7 +242,7 @@ async def bind_master_by_invite_token(
             )
         ).scalar_one_or_none()
         if master is None or not master.bind_token_hash:
-            raise ValueError("Ссылка-приглашение недействительна или уже использована")
+            raise DomainError("Ссылка-приглашение недействительна или уже использована")
 
         if (
             master.bind_token_expires_at is None
@@ -247,10 +251,10 @@ async def bind_master_by_invite_token(
             master.bind_token_hash = None
             master.bind_token_expires_at = None
             await session.commit()
-            raise ValueError("Срок действия ссылки-приглашения истёк. Запросите новую у администратора")
+            raise DomainError("Срок действия ссылки-приглашения истёк. Запросите новую у администратора")
 
         if not hmac.compare_digest(master.bind_token_hash, token_hash):
-            raise ValueError("Ссылка-приглашение недействительна или уже использована")
+            raise DomainError("Ссылка-приглашение недействительна или уже использована")
 
         return await commit_master_telegram_binding(
             session,
@@ -269,7 +273,7 @@ async def bind_master_by_admin_telegram_id(
 ) -> Master:
     """Explicitly bind (or unbind when telegram_id=None) a master by numeric Telegram ID."""
     if admin_telegram_id is not None and not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Действие разрешено только администраторам")
+        raise DomainPermissionError("Действие разрешено только администраторам")
 
     async with serializable_write(session, exclusive=True):
         master = (
@@ -339,7 +343,7 @@ async def approve_master_bind_request(
 ) -> Master:
     """Confirm a 2-step @username master binding request on behalf of an administrator."""
     if not settings.is_admin(admin_telegram_id):
-        raise PermissionError("Действие разрешено только администраторам")
+        raise DomainPermissionError("Действие разрешено только администраторам")
 
     async with serializable_write(session, exclusive=True):
         master = (

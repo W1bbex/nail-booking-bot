@@ -22,7 +22,12 @@ from api.routes_client import router as client_router
 from api.schemas import HealthCheckResponse
 from core.config import init_config, is_configured_bot_token, settings
 from core.database import close_db, get_db, init_db
-from core.exceptions import BookingConflictError, EntityNotFoundError
+from core.exceptions import (
+    BookingConflictError,
+    DomainError,
+    DomainPermissionError,
+    EntityNotFoundError,
+)
 from core.logger import setup_logger
 from core.salon_settings_service import SalonSettingsConflictError
 
@@ -121,14 +126,13 @@ if MINIAPP_DIR.is_dir():
     app.mount("/miniapp", StaticFiles(directory=str(MINIAPP_DIR), html=True), name="miniapp")
 
 
-@app.exception_handler(PermissionError)
-async def handle_permission_error(request: Request, exc: PermissionError) -> JSONResponse:
+@app.exception_handler(DomainPermissionError)
+async def handle_permission_error(request: Request, exc: DomainPermissionError) -> JSONResponse:
     return JSONResponse(status_code=403, content={"detail": str(exc)})
 
 
 @app.exception_handler(EntityNotFoundError)
-@app.exception_handler(LookupError)
-async def handle_lookup_error(request: Request, exc: LookupError) -> JSONResponse:
+async def handle_lookup_error(request: Request, exc: EntityNotFoundError) -> JSONResponse:
     return JSONResponse(status_code=404, content={"detail": str(exc)})
 
 
@@ -141,8 +145,8 @@ async def handle_conflict_error(
     return JSONResponse(status_code=409, content={"detail": str(exc)})
 
 
-@app.exception_handler(ValueError)
-async def handle_value_error(request: Request, exc: ValueError) -> JSONResponse:
+@app.exception_handler(DomainError)
+async def handle_domain_error(request: Request, exc: DomainError) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 

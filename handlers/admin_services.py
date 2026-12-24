@@ -50,10 +50,14 @@ def _render_service_card(s: Service) -> tuple[str, InlineKeyboardMarkup]:
 
 
 def _parse_positive_price(raw_text: str) -> float:
-    val = raw_text.strip().replace(" ", "").replace(",", ".")
+    import re
+
+    val = raw_text.strip().replace("\u00a0", "").replace(" ", "").replace(",", ".")
+    if not re.fullmatch(r"\d+(?:\.\d{1,2})?", val):
+        raise ValueError("Price must be a finite non-negative number")
     new_price = float(val)
-    if math.isnan(new_price) or math.isinf(new_price) or new_price <= 0:
-        raise ValueError("Price must be a finite positive number")
+    if not math.isfinite(new_price) or new_price < 0:
+        raise ValueError("Price must be a finite non-negative number")
     return new_price
 
 

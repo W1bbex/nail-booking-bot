@@ -125,6 +125,7 @@ async def test_create_and_reassign_succeed_when_post_commit_notification_fails(
             app.dependency_overrides.pop(get_bot, None)
 
 
+
 @pytest.mark.asyncio
 async def test_manual_booking_and_client_cancel_succeed_when_post_commit_notify_fails(
     client: AsyncClient, db_session, monkeypatch
@@ -194,6 +195,7 @@ async def test_manual_booking_and_client_cancel_succeed_when_post_commit_notify_
             app.dependency_overrides[get_bot] = prev_bot_override
         else:
             app.dependency_overrides.pop(get_bot, None)
+
 
 
 @pytest.mark.asyncio
@@ -339,5 +341,73 @@ async def test_admin_confirm_cancel_complete_succeed_when_post_commit_notify_fai
     finally:
         if prev_bot_override is not None:
             app.dependency_overrides[get_bot] = prev_bot_override
+        else:
+            app.dependency_overrides.pop(get_bot, None)
+
+
+
+@pytest.mark.asyncio
+async def test_client_cancel_notification_failure_logs_traceback_and_times_out_safely(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    import asyncio
+    import logging
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from api import routes_client
+    from api.app import app
+    from api.dependencies import get_bot
+    from core.config import get_salon_now
+
+    target_date = (get_salon_now().date() + timedelta(days=6)).isoformat()
+    r = await client.post(
+        "/api/bookings",
+        json={
+            "master_id": 1,
+            "service_id": 1,
+            "date": target_date,
+            "start_time": "16:00",
+            "client_name": "Cancel Log",
+            "client_phone": "+79991112299",
+        },
+        headers={"X-Dev-User-Id": "999000991"},
+    )
+    assert r.status_code == 200
+    booking_id = r.json()["booking_id"]
+
+    async def _boom(*_args, **_kwargs):
+        raise RuntimeError("boom cancel notify")
+
+    monkeypatch.setattr(routes_client, "notify_booking_cancelled", _boom)
+    prev_bot = app.dependency_overrides.get(get_bot)
+    app.dependency_overrides[get_bot] = lambda: SimpleNamespace()
+    try:
+        with caplog.at_level(logging.ERROR):
+            res = await client.post(
+                f"/api/bookings/{booking_id}/cancel",
+                headers={"X-Dev-User-Id": "999000991"},
+            )
+        assert res.status_code == 200
+        assert any(
+            rec.exc_info is not None and "boom cancel notify" in str(rec.exc_info[1])
+            for rec in caplog.records
+        )
+
+        from api.dependencies import run_post_commit_notification
+
+        async def _hang() -> None:
+            await asyncio.sleep(5)
+
+        await run_post_commit_notification(
+            db=SimpleNamespace(in_transaction=lambda: False),  # type: ignore[arg-type]
+            booking_id=booking_id,
+            label="hang",
+            deliver=_hang,
+            timeout_seconds=0.05,
+        )
+    finally:
+        if prev_bot is not None:
+            app.dependency_overrides[get_bot] = prev_bot
         else:
             app.dependency_overrides.pop(get_bot, None)

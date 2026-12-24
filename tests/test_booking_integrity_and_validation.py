@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.app import app, handle_lookup_error, handle_value_error
+from api.app import app, handle_domain_error, handle_lookup_error
 from core.booking_guards import is_active_slot_integrity_error
 from core.config import settings
 from core.database import _run_alembic_upgrade, get_db
@@ -291,7 +291,9 @@ async def test_domain_exceptions_do_not_depend_on_message_text():
     err_nf = await handle_lookup_error(req, EntityNotFoundError("Record vanished"))
     assert err_nf.status_code == 404
 
-    err_text_only = await handle_value_error(req, ValueError("Элемент не найден в локальной строке"))
+    from core.exceptions import DomainError
+
+    err_text_only = await handle_domain_error(req, DomainError("Элемент не найден в локальной строке"))
     assert err_text_only.status_code == 400
 
     assert isinstance(EntityNotFoundError("x"), LookupError)
@@ -398,226 +400,6 @@ def test_alembic_upgrade_head_from_scratch_enforces_schema_and_triggers(tmp_path
                 "VALUES(1, 1, 1, ?, '15:00:00.000000', '16:00:00.000000', 1000, 'pending', 0, 'B', '+79991112233', datetime('now'))",
                 (target_day,),
             )
-    finally:
-        conn.close()
-
-@pytest.mark.asyncio
-async def test_admin_routes_return_404_for_missing_entities(client: AsyncClient):
-    headers = {"X-Dev-User-Id": "5568814893"}
-    target_day = (date.today() + timedelta(days=5)).isoformat()
-
-    assert (await client.post("/api/admin/bookings/999999/confirm", headers=headers)).status_code == 404
-    assert (await client.post("/api/admin/bookings/999999/cancel", headers=headers)).status_code == 404
-    assert (await client.post("/api/admin/bookings/999999/complete", headers=headers)).status_code == 404
-    assert (await client.delete("/api/admin/block/999999", headers=headers)).status_code == 404
-    res_blk = await client.post(
-        "/api/admin/block",
-        json={
-            "master_id": 999999,
-            "date": target_day,
-            "start_time": "13:00",
-            "end_time": "14:00",
-            "reason": "Обед",
-        },
-        headers=headers,
-    )
-    assert res_blk.status_code == 404
-
-@pytest.mark.asyncio
-async def test_any_master_past_date_returns_400_not_409(client: AsyncClient):
-    yesterday = (date.today() - timedelta(days=1)).isoformat()
-    res = await client.post(
-        "/api/bookings",
-        json={
-            "master_id": 0,
-            "service_id": 1,
-            "date": yesterday,
-            "start_time": "12:00",
-            "client_name": "Прошлое Время",
-            "client_phone": "+79991112233",
-        },
-        headers={"X-Dev-User-Id": "999000101"},
-    )
-    assert res.status_code == 400
-
-@pytest.mark.asyncio
-async def test_idempotency_key_recovers_when_booking_deleted_set_null(
-    client: AsyncClient,
-    db_session: AsyncSession,
-):
-    from core.models import IdempotencyRecord
-
-    target_day = (date.today() + timedelta(days=6)).isoformat()
-    payload = {
-        "master_id": 1,
-        "service_id": 2,
-        "date": target_day,
-        "start_time": "11:00",
-        "client_name": "Идемпотентный Клиент",
-        "client_phone": "+79991112233",
-    }
-    headers = {"X-Dev-User-Id": "999000101", "Idempotency-Key": "idem-set-null-1"}
-
-    res1 = await client.post("/api/bookings", json=payload, headers=headers)
-    assert res1.status_code == 200
-    first_id = res1.json()["booking_id"]
-
-    # Simulate booking cleanup leaving IdempotencyRecord.booking_id = NULL
-    booking_row = await db_session.get(Booking, first_id)
-    assert booking_row is not None
-    await db_session.delete(booking_row)
-    await db_session.commit()
-
-    idem_row = (
-        await db_session.execute(
-            select(IdempotencyRecord).where(IdempotencyRecord.idempotency_key == "idem-set-null-1")
-        )
-    ).scalar_one()
-    idem_row.booking_id = None
-    await db_session.commit()
-
-    res2 = await client.post("/api/bookings", json=payload, headers=headers)
-    assert res2.status_code == 200
-    recreated_id = res2.json()["booking_id"]
-    await db_session.refresh(idem_row)
-    assert idem_row.booking_id == recreated_id
-
-@pytest.mark.asyncio
-async def test_catalog_rejects_zero_admin_id_archived_service_and_non_finite_price(db_session: AsyncSession):
-    from core.catalog_service import create_service, delete_service, toggle_service_active, update_service_price
-    from core.models import to_money
-
-    with pytest.raises(PermissionError):
-        await create_service(db_session, "Категория", "Услуга", admin_telegram_id=0)
-
-    with pytest.raises(ValueError):
-        to_money(float("inf"))
-
-    await delete_service(db_session, 2, admin_telegram_id=5568814893)
-    with pytest.raises(EntityNotFoundError):
-        await toggle_service_active(db_session, 2, admin_telegram_id=5568814893)
-    with pytest.raises(EntityNotFoundError):
-        await update_service_price(db_session, 2, 1500.0, admin_telegram_id=5568814893)
-
-@pytest.mark.asyncio
-async def test_salon_settings_validation_and_slot_horizon(client: AsyncClient, db_session: AsyncSession):
-    from core.slot_service import get_available_slots
-
-    headers = {"X-Dev-User-Id": "5568814893"}
-    assert (await client.put("/api/admin/salon", json={"timeout_today_minutes": 0}, headers=headers)).status_code == 422
-    assert (await client.put("/api/admin/salon", json={"timeout_future_minutes": 10**9}, headers=headers)).status_code == 422
-    assert (await client.put("/api/admin/salon", json={"name": "   "}, headers=headers)).status_code == 422
-
-    beyond_horizon = date.today() + timedelta(days=365)
-    assert await get_available_slots(db_session, 1, 1, beyond_horizon) == []
-
-def test_cross_table_interval_triggers_enforce_and_downgrade_cleanly(tmp_path: Path):
-    from alembic.config import Config
-
-    from alembic import command
-
-    db_file = tmp_path / "cross_triggers.db"
-    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
-    _run_alembic_upgrade(db_url)
-
-    conn = sqlite3.connect(str(db_file))
-    try:
-        triggers = {
-            r[0]
-            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
-        }
-        assert {
-            "trg_bookings_no_blocked_overlap_insert",
-            "trg_bookings_no_blocked_overlap_update",
-            "trg_blocked_no_booking_overlap_insert",
-            "trg_blocked_no_booking_overlap_update",
-        }.issubset(triggers)
-
-        target_day = (date.today() + timedelta(days=12)).isoformat()
-        other_day = (date.today() + timedelta(days=13)).isoformat()
-        conn.execute("INSERT INTO users(telegram_id, full_name, role, is_active, created_at) VALUES(1, 'U', 'client', 1, datetime('now'))")
-        conn.execute("INSERT INTO masters(full_name, specialization, experience_years, is_active) VALUES('M', 'S', 2, 1)")
-        conn.execute("INSERT INTO services(category, name, duration_minutes, price, is_active) VALUES('C', 'S', 60, 1000, 1)")
-
-        # 1. Blocked interval prevents overlapping active booking insert & update, but allows cancelled insert
-        conn.execute(
-            "INSERT INTO blocked_intervals(master_id, booking_date, start_time, end_time, reason) "
-            "VALUES(1, ?, '12:00:00.000000', '13:00:00.000000', 'Обед')",
-            (target_day,),
-        )
-        with pytest.raises(sqlite3.IntegrityError, match="BOOKING_BLOCKED_INTERVAL_OVERLAP"):
-            conn.execute(
-                "INSERT INTO bookings(client_user_id, master_id, service_id, booking_date, start_time, end_time, price, status, is_any_master, client_name, client_phone, created_at) "
-                "VALUES(1, 1, 1, ?, '12:30:00.000000', '13:30:00.000000', 1000, 'pending', 0, 'A', '+79991112233', datetime('now'))",
-                (target_day,),
-            )
-
-        conn.execute(
-            "INSERT INTO bookings(client_user_id, master_id, service_id, booking_date, start_time, end_time, price, status, is_any_master, client_name, client_phone, created_at) "
-            "VALUES(1, 1, 1, ?, '12:30:00.000000', '13:30:00.000000', 1000, 'cancelled_by_client', 0, 'Cancelled', '+79991112233', datetime('now'))",
-            (target_day,),
-        )
-        with pytest.raises(sqlite3.IntegrityError, match="BOOKING_BLOCKED_INTERVAL_OVERLAP"):
-            conn.execute(
-                "UPDATE bookings SET status = 'confirmed' WHERE client_name = 'Cancelled'"
-            )
-
-        # 2. Active booking prevents overlapping blocked interval insert & update, cancelled booking does not
-        conn.execute(
-            "INSERT INTO bookings(client_user_id, master_id, service_id, booking_date, start_time, end_time, price, status, is_any_master, client_name, client_phone, created_at) "
-            "VALUES(1, 1, 1, ?, '15:00:00.000000', '16:00:00.000000', 1000, 'confirmed', 0, 'Active', '+79991112233', datetime('now'))",
-            (target_day,),
-        )
-        with pytest.raises(sqlite3.IntegrityError, match="BLOCKED_INTERVAL_BOOKING_OVERLAP"):
-            conn.execute(
-                "INSERT INTO blocked_intervals(master_id, booking_date, start_time, end_time, reason) "
-                "VALUES(1, ?, '15:30:00.000000', '16:30:00.000000', 'Конфликт')",
-                (target_day,),
-            )
-
-        conn.execute(
-            "INSERT INTO blocked_intervals(master_id, booking_date, start_time, end_time, reason) "
-            "VALUES(1, ?, '17:00:00.000000', '18:00:00.000000', 'Свободно')",
-            (other_day,),
-        )
-        with pytest.raises(sqlite3.IntegrityError, match="BLOCKED_INTERVAL_BOOKING_OVERLAP"):
-            conn.execute(
-                "UPDATE blocked_intervals SET booking_date = ?, start_time = '14:30:00.000000', end_time = '15:30:00.000000' WHERE reason = 'Свободно'",
-                (target_day,),
-            )
-    finally:
-        conn.close()
-
-    # 3. Verify clean Alembic downgrade and re-upgrade
-    root_dir = Path(__file__).resolve().parents[1]
-    alembic_cfg = Config(str(root_dir / "alembic.ini"))
-    alembic_cfg.attributes["database_url"] = db_url
-    command.downgrade(alembic_cfg, "9f3a8b21c4d0")
-
-    conn = sqlite3.connect(str(db_file))
-    try:
-        triggers_after_downgrade = {
-            r[0]
-            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
-        }
-        assert "trg_bookings_no_blocked_overlap_insert" not in triggers_after_downgrade
-        assert "trg_blocked_no_booking_overlap_insert" not in triggers_after_downgrade
-    finally:
-        conn.close()
-
-    command.upgrade(alembic_cfg, "head")
-    conn = sqlite3.connect(str(db_file))
-    try:
-        triggers_after_reupgrade = {
-            r[0]
-            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
-        }
-        assert {
-            "trg_bookings_no_blocked_overlap_insert",
-            "trg_bookings_no_blocked_overlap_update",
-            "trg_blocked_no_booking_overlap_insert",
-            "trg_blocked_no_booking_overlap_update",
-        }.issubset(triggers_after_reupgrade)
     finally:
         conn.close()
 
