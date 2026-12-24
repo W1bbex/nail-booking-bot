@@ -310,7 +310,7 @@
         confirmed: { label: "Подтверждена", cls: "confirmed" },
         completed: { label: "Завершена", cls: "completed" },
         cancelled_by_client: { label: "Отменена клиентом", cls: "cancelled_by_client" },
-        cancelled_by_admin: { label: "Отменена мастером", cls: "cancelled_by_admin" },
+        cancelled_by_admin: { label: "Отменена студией", cls: "cancelled_by_admin" },
       };
 
       listEl.innerHTML = filtered

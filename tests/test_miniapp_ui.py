@@ -559,7 +559,8 @@ globalThis.document = {
     # 2 active/completed bookings out of 1 master * (19 - 9 = 10 slots) = 20%
     assert payload["occupancyText"] == "20%"
     assert payload["putRequest"]["path"] == "/api/admin/services/15"
-    assert payload["putRequest"]["body"]["clear_description"] is True
+    assert payload["putRequest"]["body"]["description"] is None
+    assert "clear_description" not in payload["putRequest"]["body"]
     assert payload["putRequest"]["body"]["description"] is None
 
 def test_miniapp_admin_hides_confirm_button_for_awaiting_client_choice():

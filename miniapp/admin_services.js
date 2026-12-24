@@ -177,7 +177,6 @@
               category,
               name,
               description: description || null,
-              clear_description: !description,
               duration_minutes: duration,
               price,
             }),

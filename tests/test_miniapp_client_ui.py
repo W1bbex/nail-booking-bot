@@ -700,3 +700,69 @@ globalThis.document = {
     assert payload["putBody"]["telegram_id"] == 777888
     assert payload["copiedText"] == "https://t.me/studio_bot?start=bind_tok123"
     assert any("https://t.me/studio_bot?start=bind_tok123" in msg for msg in payload["toasts"])
+
+
+def test_miniapp_falsy_zero_experience_analytics_and_fail_closed_dev_banner():
+    preamble = """
+globalThis.window = {
+  location: { pathname: "/miniapp/" },
+  addEventListener() {},
+  Telegram: { WebApp: { ready() {}, expand() {}, initData: "", colorScheme: "light", onEvent() {} } },
+};
+const classLists = { devBanner: new Set(["hidden"]) };
+const els = {
+  devBanner: {
+    classList: {
+      add(c) { classLists.devBanner.add(c); },
+      remove(c) { classLists.devBanner.delete(c); },
+      toggle(c, force) { force ? classLists.devBanner.add(c) : classLists.devBanner.delete(c); },
+      contains(c) { return classLists.devBanner.has(c); },
+    },
+  },
+  devUserSelect: { addEventListener() {} },
+  adminStatRevenue: { textContent: "" },
+  adminStatAvg: { textContent: "" },
+  adminStatCompleted: { textContent: "" },
+  adminStatOccupancy: { textContent: "" },
+  adminOccupancyBar: { style: {} },
+  adminStatOccupancySub: { textContent: "" },
+  adminStatPending: { textContent: "" },
+  adminStatConfirmed: { textContent: "" },
+};
+globalThis.document = {
+  body: { classList: { add() {}, remove() {}, toggle() {} } },
+  getElementById(id) { return els[id] || null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+"""
+    script_body = """
+(async () => {
+  app.elements = els;
+  app.state.salonInfo = { booking_rules: { work_start_hour: null, work_end_hour: null } };
+  app.checkEnvironment();
+  const isDevBeforeServer = app.state.isDev;
+  const bannerHiddenBeforeServer = els.devBanner.classList.contains("hidden");
+  const expZero = app.formatExperience(0);
+  const expTwo = app.formatExperience(2);
+
+  app.apiRequest = async () => ({
+    stats: { revenue: 1000, completed: 1, confirmed: 0, pending: 0, avg_check: 1000 },
+    bookings: [{ master_id: 1, status: "completed", start_time: "10:00", end_time: "11:00" }],
+  });
+  app.state.masters = [{ id: 1 }];
+  app.state.admin.date = "2026-12-30";
+  await app.renderAdminAnalytics();
+  const occText = els.adminStatOccupancy.textContent;
+
+  console.log(JSON.stringify({ isDevBeforeServer, bannerHiddenBeforeServer, expZero, expTwo, occText }));
+})();
+"""
+    payload = _run_miniapp_node(preamble, script_body, modules=("client_catalog.js", "admin_analytics.js"))
+    assert payload["isDevBeforeServer"] is False
+    assert payload["bannerHiddenBeforeServer"] is True
+    assert payload["expZero"] != "Опыт от 1 года"
+    assert payload["expTwo"] == "Стаж: 2 года"
+    # With fallback 10..21 (660 min) and 60 min booked, occupancy must not collapse to 100%
+    assert payload["occText"] != "100%"
+

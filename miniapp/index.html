@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Nail Atelier — Онлайн-запись</title>
   <link rel="stylesheet" href="styles/tokens.css?v=2.5">
   <link rel="stylesheet" href="styles/base.css?v=2.5">
@@ -474,7 +474,7 @@
         </div>
 
         <!-- Quick Block Modal -->
-        <div id="blockModal" class="modal-overlay hidden">
+        <div id="blockModal" class="modal-overlay hidden" role="dialog" aria-modal="true">
           <div class="modal-content card">
             <div class="modal-header">
               <h3>Блокировка слота мастера</h3>
@@ -510,7 +510,7 @@
         </div>
 
         <!-- Manual Booking Modal -->
-        <div id="adminManualModal" class="modal-overlay hidden">
+        <div id="adminManualModal" class="modal-overlay hidden" role="dialog" aria-modal="true">
           <div class="modal-content card">
             <div class="modal-header">
               <h3>Записать клиента вручную</h3>
@@ -553,7 +553,7 @@
         </div>
 
         <!-- Master Modal (Add / Edit) -->
-        <div id="adminMasterModal" class="modal-overlay hidden">
+        <div id="adminMasterModal" class="modal-overlay hidden" role="dialog" aria-modal="true">
           <div class="modal-content card">
             <div class="modal-header">
               <h3 id="adminMasterModalTitle">Добавить мастера</h3>
@@ -587,7 +587,7 @@
         </div>
 
         <!-- Service Modal (Add / Edit Full) -->
-        <div id="adminServiceModal" class="modal-overlay hidden">
+        <div id="adminServiceModal" class="modal-overlay hidden" role="dialog" aria-modal="true">
           <div class="modal-content card">
             <div class="modal-header">
               <h3 id="adminServiceModalTitle">Добавить услугу</h3>

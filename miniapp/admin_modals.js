@@ -42,26 +42,30 @@
         if (cName) cName.value = "";
         if (cPhone) cPhone.value = "";
         if (comment) comment.value = "";
+        const submitBtn = document.getElementById("manualSubmitBtn");
+        if (submitBtn) submitBtn.disabled = false;
       }
 
       modal.classList.toggle("hidden", !show);
     },
 
     async submitAdminManualBooking() {
-      const srvId = parseInt(document.getElementById("manualServiceSelect")?.value || "0");
-      const masterId = parseInt(document.getElementById("manualMasterSelect")?.value || "0");
-      const bDate = document.getElementById("manualDateInput")?.value;
-      const bTime = document.getElementById("manualTimeInput")?.value;
-      const cName = document.getElementById("manualClientName")?.value;
-      const cPhone = document.getElementById("manualClientPhone")?.value;
-      const comment = document.getElementById("manualComment")?.value;
+      const btn = document.getElementById("manualSubmitBtn");
+      if (btn?.disabled) return;
+
+      const srvId = parseInt(document.getElementById("manualServiceSelect")?.value || "0", 10);
+      const masterId = parseInt(document.getElementById("manualMasterSelect")?.value || "0", 10);
+      const bDate = (document.getElementById("manualDateInput")?.value || "").trim();
+      const bTime = (document.getElementById("manualTimeInput")?.value || "").trim();
+      const cName = (document.getElementById("manualClientName")?.value || "").trim();
+      const cPhone = (document.getElementById("manualClientPhone")?.value || "").trim();
+      const comment = (document.getElementById("manualComment")?.value || "").trim();
 
       if (!srvId || !masterId || !bDate || !bTime || !cName || !cPhone) {
         this.showToast("Заполните все обязательные поля");
         return;
       }
 
-      const btn = document.getElementById("manualSubmitBtn");
       if (btn) btn.disabled = true;
 
       const serviceSnapshot =

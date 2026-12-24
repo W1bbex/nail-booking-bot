@@ -88,8 +88,12 @@
     },
 
     async refreshAdminStudioSettings(silent = false) {
+      const seq = (this._studioRefreshSeq || 0) + 1;
+      this._studioRefreshSeq = seq;
+      const beforeSnapshot = this._loadedStudioSnapshot ? { ...this._loadedStudioSnapshot } : null;
       try {
         const res = await this.apiRequest("/api/admin/salon");
+        if (seq !== this._studioRefreshSeq) return;
         if (res && typeof res === "object") {
           this.state.salonInfo = {
             ...(this.state.salonInfo || {}),
@@ -97,7 +101,13 @@
             booking_rules: res.booking_rules || {},
             version: res.version || null,
           };
-          this.loadAdminStudioSettings();
+          const hasDirtyEdit =
+            beforeSnapshot &&
+            document.getElementById("studioNameInput") &&
+            document.getElementById("studioNameInput").value !== String(beforeSnapshot.name || "");
+          if (!hasDirtyEdit) {
+            this.loadAdminStudioSettings();
+          }
         }
       } catch (err) {
         if (!silent) {
@@ -232,9 +242,11 @@
           }
         }
       } catch (err) {
-        this.showToast("Ошибка сохранения: " + err.message);
         if (err?.status === 409) {
+          this.showToast("Настройки были изменены в другой вкладке. Обновите форму и повторите сохранение.");
           await this.refreshAdminStudioSettings(true);
+        } else {
+          this.showToast("Ошибка сохранения: " + err.message);
         }
       } finally {
         if (btn) btn.disabled = false;

@@ -132,6 +132,9 @@
             copied = true;
           } catch (_) {}
         }
+        if (!copied && typeof window !== "undefined" && typeof window.prompt === "function") {
+          window.prompt("Скопируйте одноразовую ссылку-приглашение (24ч):", inviteTarget);
+        }
         this.showToast(copied ? `Инвайт скопирован: ${inviteTarget}` : `Инвайт (24ч): ${inviteTarget}`);
       } catch (err) {
         this.showToast("Ошибка инвайта: " + err.message);

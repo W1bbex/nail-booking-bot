@@ -178,14 +178,34 @@ const app = {
   },
 
   initTheme() {
-    const isDark = (tg && tg.colorScheme === "dark");
-    if (isDark) {
-      document.body.classList.add("dark-mode");
-    }
+    const syncTheme = () => {
+      document.body.classList.toggle("dark-mode", Boolean(tg && tg.colorScheme === "dark"));
+    };
+    syncTheme();
+    tg?.onEvent?.("themeChanged", syncTheme);
 
     this.elements.themeToggleBtn?.addEventListener("click", () => {
       document.body.classList.toggle("dark-mode");
     });
+
+    if (!this._escapeListenerBound) {
+      this._escapeListenerBound = true;
+      document.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape") return;
+        const modals = [
+          ["blockModal", () => this.toggleBlockModal?.(false)],
+          ["adminManualModal", () => this.toggleManualBookingModal?.(false)],
+          ["adminMasterModal", () => this.toggleMasterModal?.(false)],
+          ["adminServiceModal", () => this.toggleServiceModal?.(false)],
+        ];
+        for (const [id, closeFn] of modals) {
+          const el = document.getElementById(id);
+          if (el && !el.classList.contains("hidden")) {
+            closeFn();
+          }
+        }
+      });
+    }
   },
 
   initPhoneMask() {
@@ -268,10 +288,10 @@ const app = {
 
   checkEnvironment() {
     const hasInitData = Boolean(tg?.initData);
+    // Keep dev mode disabled and banner hidden until /api/salon confirms dev_mode=true
+    this.state.isDev = false;
+    this.elements.devBanner?.classList.add("hidden");
     if (!hasInitData) {
-      // Browser preview mode
-      this.state.isDev = true;
-      this.elements.devBanner?.classList.remove("hidden");
       this.elements.devUserSelect?.addEventListener("change", (e) => {
         this.state.devUserId = e.target.value;
         this.loadUserData();
@@ -308,9 +328,9 @@ const app = {
     if (adminDateInput && !adminDateInput.value) {
       adminDateInput.value = this.state.admin.date;
     }
-    if (!salon.server?.dev_mode && !tg?.initData) {
-      this.state.isDev = false;
-      this.elements.devBanner?.classList.add("hidden");
+    if (!tg?.initData) {
+      this.state.isDev = Boolean(salon.server?.dev_mode);
+      this.elements.devBanner?.classList.toggle("hidden", !this.state.isDev);
     }
 
     // Populate salon details into "About" view and header

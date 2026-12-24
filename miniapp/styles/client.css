@@ -94,7 +94,7 @@
 
 .category-pill.active {
   background: var(--accent-gold);
-  color: #ffffff;
+  color: #1c1917;
   border-color: var(--accent-gold);
   box-shadow: 0 2px 6px rgba(200, 155, 109, 0.35);
 }
@@ -296,7 +296,7 @@
 .date-item.active {
   background: var(--accent-gold);
   border-color: var(--accent-gold);
-  color: #ffffff;
+  color: #1c1917;
   box-shadow: 0 2px 8px rgba(200, 155, 109, 0.4);
 }
 

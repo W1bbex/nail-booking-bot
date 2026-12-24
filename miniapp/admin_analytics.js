@@ -115,8 +115,13 @@
       if (compEl) compEl.textContent = comp;
 
       const rules = this.state.salonInfo?.booking_rules || {};
-      const workStart = Number.isFinite(Number(rules.work_start_hour)) ? Number(rules.work_start_hour) : 10;
-      const workEnd = Number.isFinite(Number(rules.work_end_hour)) ? Number(rules.work_end_hour) : 21;
+      const parseRuleHour = (raw, fallback) => {
+        if (raw === null || raw === undefined || raw === "") return fallback;
+        const num = Number(raw);
+        return Number.isFinite(num) ? num : fallback;
+      };
+      const workStart = parseRuleHour(rules.work_start_hour, 10);
+      const workEnd = parseRuleHour(rules.work_end_hour, 21);
       const workDayMinutes = Math.max(1, workEnd - workStart) * 60;
       const windowStart = workStart * 60;
       const windowEnd = windowStart + workDayMinutes;

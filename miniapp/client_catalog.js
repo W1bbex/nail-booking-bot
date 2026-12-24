@@ -75,12 +75,15 @@
     },
 
     formatExperience(years) {
-      if (!years) return "Опыт от 1 года";
-      const mod10 = years % 10;
-      const mod100 = years % 100;
-      if (mod10 === 1 && mod100 !== 11) return `Стаж: ${years} год`;
-      if (mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20)) return `Стаж: ${years} года`;
-      return `Стаж: ${years} лет`;
+      if (years === null || years === undefined || years === "") return "Опыт от 1 года";
+      const n = Number(years);
+      if (!Number.isFinite(n) || n < 0) return "Опыт от 1 года";
+      if (n === 0) return "Начинающий мастер";
+      const mod10 = n % 10;
+      const mod100 = n % 100;
+      if (mod10 === 1 && mod100 !== 11) return `Стаж: ${n} год`;
+      if (mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20)) return `Стаж: ${n} года`;
+      return `Стаж: ${n} лет`;
     },
 
     renderMasters() {
