@@ -300,3 +300,43 @@ def test_schedule_dashboard_expected_revenue_matches_analytics_service():
     assert stats["expected_revenue"] == 9400.0
     rendered = admin_schedule_dashboard(bookings, target_date)
     assert "Ожидаемая касса: 9 400 ₽" in rendered
+
+
+def test_dashboards_budget_many_blocks_and_long_descriptions_under_4096():
+    from datetime import date, time
+    from types import SimpleNamespace
+
+    from ui.dashboards import admin_schedule_dashboard, services_dashboard
+    from ui.keyboards_admin import admin_services_keyboard, admin_unblock_list_keyboard
+
+    blocks = [
+        SimpleNamespace(
+            id=i,
+            master_id=1,
+            booking_date=date(2026, 12, 30),
+            start_time=time(10, 0),
+            end_time=time(11, 0),
+            reason="Очень длинный технический перерыв " * 4,
+            master=SimpleNamespace(full_name="Анна Смирнова"),
+        )
+        for i in range(1, 41)
+    ]
+    sched_html = admin_schedule_dashboard([], date(2026, 12, 30), blocks=blocks)
+    assert len(sched_html) <= 4096
+    assert "<b>Заблокированные интервалы:</b>" in sched_html
+    assert "Показаны первые" in sched_html
+
+    services = [
+        SimpleNamespace(id=i, category="Маникюр", name=f"Услуга {i}", duration_minutes=60, price=1500, description="Описание " * 250, is_active=True)
+        for i in range(1, 15)
+    ]
+    srv_html = services_dashboard(services)
+    assert len(srv_html) <= 4096
+    assert "<b>Категория:" in srv_html
+
+    # Default page_size is capped at 8 rows (plus nav + menu buttons)
+    kb_blk = admin_unblock_list_keyboard(blocks)
+    assert len([r for r in kb_blk.inline_keyboard if r[0].callback_data.startswith("admin_unblock:")]) == 8
+    kb_srv = admin_services_keyboard(services)
+    assert len([r for r in kb_srv.inline_keyboard if r[0].callback_data.startswith("admin_srv:")]) == 8
+

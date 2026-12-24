@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, time, timedelta
+from datetime import date, time, timedelta
 from typing import TYPE_CHECKING
 
 from aiogram import F, Router
@@ -251,12 +251,12 @@ async def handle_cmd_block(message: Message, state: FSMContext | None = None) ->
         return
 
     try:
+        from core.validation import parse_strict_date, parse_strict_time
+
         master_id = int(parts[1])
-        block_date = datetime.strptime(parts[2], "%Y-%m-%d").date()
-        st_parts = [int(x) for x in parts[3].split(":")]
-        et_parts = [int(x) for x in parts[4].split(":")]
-        start_time = time(st_parts[0], st_parts[1])
-        end_time = time(et_parts[0], et_parts[1])
+        block_date = parse_strict_date(parts[2])
+        start_time = parse_strict_time(parts[3])
+        end_time = parse_strict_time(parts[4])
         reason = parts[5] if len(parts) > 5 else "Технический перерыв"
 
         async with get_session() as session:

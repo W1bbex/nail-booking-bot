@@ -61,6 +61,26 @@ def _extract_start_arg(text: str | None) -> str:
     return parts[1].strip() if len(parts) > 1 else ""
 
 
+_MASTER_BIND_NOTIFY_COOLDOWN_SECONDS = 300.0
+_master_bind_notify_timestamps: dict[tuple[int, int], float] = {}
+
+
+def _should_send_master_bind_alert(master_id: int, user_id: int) -> bool:
+    import time as _time
+
+    now_mono = _time.monotonic()
+    # Prune expired entries so the in-memory cooldown map stays bounded
+    expired = [k for k, ts in _master_bind_notify_timestamps.items() if now_mono - ts >= _MASTER_BIND_NOTIFY_COOLDOWN_SECONDS]
+    for key in expired:
+        _master_bind_notify_timestamps.pop(key, None)
+    pair = (master_id, user_id)
+    last_sent = _master_bind_notify_timestamps.get(pair)
+    if last_sent is not None and (now_mono - last_sent) < _MASTER_BIND_NOTIFY_COOLDOWN_SECONDS:
+        return False
+    _master_bind_notify_timestamps[pair] = now_mono
+    return True
+
+
 async def _build_start_text(
     user_id: int,
     username: str | None,
@@ -91,7 +111,7 @@ async def _build_start_text(
                     f"<b>Запрос на привязку профиля мастера «{escape(candidate.full_name)}»</b>\n"
                     "Запрос отправлен администраторам студии. Доступ откроется после подтверждения."
                 )
-                if bot is not None:
+                if bot is not None and _should_send_master_bind_alert(candidate.id, user_id):
                     admin_text = (
                         "<b>ЗАПРОС НА ПРИВЯЗКУ МАСТЕРА</b>\n\n"
                         f" ├ Профиль: <b>{escape(candidate.full_name)}</b> (#{candidate.id})\n"
@@ -377,11 +397,20 @@ async def cb_client_accept_any(call: CallbackQuery) -> None:
         return
     parts = call.data.split(":")
     booking_id = parse_callback_int(parts[1]) if len(parts) > 1 else None
+    expected_version = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
     if booking_id is None:
         await call.answer("Некорректные данные", show_alert=True)
         return
     async with get_session() as session:
         try:
+            if expected_version is not None:
+                from core.booking_guards import get_booking_with_relations
+                from core.models import build_booking_version_token
+
+                current_booking = await get_booking_with_relations(session, booking_id)
+                if current_booking is not None and build_booking_version_token(current_booking) != expected_version:
+                    await call.answer("Карточка устарела — запись была изменена.", show_alert=True)
+                    return
             result = await client_accept_any_master(session, booking_id, call.from_user.id)
             booking = result.booking
             if not result.ok or not booking:
@@ -389,7 +418,7 @@ async def cb_client_accept_any(call: CallbackQuery) -> None:
                 if result.stale_card:
                     await safe_edit_text(
                         call.message,
-                        f"<b>Заявка #{booking_id}</b>\n\n{result.message}",
+                        f"<b>Заявка #{booking_id}</b>\n\n{escape(result.message)}",
                         reply_markup=back_to_menu_keyboard(),
                     )
                 return

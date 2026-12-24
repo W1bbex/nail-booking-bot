@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date
 from typing import Any
 
@@ -102,18 +103,18 @@ def services_dashboard(services: list[Service]) -> str:
             is_last = (i == len(cat_services) - 1)
             prefix = " └ " if is_last else " ├ "
             svc_lines = [
-                f"{prefix}<b>{escape(s.name)}</b> · {s.duration_minutes} мин · {format_money(s.price)}"
+                f"{prefix}<b>{escape(clip_text(s.name, 80))}</b> · {s.duration_minutes} мин · {format_money(s.price)}"
             ]
             if s.description:
                 subprefix = "    " if is_last else " │  "
-                svc_lines.append(f"{subprefix}<i>{escape(s.description)}</i>")
+                svc_lines.append(f"{subprefix}<i>{escape(clip_text(s.description, 160))}</i>")
             if sum(len(ln) + 1 for ln in lines) + sum(len(ln) + 1 for ln in svc_lines) > 3750:
                 truncated = True
                 break
             lines.extend(svc_lines)
-        lines.append("")
         if truncated:
             break
+        lines.append("")
 
     if truncated:
         lines.append("<i>Список сокращён под лимит Telegram. Полный прайс-лист открыт в Mini App.</i>")
@@ -177,6 +178,26 @@ def contact_dashboard() -> str:
     return "\n".join(lines)
 
 
+def _append_schedule_blocks(lines: list[str], blocks: Sequence[Any], budget: int = 1600) -> None:
+    if not blocks:
+        return
+    lines.append("<b>Заблокированные интервалы:</b>")
+    shown_blocks = 0
+    for idx, blk in enumerate(blocks):
+        m_name = blk.master.full_name if blk.master else "Мастер"
+        connector = "└" if idx == len(blocks) - 1 else "├"
+        row = (
+            f" {connector} {format_time(blk.start_time)}—{format_time(blk.end_time)} · "
+            f"{escape(clip_text(m_name, 80))} ({escape(clip_text(blk.reason, 120))}) · /unblock_{blk.id}"
+        )
+        if sum(len(ln) + 1 for ln in lines) + len(row) > budget:
+            lines.append(f"<i>Показаны первые {shown_blocks} из {len(blocks)} блокировок.</i>")
+            break
+        lines.append(row)
+        shown_blocks += 1
+    lines.append("")
+
+
 def admin_schedule_dashboard(bookings: list[Booking], target_date: date, blocks: list[Any] | None = None) -> str:
     active_count = sum(1 for b in bookings if b.status in ACTIVE_BOOKING_STATUSES)
     total_rev = sum(
@@ -193,16 +214,8 @@ def admin_schedule_dashboard(bookings: list[Booking], target_date: date, blocks:
         f" └ Завершено и оплачено: {done_count} ({format_money(done_rev)})",
         "",
     ]
-
     if blocks:
-        lines.append("<b>Заблокированные интервалы:</b>")
-        for blk in blocks:
-            m_name = blk.master.full_name if blk.master else "Мастер"
-            lines.append(
-                f" ├ {format_time(blk.start_time)}—{format_time(blk.end_time)} · "
-                f"{escape(clip_text(m_name, 80))} ({escape(clip_text(blk.reason, 120))}) · /unblock_{blk.id}"
-            )
-        lines.append("")
+        _append_schedule_blocks(lines, blocks)
 
     if not bookings:
         lines.extend([

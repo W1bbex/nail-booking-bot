@@ -6,7 +6,6 @@ Handles multi-step wizard for administrators recording manual client bookings
 
 from __future__ import annotations
 
-import re
 from datetime import date, time
 
 from aiogram import F, Router
@@ -359,14 +358,26 @@ async def _submit_manual_booking(
                 ),
             )
             await state.clear()
-            await _send_manual_booking_confirmation(
-                message,
-                session,
-                result.booking.id,
-                result.booking,
-                admin_user_id=admin_user_id,
-                outbox_id=result.outbox_id,
-            )
+            try:
+                await _send_manual_booking_confirmation(
+                    message,
+                    session,
+                    result.booking.id,
+                    result.booking,
+                    admin_user_id=admin_user_id,
+                    outbox_id=result.outbox_id,
+                )
+            except Exception as post_err:
+                logger.exception(
+                    "Post-commit manual booking notification failed for #%s: %s",
+                    result.booking.id,
+                    post_err,
+                )
+                await message.answer(
+                    f"<b>Запись #{result.booking.id} создана</b>, но не удалось отправить все уведомления.",
+                    reply_markup=admin_main_keyboard(),
+                    parse_mode="HTML",
+                )
         except BookingConflictError as conflict_err:
             await state.clear()
             await _reply_manual_booking_conflict(message, session, master_id, service_id, conflict_err)
@@ -405,9 +416,12 @@ async def handle_input_manual_client_info(message: Message, state: FSMContext) -
         )
         return
 
+    from core.validation import validate_phone_input
+
     name, phone = parse_manual_client_contact(message.text.strip())
-    clean_phone = re.sub(r"[^\d+]", "", phone)
-    if len(clean_phone) < 6:
+    try:
+        clean_phone = validate_phone_input(phone)
+    except ValueError:
         cancel_kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Отмена", callback_data="admin:menu", style="primary")]
         ])

@@ -191,6 +191,22 @@ async def cb_admin_master_bind_decision(call: CallbackQuery) -> None:
         return
 
     if action == "decline":
+        async with get_session() as session:
+            from core.catalog_service import get_master_by_id
+
+            cur_master = await get_master_by_id(session, master_id)
+            if cur_master is not None and cur_master.telegram_id is not None:
+                await safe_edit_text(
+                    call.message,
+                    (
+                        "<b>Карточка устарела</b>\n\n"
+                        f"Мастер <b>{escape(cur_master.full_name)}</b> (#{master_id}) уже привязан "
+                        f"к Telegram ID <code>{cur_master.telegram_id}</code>."
+                    ),
+                    reply_markup=None,
+                )
+                await call.answer("Мастер уже привязан", show_alert=True)
+                return
         await safe_edit_text(
             call.message,
             (

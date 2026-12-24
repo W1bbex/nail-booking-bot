@@ -229,3 +229,37 @@ async def test_client_accept_any_callback_transitions_booking(
     assert refreshed is not None and refreshed.status == "pending"
     assert refreshed.is_any_master is True
     ok_call.message.edit_text.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_client_accept_any_escapes_stale_message_and_start_dedups_admin_bind_alerts(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core.booking_service import MasterActionResult
+
+    _patch_session(monkeypatch, db_session)
+
+    async def _stale_html(*_args, **_kwargs):
+        return MasterActionResult(ok=False, message="<script>alert(1)</script>", stale_card=True)
+
+    monkeypatch.setattr(client_handler, "client_accept_any_master", _stale_html)
+    stale_call = _make_call("client_accept_any:99")
+    await client_handler.cb_client_accept_any(stale_call)
+    edited_text = stale_call.message.edit_text.await_args.args[0]
+    assert "<script>" not in edited_text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in edited_text
+
+    # Repeated /start by matching unbound username triggers notify_admins only once within cooldown
+    client_handler._master_bind_notify_timestamps.clear()
+    m1 = await db_session.get(Master, 1)
+    assert m1 is not None
+    m1.telegram_id = None
+    m1.telegram_username = "candidate_user"
+    await db_session.commit()
+    notify_mock = AsyncMock()
+    monkeypatch.setattr(client_handler, "notify_admins", notify_mock)
+    fake_bot = SimpleNamespace()
+    await client_handler._build_start_text(888111, "candidate_user", bot=fake_bot)
+    await client_handler._build_start_text(888111, "candidate_user", bot=fake_bot)
+    assert notify_mock.await_count == 1
+

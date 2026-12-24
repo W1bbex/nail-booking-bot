@@ -8,7 +8,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from core.config import settings
 from core.models import build_block_fingerprint
-from ui.formatters import format_money
+from ui.formatters import clip_text, format_money
 from ui.icons import ICONS
 from ui.keyboards_common import build_pagination_row
 
@@ -281,7 +281,7 @@ def admin_notification_keyboard(booking_id: int, client_telegram_id: int | None 
 
 
 def admin_unblock_list_keyboard(
-    blocks: Sequence[BlockedInterval], page: int = 0, page_size: int = 20
+    blocks: Sequence[BlockedInterval], page: int = 0, page_size: int = 8
 ) -> InlineKeyboardMarkup:
     total_pages = max(1, (len(blocks) + page_size - 1) // page_size)
     cur_page = max(0, min(page, total_pages - 1))
@@ -313,7 +313,7 @@ def admin_unblock_list_keyboard(
 
 
 def admin_services_keyboard(
-    services: Sequence[Service], page: int = 0, page_size: int = 20
+    services: Sequence[Service], page: int = 0, page_size: int = 8
 ) -> InlineKeyboardMarkup:
     total_pages = max(1, (len(services) + page_size - 1) // page_size)
     cur_page = max(0, min(page, total_pages - 1))
@@ -323,7 +323,7 @@ def admin_services_keyboard(
         status_icon = "✓" if s.is_active else "✗"
         rows.append([
             InlineKeyboardButton(
-                text=f"{status_icon} {s.name} — {format_money(s.price)}",
+                text=f"{status_icon} {clip_text(s.name, 40)} — {format_money(s.price)}",
                 callback_data=f"admin_srv:{s.id}",
                 style="primary",
             )

@@ -520,3 +520,73 @@ async def test_admin_manual_booking_guards_and_empty_slots(
     empty_call = _call(f"admin_mb_d:1:2:{target_date.isoformat()}")
     await manual_handler.cb_manual_book_date(empty_call)
     assert "нет свободных окон" in empty_call.message.edit_text.await_args.args[0].lower()
+
+
+@pytest.mark.asyncio
+async def test_admin_bind_decline_checks_already_bound_and_cmd_block_rejects_bad_time(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core.models import Master
+    from handlers import admin as admin_handler
+    from handlers import admin_blocks as blocks_handler
+    from handlers import admin_manual_booking as manual_handler
+
+    monkeypatch.setattr(settings, "admin_telegram_ids", [ADMIN_ID])
+    _patch_sessions(monkeypatch, db_session)
+
+    m1 = await db_session.get(Master, 1)
+    assert m1 is not None
+    m1.telegram_id = 777555
+    await db_session.commit()
+
+    stale_decline = _call(f"admin_mbind:{m1.id}:777999:decline")
+    await admin_handler.cb_admin_master_bind_decision(stale_decline)
+    assert "устарела" in stale_decline.message.edit_text.await_args.args[0].lower()
+    assert stale_decline.answer.await_args.kwargs.get("show_alert") is True
+
+    # /block with missing colon returns format error instead of IndexError traceback
+    bad_msg = SimpleNamespace(
+        from_user=SimpleNamespace(id=ADMIN_ID),
+        text="/block 1 2026-11-01 13 14 Обед",
+        answer=AsyncMock(),
+    )
+    await blocks_handler.handle_cmd_block(bad_msg, FakeState())
+    assert bad_msg.answer.await_count == 1
+    assert "не удалось" in bad_msg.answer.await_args.args[0].lower() or "формат" in bad_msg.answer.await_args.args[0].lower()
+
+    # Manual booking rejects garbage phone characters like "+7abc9991234567"
+    bad_phone_msg = SimpleNamespace(
+        from_user=SimpleNamespace(id=ADMIN_ID),
+        text="Анна +7abc9991234567",
+        reply_to_message=None,
+        answer=AsyncMock(),
+    )
+    await manual_handler.handle_input_manual_client_info(bad_phone_msg, FakeState())
+    assert "телефон" in bad_phone_msg.answer.await_args.args[0].lower()
+
+    # Post-commit notification error still confirms the created manual booking to admin
+    async def _boom_notify(*_args, **_kwargs):
+        raise RuntimeError("telegram boom")
+
+    monkeypatch.setattr(manual_handler, "_send_manual_booking_confirmation", _boom_notify)
+    ok_msg = SimpleNamespace(
+        from_user=SimpleNamespace(id=ADMIN_ID),
+        text="Елена +79991112233",
+        answer=AsyncMock(),
+    )
+    target_d = get_salon_now().date() + timedelta(days=4)
+    await manual_handler._submit_manual_booking(
+        ok_msg,
+        FakeState(),
+        admin_user_id=ADMIN_ID,
+        name="Елена",
+        clean_phone="+79991112233",
+        master_id=1,
+        service_id=1,
+        b_date=target_d,
+        b_time=time(14, 0),
+        expected_price=None,
+        expected_duration_minutes=None,
+    )
+    assert "создана" in ok_msg.answer.await_args.args[0].lower()
+
